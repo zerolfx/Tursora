@@ -29,6 +29,10 @@ enum DockMenuSmokeTests: SmokeSuite {
                 for mode: ViewMode in [.details, .icons] {
                     await existingContext(mode: mode, provider: provider, directories: directories, fixture: fixture)
                 }
+                try incomingTargets(home: home, downloads: downloads, fixture: fixture)
+                for mode: ViewMode in [.details, .icons, .columns] {
+                    await incomingOpen(mode: mode, provider: provider, directories: directories, fixture: fixture)
+                }
                 check("the provider listed only the isolated fixture", !provider.listedPaths.isEmpty && provider.listedPaths.allSatisfy {
                     $0 == fixture.path || $0.hasPrefix(fixture.path + "/")
                 })
@@ -140,6 +144,68 @@ enum DockMenuSmokeTests: SmokeSuite {
         check("\(mode): that action still targets the original background tab", background.customTitle == "Renamed after Dock" && split.customTitle == nil && tabs.currentPage === split && delegate.windowControllers.dropFirst().allSatisfy { $0.tabs.currentPage.customTitle == nil })
         closeWindows(delegate)
         check("\(mode): all test-owned windows close and unregister", delegate.windowControllers.isEmpty)
+    }
+
+    /// What another application hands Tursora — a Dock drop, `open -a`, or
+    /// Show in Finder once Tursora is the file viewer (D115) — as a pure rule.
+    private static func incomingTargets(home: URL, downloads: URL, fixture: URL) throws {
+        let keep = home.appendingPathComponent("keep.txt")
+        let other = home.appendingPathComponent("other.md")
+        let package = home.appendingPathComponent("Bundle.app")
+        try FileManager.default.createDirectory(at: package.appendingPathComponent("Contents"), withIntermediateDirectories: true)
+        let link = fixture.appendingPathComponent("link-to-downloads")
+        try? FileManager.default.removeItem(at: link)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: downloads)
+        check("incoming: a folder is browsed", IncomingOpen.isBrowsableFolder(downloads))
+        check("incoming: a file, a package, a link and a missing path are shown, not browsed",
+              !IncomingOpen.isBrowsableFolder(keep) && !IncomingOpen.isBrowsableFolder(package)
+                  && !IncomingOpen.isBrowsableFolder(link)
+                  && !IncomingOpen.isBrowsableFolder(home.appendingPathComponent("missing")))
+        // By path: a parent derived from an item carries a trailing slash.
+        func paths(_ targets: [IncomingOpen.Target]) -> [[String]] {
+            targets.map { [$0.directory.path] + $0.items.map(\.path) }
+        }
+        let targets = paths(IncomingOpen.targets(for: [keep, downloads, other, package, keep]))
+        check("incoming: items sharing a folder share one window, in first-seen order, without duplicates",
+              targets == [[home.path, keep.path, other.path, package.path], [downloads.path]], "\(targets)")
+        check("incoming: a folder named alongside its own item is one window that selects the item",
+              paths(IncomingOpen.targets(for: [home, keep])) == [[home.path, keep.path]])
+        check("incoming: nothing asked, nothing opened", IncomingOpen.targets(for: []).isEmpty)
+    }
+
+    /// The open path end to end, in each file view: a window per folder, and
+    /// the items selected once the folder is listed.
+    @MainActor private static func incomingOpen(mode: ViewMode, provider: FixtureProvider,
+                                                directories: DockMenuDirectories, fixture: URL) async {
+        var defaults = DirectoryViewProperties()
+        defaults.viewMode = mode
+        let store = DirectoryViewPropertiesStore(fileURL: fixture.appendingPathComponent("\(mode)-incoming-views.json"),
+                                                 initialDefaults: defaults)
+        let delegate = AppDelegate(provider: provider, places: PlacesModel(), dockDirectories: directories,
+                                   viewPropertiesStore: store)
+        defer { closeWindows(delegate) }
+        let home = directories.home, downloads = directories.downloads!
+        let keep = home.appendingPathComponent("keep.txt"), other = home.appendingPathComponent("other.md")
+        delegate.application(NSApp, open: [keep, downloads, other])
+        check("\(mode), incoming: one window per folder", delegate.windowControllers.count == 2,
+              "\(delegate.windowControllers.count)")
+        guard delegate.windowControllers.count == 2 else { return }
+        let shown = delegate.windowControllers[0].browser, browsed = delegate.windowControllers[1].browser
+        await listed(shown, at: home)
+        await listed(browsed, at: downloads)
+        check("\(mode), incoming: the window opens in the folder's own view", shown.viewMode == mode, "\(shown.viewMode)")
+        check("\(mode), incoming: the files are selected in the folder that holds them",
+              Set(shown.fileView.selectedItems.map(\.name)) == ["keep.txt", "other.md"],
+              "\(shown.fileView.selectedItems.map(\.name))")
+        check("\(mode), incoming: a folder is browsed with nothing selected",
+              browsed.fileView.selectedItems.isEmpty && browsed.history.entries.count == 1)
+        // A navigation after the request wins over its pending selection.
+        let superseded = delegate.newWindow(at: downloads)
+        superseded.browser.reveal([keep], in: home)
+        superseded.browser.navigate(to: home)
+        await listed(superseded.browser, at: home)
+        check("\(mode), incoming: a later navigation cancels a selection still waiting for its listing",
+              superseded.browser.fileView.selectedItems.isEmpty, "\(superseded.browser.fileView.selectedItems.map(\.name))")
     }
 
     private struct PaneState: Equatable {

@@ -169,12 +169,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         NSApp.activate(ignoringOtherApps: true)
     }
 
-    /// Finder-style: dropping a folder on the Dock icon browses it.
+    /// Finder-style: dropping a folder on the Dock icon browses it, and a file
+    /// is shown selected in its folder. Show in Finder from another
+    /// application arrives here too once Tursora is the file viewer (D115).
     func application(_ application: NSApplication, open urls: [URL]) {
-        for url in urls {
-            let dir = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
-                ? url : url.deletingLastPathComponent()
-            newWindow(at: dir)
+        for target in IncomingOpen.targets(for: urls) {
+            let wc = newWindow(at: target.directory)
+            if !target.items.isEmpty { wc.browser.reveal(target.items, in: target.directory) }
         }
     }
 

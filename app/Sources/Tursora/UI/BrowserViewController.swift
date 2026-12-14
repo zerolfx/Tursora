@@ -659,6 +659,7 @@ final class BrowserViewController: NSViewController, NSMenuDelegate, NSMenuItemV
         lastError = nil
         errorLabel.isHidden = true
         pendingSelection = nil
+        pendingReveal = nil
         cancelPendingRename()
     }
 
@@ -669,6 +670,16 @@ final class BrowserViewController: NSViewController, NSMenuDelegate, NSMenuItemV
     var canGoUp: Bool { (currentURL ?? failedArchive?.source ?? openingArchive?.source).map { $0.path != "/" } ?? false }
 
     func navigate(to url: URL) { navigate(to: url, remounting: false) }
+
+    /// Shows `items` selected in `directory` once it is listed — Show in
+    /// Finder from another application, or a file dropped on the Dock icon.
+    /// Navigates at once, so a new pane's deferred initial navigation cannot
+    /// replace the destination and clear the selection with it.
+    func reveal(_ items: [URL], in directory: URL) {
+        navigate(to: directory)
+        guard !items.isEmpty else { return }
+        pendingReveal = (directory.standardizedFileURL, items)
+    }
 
     /// `remounting` opens a ZIP whatever the ZIP-browsing preference: for a
     /// location that was browsable when it was recorded (D103).
@@ -689,6 +700,7 @@ final class BrowserViewController: NSViewController, NSMenuDelegate, NSMenuItemV
         navigationGeneration += 1
         let generation = navigationGeneration
         pendingSelection = nil
+        pendingReveal = nil
         cancelPendingRename()
         isPreparingArchive = false
         syncReadOnly()
@@ -1200,6 +1212,9 @@ final class BrowserViewController: NSViewController, NSMenuDelegate, NSMenuItemV
     // MARK: - Context menu
 
     private var pendingSelection: String?
+    /// Items to select once `directory` is listed: what another application
+    /// asked Tursora to show (D115). Cleared by any later navigation.
+    private var pendingReveal: (directory: URL, items: [URL])?
 
     /// A result batch can move rows while a menu tracks. Keep the exact items
     /// used to construct that menu, rather than resolving its clicked row again.
@@ -1633,6 +1648,13 @@ final class BrowserViewController: NSViewController, NSMenuDelegate, NSMenuItemV
 
     private func restoreViewState() {
         if restorePendingWorkspaceView() { return }
+        if let reveal = pendingReveal {
+            pendingReveal = nil
+            if currentURL?.standardizedFileURL == reveal.directory {
+                fileView.select(urls: reveal.items)
+                return
+            }
+        }
         if let pendingSelection {
             self.pendingSelection = nil
             fileView.select(name: pendingSelection)

@@ -1,23 +1,27 @@
 import AppKit
 import UniformTypeIdentifiers
 
-/// Whether Tursora is the application macOS opens a folder with.
+/// Whether Tursora is the default file manager.
 ///
 /// macOS has no user-facing "default file manager" setting the way it has one
-/// for the browser or mail. What it has is the handler for the `public.folder`
-/// content type, which is what a double-clicked folder, an "open the enclosing
-/// folder" action and `open <dir>` all go through. Other file managers have
-/// long set it by writing `NSFileViewer` and a `LSHandlers` entry into
-/// LaunchServices' own preferences; Tursora asks the system instead, through
-/// `NSWorkspace.setDefaultApplication(at:toOpen:)`, so the user sees macOS's
-/// own confirmation and nothing is written behind their back (D86).
+/// for the browser or mail. It has two separate roles a file manager can hold:
 ///
-/// On macOS 26 that call refuses `public.folder` outright — measured on 26.7.2
-/// with Finder itself as the target, so it is not about Tursora's bundle — and
-/// the refusal is recognised and explained rather than passed through (D114).
+/// - **The folder role:** the handler for `public.folder`, which `open <dir>`
+///   and any application opening a folder URL go through. Tursora asks for it
+///   through `NSWorkspace.setDefaultApplication(at:toOpen:)`, so the user sees
+///   macOS's own confirmation (D86). macOS 26 and later refuse that request
+///   for every application, Finder included, and ignore a hand-written
+///   `LSHandlers` entry for the type, so the role stays with Finder (D114, D115).
+/// - **The file viewer:** `NSFileViewer` in the user's global defaults, which
+///   AppKit reads in every application when it shows a file — Show in Finder,
+///   Reveal in Finder, `open -R`. The named application receives the item as
+///   an ordinary open request. Still honoured where the folder role is refused,
+///   so it is what "Set Tursora as Default" can still claim there (D115).
 ///
-/// Nothing here caches: the answer is whatever LaunchServices says right now,
-/// because the user can change it in another application at any time.
+/// Double-clicking a folder in Finder's own window consults neither.
+///
+/// Nothing here caches: the answer is whatever the system says right now,
+/// because the user can change either role in another application at any time.
 enum DefaultFileManager {
 
     /// The type a folder is opened as.
@@ -125,9 +129,10 @@ enum DefaultFileManager {
     ///
     /// The system wraps it as `NSCocoaErrorDomain` 256, "The file couldn't be
     /// opened." — the same message a translocated bundle gets — with
-    /// `paramErr` (-50) underneath. Measured on macOS 26.7.2 with Finder as the
-    /// target, so no change to how Tursora is built or installed avoids it
-    /// (issue #38: an installed copy in /Applications got exactly this).
+    /// `paramErr` (-50) underneath. Measured on macOS 26.7.2 and 27.2.1 with
+    /// Finder, Tursora and a stub bundle as the target, so no change to how
+    /// Tursora is built or installed avoids it (issue #38: an installed copy
+    /// in /Applications got exactly this).
     static func isSystemRefusal(_ error: Error) -> Bool {
         let error = error as NSError
         guard error.domain == NSCocoaErrorDomain, error.code == NSFileReadUnknownError,
@@ -141,6 +146,96 @@ enum DefaultFileManager {
     static func failure(from error: Error) -> Error {
         isSystemRefusal(error) ? Failure.refusedBySystem : error
     }
+
+    /// Asks macOS to give folders back to Finder. Only reachable on a system
+    /// that let Tursora take the role in the first place.
+    static func handBackFolderRole(workspace: NSWorkspace = .shared,
+                                   completion: @escaping (Result<Void, Error>) -> Void) {
+        guard let finder = workspace.urlForApplication(withBundleIdentifier: "com.apple.finder") else {
+            completion(.success(())); return
+        }
+        workspace.setDefaultApplication(at: finder, toOpen: folderType) { error in
+            DispatchQueue.main.async {
+                if let error { completion(.failure(failure(from: error))) } else { completion(.success(())) }
+            }
+        }
+    }
+
+    // MARK: - The file viewer (`NSFileViewer`)
+
+    /// Where the file viewer is kept: one key in the user's global defaults,
+    /// the domain `defaults -g` reads and every application's AppKit consults.
+    /// A seam, so the suite never changes which application shows this
+    /// machine's files.
+    struct FileViewerSetting {
+        var read: () -> String?
+        /// nil removes the key. Returns whether the change was saved.
+        var write: (String?) -> Bool
+
+        static let key = "NSFileViewer"
+
+        /// Written through CFPreferences in the any-application domain:
+        /// `UserDefaults.standard` would write Tursora's own domain, which no
+        /// other application reads.
+        static let system = FileViewerSetting(
+            read: {
+                CFPreferencesCopyValue(key as CFString, kCFPreferencesAnyApplication,
+                                       kCFPreferencesCurrentUser, kCFPreferencesAnyHost) as? String
+            },
+            write: { value in
+                CFPreferencesSetValue(key as CFString, value as CFString?, kCFPreferencesAnyApplication,
+                                      kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
+                return CFPreferencesSynchronize(kCFPreferencesAnyApplication,
+                                                kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
+            })
+
+        /// Kept in memory only: for a headless run, and for the suite.
+        static func inMemory(_ initial: String? = nil) -> FileViewerSetting {
+            final class Box { var value: String? }
+            let box = Box()
+            box.value = initial
+            return FileViewerSetting(read: { box.value }, write: { box.value = $0; return true })
+        }
+    }
+
+    /// Whether `identifier` is the file viewer. Bundle identifiers are
+    /// case-insensitive to LaunchServices, so the comparison is too.
+    static func isFileViewer(_ identifier: String?, setting: FileViewerSetting) -> Bool {
+        guard let identifier, let current = setting.read() else { return false }
+        return current.caseInsensitiveCompare(identifier) == .orderedSame
+    }
+
+    /// Makes `identifier` the file viewer. Returns whether it now is: the
+    /// answer is read back rather than taken from the write.
+    @discardableResult
+    static func makeFileViewer(_ identifier: String, setting: FileViewerSetting) -> Bool {
+        _ = setting.write(identifier)
+        return isFileViewer(identifier, setting: setting)
+    }
+
+    /// Gives showing files back to Finder by removing the key — but only when
+    /// it names `identifier`: another file manager the user chose since is
+    /// theirs to keep. Returns whether `identifier` no longer holds the role.
+    @discardableResult
+    static func handBackFileViewer(_ identifier: String, setting: FileViewerSetting) -> Bool {
+        if isFileViewer(identifier, setting: setting) { _ = setting.write(nil) }
+        return !isFileViewer(identifier, setting: setting)
+    }
+
+    // MARK: - Wording
+
+    /// Why the folder role cannot be had. Measured, not inferred: the request
+    /// is refused with Finder itself as the target.
+    static let refusalExplanation = "This version of macOS does not let any application change which "
+        + "application opens folders. It refuses even Finder."
+
+    /// What the file viewer gives instead, and what it does not.
+    static let fileViewerOffer = "Tursora can still be where other applications show you a file: "
+        + "Show in Finder, Reveal in Finder and “open -R” will open Tursora with the item selected. "
+        + "Folders opened any other way keep opening in Finder."
+
+    /// The one-line state of the file viewer, for the settings line.
+    static let fileViewerSentence = "Show in Finder in other applications opens Tursora."
 
     /// What is left to the user when macOS will not hand over the role. Both
     /// routes reach `application(_:open:)`; the reporter of #38 confirmed the
@@ -161,45 +256,54 @@ enum DefaultFileManager {
             case .unusableLocation(let problem):
                 return problem.explanation
             case .refusedBySystem:
-                return "This version of macOS does not let any application change which application "
-                    + "opens folders — it refuses even Finder — so Tursora cannot take over that role. "
-                    + DefaultFileManager.refusalWorkaround
+                return DefaultFileManager.refusalExplanation + " " + DefaultFileManager.refusalWorkaround
             }
         }
     }
 
-    /// The settings line and its button, given everything that decides them.
-    /// Pure, so every combination is checked without touching LaunchServices.
+    /// The settings line and its buttons, given everything that decides them.
+    /// Pure, so every combination is checked without touching the system.
     struct SettingsLine: Equatable {
         var status: String
         var buttonEnabled: Bool
         var buttonTitle: String
+        /// "Use Finder Again": shown while Tursora holds either role.
+        var handBackVisible: Bool
     }
 
-    static func settingsLine(isCurrent: Bool, currentName: String?, problem: LocationProblem?,
-                             refused: Bool, isClaiming: Bool) -> SettingsLine {
-        if isCurrent {
-            return SettingsLine(status: statusText(isCurrent: true, currentName: currentName),
-                                buttonEnabled: false, buttonTitle: "Tursora Is the Default")
+    static func settingsLine(holdsFolderRole: Bool, isFileViewer: Bool, currentName: String?,
+                             problem: LocationProblem?, refused: Bool, isClaiming: Bool) -> SettingsLine {
+        let handBack = holdsFolderRole || isFileViewer
+        if holdsFolderRole && isFileViewer {
+            return SettingsLine(status: "Tursora opens folders and shows files for other applications.",
+                                buttonEnabled: false, buttonTitle: "Tursora Is the Default",
+                                handBackVisible: true)
         }
-        let title = "Set Tursora as Default"
+        // After a refusal, pressing again cannot change the folder role; what
+        // it still offers is the file viewer, and the title says so.
+        let title = refused && !holdsFolderRole ? "Use Tursora for Show in Finder" : "Set Tursora as Default"
         // Say why the button cannot work before it is pressed.
-        if let problem {
-            return SettingsLine(status: problem.explanation, buttonEnabled: false, buttonTitle: title)
+        if let problem, !holdsFolderRole {
+            return SettingsLine(status: problem.explanation, buttonEnabled: false, buttonTitle: title,
+                                handBackVisible: handBack)
         }
-        let status = statusText(isCurrent: false, currentName: currentName)
-        // Once macOS has refused, every later request is refused the same way:
-        // the button stays off and the line keeps saying why.
-        if refused {
-            return SettingsLine(status: status + " macOS does not let Tursora change that. " + refusalWorkaround,
-                                buttonEnabled: false, buttonTitle: title)
+        var status = statusText(isCurrent: holdsFolderRole, currentName: currentName)
+        if refused && !holdsFolderRole { status += " macOS does not let any application change that." }
+        if isFileViewer {
+            status += " " + fileViewerSentence
+        } else if refused && !holdsFolderRole {
+            status += " " + refusalWorkaround
         }
-        // Never re-enable while the system's confirmation is still up: any
-        // unrelated refresh would otherwise arm a second concurrent request.
-        return SettingsLine(status: status, buttonEnabled: !isClaiming, buttonTitle: title)
+        // Nothing is left to claim once macOS has refused the folder role and
+        // Tursora already shows files. Never re-enable while a request is
+        // outstanding either: any unrelated refresh would otherwise arm a
+        // second concurrent one.
+        let nothingLeft = refused && isFileViewer
+        return SettingsLine(status: status, buttonEnabled: !isClaiming && !nothingLeft,
+                            buttonTitle: title, handBackVisible: handBack)
     }
 
-    /// What the settings line says, given the current state. Pure, so the
+    /// What the settings line says about the folder role. Pure, so the
     /// wording is checked without touching LaunchServices.
     static func statusText(isCurrent: Bool, currentName: String?) -> String {
         if isCurrent { return "Tursora opens folders." }
