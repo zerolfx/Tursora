@@ -82,7 +82,10 @@ struct TerminalPanelPresentation: Equatable {
               components.scheme?.lowercased() == "file",
               components.user == nil, components.password == nil, components.port == nil,
               components.query == nil, components.fragment == nil, components.path.hasPrefix("/"),
-              !components.path.contains("\0"), components.path.utf8.count <= 32_768 else { return nil }
+              // Foundation on macOS 27.2 leaves `%00` encoded in `path` instead
+              // of decoding it to NUL, so the encoded form is refused as well.
+              !components.path.contains("\0"), !components.percentEncodedPath.lowercased().contains("%00"),
+              components.path.utf8.count <= 32_768 else { return nil }
         let host = components.host?.lowercased() ?? ""
         let names = Set(localHostNames.map { $0.lowercased() })
         guard host.isEmpty || host == "localhost" || names.contains(host) else { return nil }
