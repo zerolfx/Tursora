@@ -98,6 +98,8 @@ Smoke-suite consolidation is implemented: status geometry, common IME/model rule
 
 ## Known small gaps
 
+- **Becoming the folder handler on macOS 26.** The supported `setDefaultApplication(at:toOpen:)` refuses `public.folder` there for every application, Finder included, and Settings now says so (D114). Two unsupported routes remain, and choosing one is an owner decision: the deprecated `LSSetDefaultRoleHandlerForContentType`, and writing `NSFileViewer` with an `LSHandlers` entry, which D86 rejected. Neither has been tried on macOS 26, because trying one changes how the test machine opens folders. The reporter of #38 says the manual write did not help, but not how it was tested ([record](research/default-folder-handler-macos-26.md)).
+
 - In the column view every directory-change broadcast reloads every open column, so a column's scroll position is lost when a file appears or vanishes anywhere in the chain; the selection and the open chain are restored, and each column is listed once per reload rather than on every delegate callback. Keeping per-column scroll needs a per-column diff against the listing snapshot, deferred (2026-09-15).
 
 - ⌘W does not close the Settings window; a window-level close command and a matching regression check still need to be added; found during this round's CUA pass on 2026-09-12.

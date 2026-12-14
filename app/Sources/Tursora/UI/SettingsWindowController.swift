@@ -19,6 +19,17 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTa
     let defaultFileManagerStatus = NSTextField.detail("")
     /// True while macOS's own confirmation for the folder role is up.
     private(set) var isClaimingFolderRole = false
+    /// Set once macOS has refused the folder role (D114). Every later request
+    /// would be refused the same way, so the button stays off for the rest of
+    /// the run. Not persisted: nothing about the role is remembered across
+    /// launches (D86), and a system update may lift the refusal.
+    private(set) var folderRoleRefused = false
+    /// Where the running bundle's location is judged. A seam for the smoke
+    /// test, whose bare executable always has a location problem and would
+    /// otherwise hide every other state of the line.
+    var folderRoleLocationProblem: () -> DefaultFileManager.LocationProblem? = {
+        DefaultFileManager.locationProblem()
+    }
     let workspaceSaveMessage = NSTextField(wrappingLabelWithString: "")
     let retryWorkspaceSave = NSButton(title: "Retry Saving Workspace", target: nil, action: nil)
     let generalScrollView = NSScrollView()
@@ -315,18 +326,19 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTa
     /// without anything telling us.
     func syncDefaultFileManager() {
         let isCurrent = DefaultFileManager.isCurrent()
-        // Say why the button cannot work before it is pressed. LaunchServices
-        // refuses an application in a temporary or read-only location, and its
-        // own error is "The file couldn't be opened." — which sent the owner
-        // looking for a bug in Tursora rather than moving the app.
-        let problem = isCurrent ? nil : DefaultFileManager.locationProblem()
-        defaultFileManagerStatus.stringValue = problem?.explanation
-            ?? DefaultFileManager.statusText(isCurrent: isCurrent,
-                                             currentName: DefaultFileManager.currentHandlerName())
-        // Never re-enable while the system's confirmation is still up: any
-        // unrelated refresh would otherwise arm a second concurrent request.
-        defaultFileManagerButton.isEnabled = !isCurrent && !isClaimingFolderRole && problem == nil
-        defaultFileManagerButton.title = isCurrent ? "Tursora Is the Default" : "Set Tursora as Default"
+        // LaunchServices refuses an application in a temporary or read-only
+        // location, and its own error is "The file couldn't be opened." — which
+        // sent the owner looking for a bug in Tursora rather than moving the
+        // app — so the location is diagnosed before the button is pressed.
+        let line = DefaultFileManager.settingsLine(
+            isCurrent: isCurrent,
+            currentName: isCurrent ? nil : DefaultFileManager.currentHandlerName(),
+            problem: isCurrent ? nil : folderRoleLocationProblem(),
+            refused: folderRoleRefused,
+            isClaiming: isClaimingFolderRole)
+        defaultFileManagerStatus.stringValue = line.status
+        defaultFileManagerButton.isEnabled = line.buttonEnabled
+        defaultFileManagerButton.title = line.buttonTitle
     }
 
     /// The role can be handed to another application while this window sits
@@ -338,29 +350,35 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTa
         isClaimingFolderRole = true
         defaultFileManagerButton.isEnabled = false
         DefaultFileManager.makeCurrent { [weak self] result in
-            guard let self else { return }
-            self.isClaimingFolderRole = false
-            if case .failure(let error) = result {
-                // A headless run must never raise a sheet (AGENTS rule 2), and
-                // a sheet on a window the user has closed is a sheet nobody
-                // sees — that case gets an ordinary alert instead.
-                if SmokeTest.isRequested {
-                    print("default file manager: \(error.localizedDescription)")
+            self?.finishClaimingFolderRole(result)
+        }
+    }
+
+    /// Separate from the request so the smoke test can hand it a refusal
+    /// without asking LaunchServices for anything.
+    func finishClaimingFolderRole(_ result: Result<Void, Error>) {
+        isClaimingFolderRole = false
+        if case .failure(let error) = result {
+            if case .refusedBySystem? = error as? DefaultFileManager.Failure { folderRoleRefused = true }
+            // A headless run must never raise a sheet (AGENTS rule 2), and
+            // a sheet on a window the user has closed is a sheet nobody
+            // sees — that case gets an ordinary alert instead.
+            if SmokeTest.isRequested {
+                print("default file manager: \(error.localizedDescription)")
+            } else {
+                let alert = NSAlert()
+                alert.messageText = "Tursora could not become the default."
+                alert.informativeText = error.localizedDescription
+                if let window, window.isVisible {
+                    alert.beginSheetModal(for: window) { _ in }
                 } else {
-                    let alert = NSAlert()
-                    alert.messageText = "Tursora could not become the default."
-                    alert.informativeText = error.localizedDescription
-                    if let window = self.window, window.isVisible {
-                        alert.beginSheetModal(for: window) { _ in }
-                    } else {
-                        alert.runModal()
-                    }
+                    alert.runModal()
                 }
             }
-            // Either way the truth comes from LaunchServices, not from the
-            // result: the user may have declined the system's confirmation.
-            self.syncDefaultFileManager()
         }
+        // Either way the truth comes from LaunchServices, not from the
+        // result: the user may have declined the system's confirmation.
+        syncDefaultFileManager()
     }
 }
 

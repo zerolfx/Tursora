@@ -13,6 +13,7 @@ User-visible changes are recorded here. Add changes under Unreleased, then move 
 
 ### Fixed
 
+- **Set Tursora as Default** on macOS 26 no longer fails with only "The file couldn't be opened." macOS 26 refuses to let any application, Finder included, change which application opens folders. Tursora now says so, explains how to open a folder in Tursora instead (its Dock icon, or `open -a Tursora` in Terminal), and keeps the button off after the refusal ([#38](https://github.com/zerolfx/Tursora/issues/38)).
 - Changing zoom, icon previews or recursive folder-size calculation keeps the selected files and scroll position.
 - New Folder registers its own Undo/Redo, and New Folder with Selection groups the folder and moved items into one undo operation.
 - Batch rename rejects overflowing sequence numbers and overlapping parent/child selections before changing files.

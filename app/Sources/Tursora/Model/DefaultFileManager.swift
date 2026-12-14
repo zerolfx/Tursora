@@ -12,6 +12,10 @@ import UniformTypeIdentifiers
 /// `NSWorkspace.setDefaultApplication(at:toOpen:)`, so the user sees macOS's
 /// own confirmation and nothing is written behind their back (D86).
 ///
+/// On macOS 26 that call refuses `public.folder` outright — measured on 26.7.2
+/// with Finder itself as the target, so it is not about Tursora's bundle — and
+/// the refusal is recognised and explained rather than passed through (D114).
+///
 /// Nothing here caches: the answer is whatever LaunchServices says right now,
 /// because the user can change it in another application at any time.
 enum DefaultFileManager {
@@ -111,14 +115,44 @@ enum DefaultFileManager {
         }
         workspace.setDefaultApplication(at: url, toOpen: folderType) { error in
             DispatchQueue.main.async {
-                if let error { completion(.failure(error)) } else { completion(.success(())) }
+                if let error { completion(.failure(failure(from: error))) } else { completion(.success(())) }
             }
         }
     }
 
+    /// Whether `error` is macOS refusing the folder role itself, rather than
+    /// refusing this particular bundle.
+    ///
+    /// The system wraps it as `NSCocoaErrorDomain` 256, "The file couldn't be
+    /// opened." — the same message a translocated bundle gets — with
+    /// `paramErr` (-50) underneath. Measured on macOS 26.7.2 with Finder as the
+    /// target, so no change to how Tursora is built or installed avoids it
+    /// (issue #38: an installed copy in /Applications got exactly this).
+    static func isSystemRefusal(_ error: Error) -> Bool {
+        let error = error as NSError
+        guard error.domain == NSCocoaErrorDomain, error.code == NSFileReadUnknownError,
+              let underlying = error.userInfo[NSUnderlyingErrorKey] as? NSError else { return false }
+        return underlying.domain == NSOSStatusErrorDomain && underlying.code == Int(paramErr)
+    }
+
+    /// The error the caller sees: a recognised refusal becomes one the user can
+    /// read; anything else passes through untouched, so an unexpected failure
+    /// still shows the system's own words.
+    static func failure(from error: Error) -> Error {
+        isSystemRefusal(error) ? Failure.refusedBySystem : error
+    }
+
+    /// What is left to the user when macOS will not hand over the role. Both
+    /// routes reach `application(_:open:)`; the reporter of #38 confirmed the
+    /// Terminal one (`open -b`) on the same system that refused.
+    static let refusalWorkaround = "To open a folder in Tursora, drop it on Tursora's Dock icon, "
+        + "or run “open -a Tursora” followed by the folder in Terminal."
+
     enum Failure: LocalizedError {
         case notAnApplication
         case unusableLocation(LocationProblem)
+        /// macOS refused to change the application that opens folders.
+        case refusedBySystem
 
         var errorDescription: String? {
             switch self {
@@ -126,8 +160,43 @@ enum DefaultFileManager {
                 return LocationProblem.notAnApplication.explanation
             case .unusableLocation(let problem):
                 return problem.explanation
+            case .refusedBySystem:
+                return "This version of macOS does not let any application change which application "
+                    + "opens folders — it refuses even Finder — so Tursora cannot take over that role. "
+                    + DefaultFileManager.refusalWorkaround
             }
         }
+    }
+
+    /// The settings line and its button, given everything that decides them.
+    /// Pure, so every combination is checked without touching LaunchServices.
+    struct SettingsLine: Equatable {
+        var status: String
+        var buttonEnabled: Bool
+        var buttonTitle: String
+    }
+
+    static func settingsLine(isCurrent: Bool, currentName: String?, problem: LocationProblem?,
+                             refused: Bool, isClaiming: Bool) -> SettingsLine {
+        if isCurrent {
+            return SettingsLine(status: statusText(isCurrent: true, currentName: currentName),
+                                buttonEnabled: false, buttonTitle: "Tursora Is the Default")
+        }
+        let title = "Set Tursora as Default"
+        // Say why the button cannot work before it is pressed.
+        if let problem {
+            return SettingsLine(status: problem.explanation, buttonEnabled: false, buttonTitle: title)
+        }
+        let status = statusText(isCurrent: false, currentName: currentName)
+        // Once macOS has refused, every later request is refused the same way:
+        // the button stays off and the line keeps saying why.
+        if refused {
+            return SettingsLine(status: status + " macOS does not let Tursora change that. " + refusalWorkaround,
+                                buttonEnabled: false, buttonTitle: title)
+        }
+        // Never re-enable while the system's confirmation is still up: any
+        // unrelated refresh would otherwise arm a second concurrent request.
+        return SettingsLine(status: status, buttonEnabled: !isClaiming, buttonTitle: title)
     }
 
     /// What the settings line says, given the current state. Pure, so the

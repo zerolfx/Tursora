@@ -270,6 +270,90 @@ enum SettingsSmokeTests: SmokeSuite {
         check("handler: the button stays disabled while a request is outstanding",
               !controller.defaultFileManagerButton.isEnabled || !controller.isClaimingFolderRole)
         controller.close()
+
+        defaultFileManagerRefusal()
+    }
+
+    /// Issue #38: macOS 26 refuses the folder role for every application, even
+    /// Finder. The refusal is built here rather than provoked — provoking it
+    /// means asking LaunchServices to change the machine's folder handler.
+    static func defaultFileManagerRefusal() {
+        print("== default folder handler: system refusal ==")
+        // The shape measured on macOS 26.7.2 (research/default-folder-handler-macos-26.md).
+        let refusal = NSError(domain: NSCocoaErrorDomain, code: NSFileReadUnknownError, userInfo: [
+            NSUnderlyingErrorKey: NSError(domain: NSOSStatusErrorDomain, code: Int(paramErr))])
+        let bare = NSError(domain: NSCocoaErrorDomain, code: NSFileReadUnknownError)
+        let otherUnderlying = NSError(domain: NSCocoaErrorDomain, code: NSFileReadUnknownError, userInfo: [
+            NSUnderlyingErrorKey: NSError(domain: NSOSStatusErrorDomain, code: -10814)])
+        check("refusal: the measured error is recognised as macOS refusing the role",
+              DefaultFileManager.isSystemRefusal(refusal))
+        check("refusal: the same message without paramErr underneath is not",
+              !DefaultFileManager.isSystemRefusal(bare) && !DefaultFileManager.isSystemRefusal(otherUnderlying))
+        check("refusal: a bare paramErr is not either",
+              !DefaultFileManager.isSystemRefusal(NSError(domain: NSOSStatusErrorDomain, code: Int(paramErr))))
+
+        let mapped = DefaultFileManager.failure(from: refusal)
+        let isRefusal: Bool = {
+            if case .refusedBySystem? = mapped as? DefaultFileManager.Failure { return true }
+            return false
+        }()
+        check("refusal: it reaches the caller as a failure of its own", isRefusal, "\(mapped)")
+        let message = mapped.localizedDescription
+        check("refusal: the user no longer reads only “The file couldn’t be opened.”",
+              !message.contains("couldn’t be opened") && !message.contains("couldn't be opened"), message)
+        check("refusal: it says what still opens a folder in Tursora",
+              message.contains("Dock icon") && message.contains("open -a Tursora"), message)
+        check("refusal: an unrecognised failure passes through with the system's own words",
+              (DefaultFileManager.failure(from: bare) as NSError) === bare)
+
+        // The line, every combination that matters, as a pure function.
+        typealias Line = DefaultFileManager.SettingsLine
+        func line(current: Bool = false, problem: DefaultFileManager.LocationProblem? = nil,
+                  refused: Bool = false, claiming: Bool = false) -> Line {
+            DefaultFileManager.settingsLine(isCurrent: current, currentName: current ? "Tursora" : "Finder",
+                                            problem: problem, refused: refused, isClaiming: claiming)
+        }
+        let offered = Line(status: "Folders open in Finder.", buttonEnabled: true, buttonTitle: "Set Tursora as Default")
+        check("refusal: before any refusal the button is offered", line() == offered, "\(line())")
+        check("refusal: and withheld while a request is outstanding",
+              line(claiming: true) == Line(status: offered.status, buttonEnabled: false, buttonTitle: offered.buttonTitle))
+        let refused = line(refused: true)
+        check("refusal: after a refusal the line still names the handler, then says why and what to do",
+              refused.status.hasPrefix("Folders open in Finder. macOS does not let Tursora change that. ")
+                  && refused.status.hasSuffix(DefaultFileManager.refusalWorkaround), refused.status)
+        check("refusal: and the button stays off", !refused.buttonEnabled && refused.buttonTitle == offered.buttonTitle)
+        check("refusal: holding the role outranks an earlier refusal",
+              line(current: true, refused: true)
+                  == Line(status: "Tursora opens folders.", buttonEnabled: false, buttonTitle: "Tursora Is the Default"))
+        check("refusal: a location problem is still the reason given",
+              line(problem: .temporary, refused: true)
+                  == Line(status: DefaultFileManager.LocationProblem.temporary.explanation,
+                          buttonEnabled: false, buttonTitle: offered.buttonTitle))
+
+        // The UI path. The bare executable always has a location problem, which
+        // would mask every other state, so the seam stands in for an installed copy.
+        let controller = SettingsWindowController()
+        _ = controller.window
+        controller.folderRoleLocationProblem = { nil }
+        controller.syncDefaultFileManager()
+        let before = controller.defaultFileManagerStatus.stringValue
+        check("refusal: an installed copy that is not the default is offered the button",
+              controller.defaultFileManagerButton.isEnabled && before.hasPrefix("Folders open in "), before)
+        controller.finishClaimingFolderRole(.failure(otherUnderlying))
+        check("refusal: an unrecognised failure leaves the button offered",
+              !controller.folderRoleRefused && controller.defaultFileManagerButton.isEnabled
+                  && controller.defaultFileManagerStatus.stringValue == before)
+        controller.finishClaimingFolderRole(.failure(mapped))
+        controller.syncDefaultFileManager()   // what bringing the window forward again does
+        let after = controller.defaultFileManagerStatus.stringValue
+        check("refusal: the controller keeps the refusal when the window comes forward again",
+              controller.folderRoleRefused && !controller.defaultFileManagerButton.isEnabled
+                  && after.hasPrefix(before + " macOS does not let Tursora change that."), after)
+        controller.close()
+        let fresh = SettingsWindowController()
+        _ = fresh.window
+        check("refusal: it is not remembered beyond the controller that saw it", !fresh.folderRoleRefused)
+        fresh.close()
     }
 
 }
