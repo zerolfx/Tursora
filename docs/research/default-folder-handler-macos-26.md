@@ -27,7 +27,7 @@ What this shows:
 - **The call works on this system for an ordinary type.** It succeeded outright for an ad-hoc-signed bundle in an ordinary location. For a different bundle that claims the type only as a Viewer, it got as far as the user's confirmation instead of failing.
 - **It refuses `public.folder` with a parameter error even when the target is Finder**, which already holds the role. So the refusal is about the type, and no change to how Tursora is signed, declared or installed can avoid it.
 
-**Inferred, not measured:** that Tursora's own request fails with the same underlying `paramErr`. The reporter's message is identical, but only its top-level text is known. The probe ran as a command-line tool, not inside an application bundle; the ordinary-type rows show that this context can set handlers.
+**Inferred in this round:** that Tursora's own request fails with the same underlying `paramErr`. The reporter's message is identical, but only its top-level text is known. The packaged build later confirmed it indirectly: it took the refusal path, which only that error shape reaches (see [Computer-use verification](#computer-use-verification)). The error itself was never logged. The probe ran as a command-line tool, not inside an application bundle; the ordinary-type rows show that this context can set handlers.
 
 ## Another file manager
 
