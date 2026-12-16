@@ -4,6 +4,8 @@ User-visible changes are recorded here. Add changes under Unreleased, then move 
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-17
+
 ### Added
 
 - **View → Show View Options (⌘J)** gathers view mode, sorting, grouping, icon size, preview and column controls in a panel that follows the active pane. List and column-view widths are remembered with folder settings, with default and reset actions.
@@ -224,7 +226,8 @@ First release of Tursora, a native macOS file manager built with Swift and AppKi
 
 Earlier implementation notes and historical verification counts are preserved in [Development history](docs/DEVELOPMENT_HISTORY.md). Use the [documentation index](docs/README.md) to find feature-specific verification and remaining limits.
 
-[Unreleased]: https://github.com/zerolfx/Tursora/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/zerolfx/Tursora/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/zerolfx/Tursora/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/zerolfx/Tursora/compare/v0.4.3...v0.5.0
 [0.4.3]: https://github.com/zerolfx/Tursora/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/zerolfx/Tursora/compare/v0.4.1...v0.4.2
