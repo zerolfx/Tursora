@@ -209,8 +209,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         }
         // Cascade new windows instead of stacking them exactly on top of each other.
         if cascade, let last = windowControllers.dropLast().last?.window, let w = wc.window {
-            w.setFrameTopLeftPoint(last.cascadeTopLeft(from: last.frame.origin.applying(
-                CGAffineTransform(translationX: 0, y: last.frame.height))))
+            MainWindowController.cascade(w, from: last)
         }
         if show {
             activeWorkspaceWindow = wc

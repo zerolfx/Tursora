@@ -416,6 +416,7 @@ enum WorkspaceSessionSmokeTests: SmokeSuite {
         check("window size: the minimum-size frame issue #40 saved is discarded for the default",
               window.contentRect(forFrameRect: window.frame).size == MainWindowController.defaultContentSize,
               "\(window.frame) from \(collapsed)")
+        cascadeChecks(screen: screen)
         check("window size: a descriptor's size is its third and fourth fields",
               MainWindowController.descriptorSize("210 687 560 360 0 0 1920 1050") == NSSize(width: 560, height: 360)
               && MainWindowController.descriptorSize("garbage") == nil)
@@ -424,6 +425,28 @@ enum WorkspaceSessionSmokeTests: SmokeSuite {
               MainWindowController.isCollapsedFrame(minimum, minimum: minimum)
               && !MainWindowController.isCollapsedFrame(NSSize(width: 560, height: 700), minimum: minimum)
               && !MainWindowController.isCollapsedFrame(NSSize(width: 900, height: 360), minimum: minimum))
+    }
+
+    /// File ▸ New Window cascades from the last window without moving it: a
+    /// move, even to where the window already is, untiles a tiled window
+    /// (measured in the packaged app). Tiling cannot be reached headlessly,
+    /// so the check counts frame changes on the window cascaded from.
+    @MainActor private static func cascadeChecks(screen: NSRect) {
+        let style: NSWindow.StyleMask = [.titled, .closable, .miniaturizable, .resizable]
+        let last = FrameCountingWindow(contentRect: NSRect(x: screen.minX + 60, y: screen.minY + 60, width: 900, height: 600),
+                                       styleMask: style, backing: .buffered, defer: true)
+        let next = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 600), styleMask: style, backing: .buffered, defer: true)
+        last.isReleasedWhenClosed = false
+        next.isReleasedWhenClosed = false
+        let anchor = last.frame
+        last.frameChanges = 0
+        MainWindowController.cascade(next, from: last)
+        check("window size: a new window cascades without moving the window it cascades from",
+              last.frameChanges == 0 && last.frame == anchor, "\(last.frameChanges) frame changes, \(last.frame) vs \(anchor)")
+        check("window size: a new window opens one step down and to the right of the last",
+              next.frame.minX > anchor.minX && next.frame.maxY < anchor.maxY
+              && next.frame.minX - anchor.minX < 80 && anchor.maxY - next.frame.maxY < 80,
+              "\(next.frame) from \(anchor)")
     }
 
     private static func geometryChecks() {
@@ -694,4 +717,21 @@ enum WorkspaceSessionSmokeTests: SmokeSuite {
         return containsError(pane.view)
     }
 
+}
+
+/// Counts every frame change, including one to the frame the window already has.
+private final class FrameCountingWindow: NSWindow {
+    var frameChanges = 0
+    override func setFrame(_ frameRect: NSRect, display flag: Bool) {
+        frameChanges += 1
+        super.setFrame(frameRect, display: flag)
+    }
+    override func setFrameOrigin(_ point: NSPoint) {
+        frameChanges += 1
+        super.setFrameOrigin(point)
+    }
+    override func setFrameTopLeftPoint(_ point: NSPoint) {
+        frameChanges += 1
+        super.setFrameTopLeftPoint(point)
+    }
 }
