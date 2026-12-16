@@ -48,7 +48,7 @@ Tag creation and release creation are separate GitHub operations. If publishing 
 
 ## 0.6.0 preparation (2026-12-17)
 
-Everyday file commands, View Options and workspace continuity from September; file-operation hardening; Set Tursora as Default explaining macOS 26's refusal; and the fix for issue #40 (new windows at the minimum) with what was adopted from the two forks. It ships with one known gap, recorded rather than fixed: dragging out of the column view does not start. See [the 0.6.0 record](research/release-0.6.0.md).
+Everyday file commands, View Options and workspace continuity from September; file-operation hardening; Set Tursora as Default explaining macOS 26's refusal; and the fix for issue #40 (new windows at the minimum) with what was adopted from the two forks. It ships with one known gap, recorded rather than fixed: dragging out of the column view does not start. [0.6.0 is published](https://github.com/zerolfx/Tursora/releases/tag/v0.6.0) from `323f6714380daf66d6e45ea824b6dc61989c4807`, build `1797442603`, by [Release 49863198956](https://github.com/zerolfx/Tursora/actions/runs/49863198956). See [the 0.6.0 record](research/release-0.6.0.md).
 
 The #40 fix was first verified only under the isolated test domain, which turns frame autosave off; checking the packaged app on the real domain found that File ▸ New Window untiled a tiled first window and overwrote the remembered size, a bug older than the fix. **A check under the isolated domain says nothing about window frames.** Back up the real domain, check there, and restore it.
 
