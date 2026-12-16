@@ -102,6 +102,9 @@ Smoke-suite consolidation is implemented: status geometry, common IME/model rule
 
 - **Reveals pile up windows.** With Tursora as the file viewer, every Show in Finder opens a new window. Workspace restoration brings those windows back on the next launch. A reveal into a folder that an open window already shows could reuse that window instead. Whether Finder does exactly that is inferred and still unmeasured. Measured on the packaged build ([record](research/default-folder-handler-macos-26.md)).
 
+- **Dragging out of the column view never starts** (seen on screen 2026-12-16, [record](research/column-view.md#dragging-out-of-the-column-view-does-not-start-2026-12-16)). The cause inside `NSBrowser` was not traced; the first step is to find whether AppKit ever calls `browser(_:writeRowsWith:inColumn:to:)`, before considering replacing the browser (which reverses D84).
+- The sidebar's Applications favourite opens `~/Applications` rather than Finder's `/Applications`, and Tursora hides `/Applications/Safari.app` (a hidden-flagged symlink) that Finder lists ([GAP-vs-FINDER](gaps/GAP-vs-FINDER.md)).
+
 - In the column view every directory-change broadcast reloads every open column, so a column's scroll position is lost when a file appears or vanishes anywhere in the chain; the selection and the open chain are restored, and each column is listed once per reload rather than on every delegate callback. Keeping per-column scroll needs a per-column diff against the listing snapshot, deferred (2026-09-15).
 
 - ⌘W does not close the Settings window; a window-level close command and a matching regression check still need to be added; found during this round's CUA pass on 2026-09-12.
