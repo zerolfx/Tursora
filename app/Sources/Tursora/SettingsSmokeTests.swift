@@ -256,6 +256,11 @@ enum SettingsSmokeTests: SmokeSuite {
               title == (claimsTheRole ? "Tursora Is the Default" : "Set Tursora as Default")
                   && controller.defaultFileManagerButton.isEnabled == (!claimsTheRole && !problemShown),
               "line=\(line) title=\(title) enabled=\(controller.defaultFileManagerButton.isEnabled)")
+        check("handler: a headless run keeps the file viewer in memory, never in the user's defaults",
+              controller.fileViewerSetting.read() == nil
+                  && !DefaultFileManager.isFileViewer(controller.fileViewerIdentifier(), setting: controller.fileViewerSetting))
+        check("handler: Use Finder Again is offered only while Tursora holds a role",
+              controller.useFinderButton.isHidden == !claimsTheRole)
         // A push button stretched to the pane's width reads as a banner, with
         // its title stranded in the middle of an empty bar.
         controller.window?.contentView?.layoutSubtreeIfNeeded()
@@ -264,12 +269,200 @@ enum SettingsSmokeTests: SmokeSuite {
         check("handler: the button is button-sized, not a full-width banner",
               paneWidth > 0 && buttonWidth > 0 && buttonWidth < paneWidth * 0.75,
               "button=\(Int(buttonWidth)) pane=\(Int(paneWidth))")
+        // The row holding the buttons must not take the window's spare height,
+        // or the button floats far below the line it acts on.
+        let rowHeight = controller.defaultFileManagerButtons.frame.height
+        let buttonHeight = controller.defaultFileManagerButton.frame.height
+        let status = controller.defaultFileManagerStatus.frame, row = controller.defaultFileManagerButtons.frame
+        let gap = max(row.minY - status.maxY, status.minY - row.maxY)   // whichever way the stack is flipped
+        check("handler: the buttons sit directly under the line, not in the window's spare height",
+              buttonHeight > 0 && rowHeight <= buttonHeight + 2 && abs(gap) < 30,
+              "row=\(Int(rowHeight)) button=\(Int(buttonHeight)) gap=\(Int(gap))")
 
         // A pending system confirmation must not be re-armed by a refresh.
         controller.makeDefaultFileManager(nil)
         check("handler: the button stays disabled while a request is outstanding",
               !controller.defaultFileManagerButton.isEnabled || !controller.isClaimingFolderRole)
         controller.close()
+
+        defaultFileManagerRefusal()
+    }
+
+    /// Issue #38: macOS 26 refuses the folder role for every application, even
+    /// Finder. The refusal is built here rather than provoked — provoking it
+    /// means asking LaunchServices to change the machine's folder handler.
+    static func defaultFileManagerRefusal() {
+        print("== default folder handler: system refusal ==")
+        // The shape measured on macOS 26.7.2 (research/default-folder-handler-macos-26.md).
+        let refusal = NSError(domain: NSCocoaErrorDomain, code: NSFileReadUnknownError, userInfo: [
+            NSUnderlyingErrorKey: NSError(domain: NSOSStatusErrorDomain, code: Int(paramErr))])
+        let bare = NSError(domain: NSCocoaErrorDomain, code: NSFileReadUnknownError)
+        let otherUnderlying = NSError(domain: NSCocoaErrorDomain, code: NSFileReadUnknownError, userInfo: [
+            NSUnderlyingErrorKey: NSError(domain: NSOSStatusErrorDomain, code: -10814)])
+        check("refusal: the measured error is recognised as macOS refusing the role",
+              DefaultFileManager.isSystemRefusal(refusal))
+        check("refusal: the same message without paramErr underneath is not",
+              !DefaultFileManager.isSystemRefusal(bare) && !DefaultFileManager.isSystemRefusal(otherUnderlying))
+        check("refusal: a bare paramErr is not either",
+              !DefaultFileManager.isSystemRefusal(NSError(domain: NSOSStatusErrorDomain, code: Int(paramErr))))
+
+        let mapped = DefaultFileManager.failure(from: refusal)
+        let isRefusal: Bool = {
+            if case .refusedBySystem? = mapped as? DefaultFileManager.Failure { return true }
+            return false
+        }()
+        check("refusal: it reaches the caller as a failure of its own", isRefusal, "\(mapped)")
+        let message = mapped.localizedDescription
+        check("refusal: the user no longer reads only “The file couldn’t be opened.”",
+              !message.contains("couldn’t be opened") && !message.contains("couldn't be opened"), message)
+        check("refusal: it says what still opens a folder in Tursora",
+              message.contains("Dock icon") && message.contains("open -a Tursora"), message)
+        check("refusal: an unrecognised failure passes through with the system's own words",
+              (DefaultFileManager.failure(from: bare) as NSError) === bare)
+
+        // The line, every combination that matters, as a pure function.
+        typealias Line = DefaultFileManager.SettingsLine
+        func line(holds: Bool = false, viewer: Bool = false, problem: DefaultFileManager.LocationProblem? = nil,
+                  refused: Bool = false, claiming: Bool = false) -> Line {
+            DefaultFileManager.settingsLine(holdsFolderRole: holds, isFileViewer: viewer,
+                                            currentName: holds ? "Tursora" : "Finder",
+                                            problem: problem, refused: refused, isClaiming: claiming)
+        }
+        let set = "Set Tursora as Default", offer = "Use Tursora for Show in Finder"
+        let refusedLine = "Folders open in Finder. macOS does not let any application change that."
+        let offered = Line(status: "Folders open in Finder.", buttonEnabled: true, buttonTitle: set, handBackVisible: false)
+        check("line: before any refusal the button is offered", line() == offered, "\(line())")
+        check("line: and withheld while a request is outstanding",
+              line(claiming: true) == Line(status: offered.status, buttonEnabled: false, buttonTitle: set, handBackVisible: false))
+        check("line: after a refusal it names the handler, says why and what still works, and offers the file viewer",
+              line(refused: true) == Line(status: refusedLine + " " + DefaultFileManager.refusalWorkaround,
+                                          buttonEnabled: true, buttonTitle: offer, handBackVisible: false),
+              line(refused: true).status)
+        check("line: once Tursora shows files too there is nothing left to press, only to undo",
+              line(viewer: true, refused: true) == Line(status: refusedLine + " " + DefaultFileManager.fileViewerSentence,
+                                                        buttonEnabled: false, buttonTitle: offer, handBackVisible: true))
+        check("line: after a relaunch the file viewer is still reported, and the folder role can be asked for again",
+              line(viewer: true) == Line(status: "Folders open in Finder. " + DefaultFileManager.fileViewerSentence,
+                                         buttonEnabled: true, buttonTitle: set, handBackVisible: true))
+        let both = Line(status: "Tursora opens folders and shows files for other applications.",
+                        buttonEnabled: false, buttonTitle: "Tursora Is the Default", handBackVisible: true)
+        check("line: holding both roles is the default", line(holds: true, viewer: true) == both)
+        check("line: holding both outranks an earlier refusal", line(holds: true, viewer: true, refused: true) == both)
+        check("line: the folder role alone still offers the file viewer",
+              line(holds: true) == Line(status: "Tursora opens folders.", buttonEnabled: true, buttonTitle: set,
+                                        handBackVisible: true))
+        check("line: a location problem is still the reason given",
+              line(problem: .temporary, refused: true)
+                  == Line(status: DefaultFileManager.LocationProblem.temporary.explanation,
+                          buttonEnabled: false, buttonTitle: offer, handBackVisible: false))
+
+        // The file viewer: one key in the user's global defaults, never
+        // written by the suite. The real one is only read.
+        check("file viewer: the system setting reads the domain every application's AppKit reads",
+              DefaultFileManager.FileViewerSetting.system.read() == UserDefaults.standard.string(forKey: "NSFileViewer"),
+              DefaultFileManager.FileViewerSetting.system.read() ?? "nil")
+        let tursora = "com.tursora.Tursora", other = "com.example.Other"
+        let viewer = DefaultFileManager.FileViewerSetting.inMemory()
+        check("file viewer: nobody holds it to begin with", !DefaultFileManager.isFileViewer(tursora, setting: viewer)
+                  && !DefaultFileManager.isFileViewer(nil, setting: viewer))
+        check("file viewer: claiming it is read back", DefaultFileManager.makeFileViewer(tursora, setting: viewer)
+                  && viewer.read() == tursora)
+        check("file viewer: bundle identifiers compare as LaunchServices does, ignoring case",
+              DefaultFileManager.isFileViewer("COM.TURSORA.TURSORA", setting: viewer))
+        check("file viewer: handing it back removes the key",
+              DefaultFileManager.handBackFileViewer(tursora, setting: viewer) && viewer.read() == nil)
+        _ = viewer.write(other)
+        check("file viewer: another file manager's claim is left alone",
+              DefaultFileManager.handBackFileViewer(tursora, setting: viewer) && viewer.read() == other)
+        let unsaved = DefaultFileManager.FileViewerSetting(read: { nil }, write: { _ in false })
+        check("file viewer: a write that does not stick is reported as such",
+              !DefaultFileManager.makeFileViewer(tursora, setting: unsaved))
+        check("file viewer: what it offers, and what it does not, is said before it is taken",
+              DefaultFileManager.fileViewerOffer.contains("Show in Finder")
+                  && DefaultFileManager.fileViewerOffer.contains("keep opening in Finder"))
+
+        // The UI path. The bare executable always has a location problem, which
+        // would mask every other state, so the seams stand in for an installed
+        // copy that does not hold the folder role.
+        let controller = SettingsWindowController()
+        _ = controller.window
+        let answers = Counter()
+        var answer = false
+        controller.folderRoleLocationProblem = { nil }
+        controller.holdsFolderRole = { false }
+        controller.fileViewerIdentifier = { tursora }
+        controller.fileViewerSetting = .inMemory()
+        controller.confirmFileViewer = { reply in answers.value += 1; reply(answer) }
+        controller.syncDefaultFileManager()
+        let before = controller.defaultFileManagerStatus.stringValue
+        check("refusal: an installed copy that is not the default is offered the button",
+              controller.defaultFileManagerButton.isEnabled && before.hasPrefix("Folders open in ")
+                  && controller.useFinderButton.isHidden, before)
+        controller.finishClaimingFolderRole(.failure(otherUnderlying))
+        check("refusal: an unrecognised failure leaves the button offered and asks nothing",
+              !controller.folderRoleRefused && controller.defaultFileManagerButton.isEnabled
+                  && controller.defaultFileManagerStatus.stringValue == before && answers.value == 0)
+        controller.finishClaimingFolderRole(.failure(mapped))
+        check("refusal: a refusal asks before Tursora becomes the file viewer",
+              controller.folderRoleRefused && answers.value == 1)
+        check("refusal: declining changes nothing, and the button now offers the file viewer",
+              controller.fileViewerSetting.read() == nil && controller.defaultFileManagerButton.isEnabled
+                  && controller.defaultFileManagerButton.title == offer && controller.useFinderButton.isHidden
+                  && controller.defaultFileManagerStatus.stringValue.hasPrefix(before + " macOS does not let any application change that."),
+              controller.defaultFileManagerStatus.stringValue)
+        answer = true
+        controller.makeDefaultFileManager(nil)
+        check("refusal: pressing again asks again, without asking macOS a second time",
+              answers.value == 2 && !controller.isClaimingFolderRole)
+        check("refusal: accepting makes Tursora the file viewer",
+              DefaultFileManager.isFileViewer(tursora, setting: controller.fileViewerSetting))
+        controller.syncDefaultFileManager()   // what bringing the window forward again does
+        let after = controller.defaultFileManagerStatus.stringValue
+        check("refusal: the line says so, the button rests and Use Finder Again appears",
+              after.hasSuffix(DefaultFileManager.fileViewerSentence) && !controller.defaultFileManagerButton.isEnabled
+                  && !controller.useFinderButton.isHidden, after)
+        controller.makeDefaultFileManager(nil)
+        check("refusal: with nothing left to claim, a stray press only explains", answers.value == 2
+                  && DefaultFileManager.isFileViewer(tursora, setting: controller.fileViewerSetting))
+        controller.useFinderAgain(nil)
+        check("hand back: Use Finder Again removes the file viewer and hides itself",
+              controller.fileViewerSetting.read() == nil && controller.useFinderButton.isHidden
+                  && controller.defaultFileManagerButton.isEnabled && controller.defaultFileManagerButton.title == offer)
+        _ = controller.fileViewerSetting.write(other)
+        controller.syncDefaultFileManager()
+        check("hand back: another file manager holding the viewer is not reported as Tursora",
+              controller.useFinderButton.isHidden
+                  && !controller.defaultFileManagerStatus.stringValue.contains(DefaultFileManager.fileViewerSentence))
+        controller.useFinderAgain(nil)
+        check("hand back: and is not removed by Tursora", controller.fileViewerSetting.read() == other)
+        controller.close()
+
+        // A request macOS accepted. The completion reports that the request
+        // was handled, not that the user agreed, so the role is read back.
+        let accepted = SettingsWindowController()
+        _ = accepted.window
+        accepted.folderRoleLocationProblem = { nil }
+        accepted.fileViewerIdentifier = { tursora }
+        accepted.fileViewerSetting = .inMemory()
+        accepted.confirmFileViewer = { reply in answers.value += 1; reply(true) }
+        accepted.holdsFolderRole = { false }
+        accepted.finishClaimingFolderRole(.success(()))
+        check("accepted: a declined system confirmation leaves the file viewer alone",
+              accepted.fileViewerSetting.read() == nil && answers.value == 2)
+        accepted.holdsFolderRole = { true }
+        accepted.finishClaimingFolderRole(.success(()))
+        check("accepted: holding the folder role brings the file viewer with it, without asking twice",
+              accepted.fileViewerSetting.read() == tursora && answers.value == 2
+                  && accepted.defaultFileManagerStatus.stringValue == both.status
+                  && !accepted.defaultFileManagerButton.isEnabled && !accepted.useFinderButton.isHidden,
+              accepted.defaultFileManagerStatus.stringValue)
+        accepted.holdsFolderRole = { false }   // never ask the real LaunchServices to hand the role back
+        accepted.close()
+
+        let fresh = SettingsWindowController()
+        _ = fresh.window
+        check("refusal: it is not remembered beyond the controller that saw it", !fresh.folderRoleRefused)
+        fresh.close()
     }
 
 }
