@@ -17,6 +17,7 @@ enum ArchiveOpenSmokeTests: SmokeSuite {
             }
             let workspace = ArchiveWorkspace.shared
             let runner = SystemArchiveToolRunner.shared
+            runner.recordsMembersForTesting = true
             let previousPolicy = workspace.materializationPolicy
             // The harness starts with ZIP browsing off; this suite needs it on.
             let previousBrowsing = AppPreferences.experimentalZIPBrowsingEnabled
@@ -25,6 +26,7 @@ enum ArchiveOpenSmokeTests: SmokeSuite {
             let viewStore = DirectoryViewPropertiesStore(fileURL: root.appendingPathComponent("views.json"))
             defer {
                 runner.beforeRunForTesting = nil
+                runner.recordsMembersForTesting = false
                 window?.close()
                 // Write now what closing scheduled, or it lands after the
                 // fixture is removed and leaves the folder behind.
@@ -125,7 +127,7 @@ enum ArchiveOpenSmokeTests: SmokeSuite {
                           enabled && menu.items.first { $0.title == "Copy" }?.isEnabled == true
                           && resolved?.standardizedFileURL == logicalBox.appendingPathComponent("Sub/Never").standardizedFileURL
                           && runner.invocations == runsBefore && session.materializer.publishedPaths.isEmpty,
-                          "runs \(runsBefore) -> \(runner.invocations), resolved \(resolved?.path ?? "nil")")
+                          "runs \(runsBefore) -> \(runner.invocations), resolved \(resolved?.path ?? "nil"), asked for \(members(runner.membersForTesting(after: runsBefore)))")
 
                     // Open With is built from the type, before any byte exists.
                     for entry in ["a.txt", "Doc.rtfd"] {
@@ -141,6 +143,12 @@ enum ArchiveOpenSmokeTests: SmokeSuite {
                     // Open: one request for the whole selection, one launch each.
                     var opened: [URL] = []
                     pane.archiveFileOpener = { opened.append($0); return true }
+                    // Clear the selection first. The filter would leave a.txt
+                    // selected alone, and the column view's preview column
+                    // extracts a single selected file by itself; when that
+                    // finished before Open, each Open launched a.txt at once
+                    // and the counts below depended on timing.
+                    pane.fileView.select(urls: [])
                     pane.nameFilter = "*.txt"
                     await waitUntil("\(name): the filter narrows to the text files") {
                         pane.model.items.map(\.name).sorted() == ["a.txt", "b.txt", "c.txt"]
@@ -149,12 +157,16 @@ enum ArchiveOpenSmokeTests: SmokeSuite {
                     let runsBeforeOpen = runner.invocations
                     pane.openSelection()
                     pane.openSelection()
-                    await expectEventually("\(name): Open on three files not yet extracted launches each once") { opened.count == 3 }
+                    await expectEventually("\(name): Open on three files not yet extracted launches each once", detail: {
+                        "opened=\(opened.map(\.lastPathComponent)) selected=\(pane.fileView.selectedItems.map(\.name).sorted()) "
+                            + "runs=\(runner.invocations - runsBeforeOpen) asked for \(members(runner.membersForTesting(after: runsBeforeOpen))) "
+                            + "published=\(session.materializer.publishedPaths.sorted())"
+                    }) { opened.count == 3 }
                     await drainMainQueue()
                     let contents = opened.compactMap { try? String(contentsOf: $0, encoding: .utf8) }.sorted()
                     check("\(name): a double Open launches each file once, with its real bytes, from one run",
                           opened.count == 3 && contents == ["alpha", "bravo", "charlie"] && runner.invocations == runsBeforeOpen + 1,
-                          "opened=\(opened.map(\.lastPathComponent)) runs=\(runner.invocations - runsBeforeOpen)")
+                          "opened=\(opened.map(\.lastPathComponent)) runs=\(runner.invocations - runsBeforeOpen) asked for \(members(runner.membersForTesting(after: runsBeforeOpen)))")
                     pane.nameFilter = ""
                     await waitUntil("\(name): the filter clears") { pane.model.items.count >= 7 }
 
@@ -843,4 +855,10 @@ enum ArchiveOpenSmokeTests: SmokeSuite {
         }
         return result
     }
+}
+
+/// What each run asked for, for a failure's detail.
+private func members(_ runs: [[String]]) -> String {
+    runs.map { names in "[" + names.prefix(8).joined(separator: ", ") + (names.count > 8 ? ", …" : "") + "]" }
+        .joined(separator: " ")
 }

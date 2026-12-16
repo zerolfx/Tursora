@@ -233,6 +233,22 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         }
     }
 
+    /// Places `window` one cascade step down from `last`, and never moves
+    /// `last`. `cascadeTopLeft(from:)` first positions its own receiver, and
+    /// asking `last` for the step (as this code once did) moved `last` to
+    /// where it already was. For a window tiled with Window ▸ Move & Resize
+    /// that move untiled it, measured in the packaged app: File ▸ New Window
+    /// put the first window back to its untiled size, which AppKit then saved
+    /// as the remembered frame (D116).
+    static func cascade(_ window: NSWindow, from last: NSWindow) {
+        // Asked of `window` placed on `last`'s corner, the step is the one
+        // `last` would give. Set, not cascaded again: a second
+        // `cascadeTopLeft` pushes a window that reaches into the Dock up above
+        // `last` instead of down from it.
+        let next = window.cascadeTopLeft(from: NSPoint(x: last.frame.minX, y: last.frame.maxY))
+        window.setFrameTopLeftPoint(next)
+    }
+
     /// The size in a frame descriptor ("x y width height screen…"), the form
     /// AppKit saves; it leaves the toolbar out, so it is not `frame.size`.
     static func descriptorSize(_ descriptor: String) -> NSSize? {

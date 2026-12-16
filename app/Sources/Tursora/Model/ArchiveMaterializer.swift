@@ -29,6 +29,36 @@ final class SystemArchiveToolRunner: ArchiveToolRunning {
     var invocations: Int { lock.lock(); defer { lock.unlock() }; return count }
     var mainThreadInvocations: Int { lock.lock(); defer { lock.unlock() }; return mainThreadCount }
     private var gate: (() -> Void)?
+    /// The members the most recent runs asked for, numbered from 1 like
+    /// `invocations`: the names after `--`, the lines of a `-T` list (read
+    /// now, since the list is deleted after the run) and `--exclude` patterns.
+    private var history: [(number: Int, members: [String])] = []
+    private var recording = false
+    /// Off outside the suite: reading every member list back would cost a
+    /// production run I/O and memory for nothing.
+    var recordsMembersForTesting: Bool {
+        get { lock.lock(); defer { lock.unlock() }; return recording }
+        set { lock.lock(); recording = newValue; if !newValue { history.removeAll() }; lock.unlock() }
+    }
+    /// What every remembered run after the first `invocations` asked for, so
+    /// a failing check can say which members something requested.
+    func membersForTesting(after invocations: Int) -> [[String]] {
+        lock.lock(); defer { lock.unlock() }
+        return history.filter { $0.number > invocations }.map(\.members)
+    }
+
+    private static func members(of arguments: [String]) -> [String] {
+        var members: [String] = []
+        for (index, argument) in arguments.enumerated() where index + 1 < arguments.count {
+            if argument == "-T", let list = try? String(contentsOfFile: arguments[index + 1], encoding: .utf8) {
+                members += list.split(separator: "\n").map(String.init)
+            } else if argument == "--exclude" {
+                members.append("exclude " + arguments[index + 1])
+            }
+        }
+        if let end = arguments.firstIndex(of: "--") { members += arguments[(end + 1)...] }
+        return members
+    }
     /// Runs on the worker before each run starts, so the suite can hold a real
     /// pane's request mid-flight. Never set outside the smoke test.
     var beforeRunForTesting: (() -> Void)? {
@@ -40,6 +70,10 @@ final class SystemArchiveToolRunner: ArchiveToolRunning {
         lock.lock()
         count += 1
         if Thread.isMainThread { mainThreadCount += 1 }
+        if recording {
+            history.append((count, Self.members(of: arguments)))
+            if history.count > 200 { history.removeFirst(history.count - 200) }
+        }
         let gate = self.gate
         lock.unlock()
         gate?()
