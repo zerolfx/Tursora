@@ -46,6 +46,12 @@ Finally it atomically creates a new `v<version>` tag at that exact commit and pu
 
 Tag creation and release creation are separate GitHub operations. If publishing fails after the tag is created, a normal rerun will reject the existing tag. Inspect the exact tag SHA and the successful run's verified assets before completing that same release; do not move/delete a published tag or rebuild different bytes under an existing version to bypass the check.
 
+## 0.6.0 preparation (2026-12-17)
+
+Everyday file commands, View Options and workspace continuity from September; file-operation hardening; Set Tursora as Default explaining macOS 26's refusal; and the fix for issue #40 (new windows at the minimum) with what was adopted from the two forks. It ships with one known gap, recorded rather than fixed: dragging out of the column view does not start. See [the 0.6.0 record](research/release-0.6.0.md).
+
+The #40 fix was first verified only under the isolated test domain, which turns frame autosave off; checking the packaged app on the real domain found that File ▸ New Window untiled a tiled first window and overwrote the remembered size, a bug older than the fix. **A check under the isolated domain says nothing about window frames.** Back up the real domain, check there, and restore it.
+
 ## 0.5.0 preparation (2026-09-25)
 
 The ZIP browsing rework — a ZIP is listed from its table of contents and never extracted to be browsed — together with New Folder opening its name for editing, an optional Return-as-Open command, cancellable extraction and the Terminal button being withdrawn when the panel is off. [0.5.0 is published](https://github.com/zerolfx/Tursora/releases/tag/v0.5.0) from `7fd6453d9598214952f7b1f8341f4ce4244858e1`, build `1790336930`, by [Release 36131960552](https://github.com/zerolfx/Tursora/actions/runs/36131960552).
