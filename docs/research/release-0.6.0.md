@@ -2,7 +2,7 @@
 
 2026-12-17. What has actually been done for 0.6.0 and what is still outstanding.
 
-**Status: prepared, not yet published.**
+**Status: published and verified.** [Tursora 0.6.0](https://github.com/zerolfx/Tursora/releases/tag/v0.6.0) is the latest stable release, published 2026-12-17 (2026-12-16T17:54:20Z).
 
 ## Why this release exists
 
@@ -39,10 +39,23 @@ All on this machine (one 1920 × 1080 display, macOS 27.2), 2026-12-16 and 2026-
 
 ## Verification of the published artifacts
 
-Not yet done: the release has not been published.
+| Check | Result |
+|---|---|
+| Release run | [49863198956](https://github.com/zerolfx/Tursora/actions/runs/49863198956), success, dispatched on `main` after [Build 49861313660](https://github.com/zerolfx/Tursora/actions/runs/49861313660) passed on the same commit; the pull request's [Build 49859181884](https://github.com/zerolfx/Tursora/actions/runs/49859181884) passed on its head |
+| Tag | `v0.6.0` resolves to `323f6714380daf66d6e45ea824b6dc61989c4807`, whose tree is identical to the reviewed head of [pull request #41](https://github.com/zerolfx/Tursora/pull/41) (`51c67e0`) |
+| Release | not a draft, not a prerelease, the repository's latest, three assets |
+| Checksum | recomputed independently, matches the published `SHA256SUMS.txt`: `76c5d4efd7494ae9a806e833e2b4c0e86e3bd3ffe1c2175b8a694eadb2c33d7c` |
+| Disk image | mounted read-only: `Tursora.app`, the `Applications` link to `/Applications`, the background and its license |
+| Application inside | `CFBundleShortVersionString` 0.6.0, `CFBundleVersion` 1797442603 (the commit's committer timestamp), `lipo -archs` arm64, `codesign --verify --deep --strict` clean, `LSMinimumSystemVersion` 14.0, `update-metadata.py verify-bundle` clean |
+| Stable feed | `verify-appcast` passes against the DMG and app; `releases/latest/download/appcast.xml` serves byte-identical content to the release asset |
+| Homebrew cask | regenerated from the published bytes |
+| **The published binary, run and looked at** | the app copied out of the downloaded DMG, launched under an isolated defaults domain, opened at 1000 × 640 content (1000 × 692 with title bar and toolbar) and listed the home folder. File ▸ New Window could not be tried: the screen locked before it |
+
+The DMG's `.DS_Store` layout was checked by the Release workflow; `verify-dmg-layout.py` was not rerun locally.
 
 ## Not done
 
 - The window checks moved and resized windows only through the Window menu, on one display.
 - The terminal hostname fix was not tried on a Mac whose network name differs from its kernel name.
 - No production-feed update from an installed 0.5.0 to 0.6.0 was exercised.
+- The published binary was not tried on the remembered-size path (real defaults domain), New Window or the new favourites; those were seen in the local release bundles only.

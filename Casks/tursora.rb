@@ -1,6 +1,6 @@
 cask "tursora" do
-  version "0.5.0"
-  sha256 "3dfc973f16d58e1c3dcf130d6ceb1e40d6399cefb863f44cf0c6cab77383ea19"
+  version "0.6.0"
+  sha256 "76c5d4efd7494ae9a806e833e2b4c0e86e3bd3ffe1c2175b8a694eadb2c33d7c"
 
   url "https://github.com/zerolfx/Tursora/releases/download/v#{version}/Tursora-#{version}-macOS-arm64.dmg"
   name "Tursora"
