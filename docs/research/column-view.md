@@ -79,6 +79,26 @@ The first version of the check used the fixture's existing `top.txt`, which fits
 
 Confirmed in a packaged build before release: with the column dragged to its 100 pt minimum, folder and file rows keep both their icons and their names, long names included.
 
+### Dragging out of the column view does not start, 2026-12-16
+
+Computer-use evidence from a packaged build of `main` plus the [fork adoption](fork-adoption-2026-12-16.md) changes, none of which touch the column view. The app ran with an isolated defaults domain, session file and view-properties file; every fixture and destination was a scratch folder, never the real Desktop. Input was synthetic: a mouse down, a 0.3 s hold, six moves 0.1–0.3 s apart, a 0.5–0.8 s hover over the target, a mouse up. The same input was used on the list view as the control.
+
+| Dragged | Dropped on | Column view (⌥⌘3) | List view (⌥⌘2), same input |
+|---|---|---|---|
+| a file in the first column, not selected | the other split pane | no drag image, no drop highlight, nothing moved; the row was not even selected | drag image, drop highlight on the pane, file moved into it |
+| the same file, already selected | the other split pane | nothing | — |
+| a file in the first column, split and single pane | a Finder window | nothing | drag image, Finder's highlight, file moved into the folder |
+| a folder | a Finder window | nothing | — |
+| a file three columns deep (column index 3) | a Finder window | nothing | — |
+| a ZIP entry not yet extracted (D101) | a Finder window | nothing | drag image; Finder received a copy holding the entry's bytes, the archive unchanged |
+| a file | a sidebar favourite (a scratch folder) | nothing | — |
+
+A background drag through the computer-use tool, delivered in well under a second, gave the same split: from the list view the file landed in a Finder window, and from the column view a drag to the same point did nothing. A plain click in the column view does select the row and open the preview column, so the pointer reaches the browser; only the drag never begins.
+
+The controller implements `browser(_:writeRowsWith:inColumn:to:)` and sets both source operation masks. Why the drag does not start was not traced here. The fork `larssteenhoff/Tursora` reports the same symptom in `2915290`: the browser's item-mode column tables accept the drag, never ask for the rows' data or for a drag image, and turn a vertical drag into a multi-selection. That fork rebuilt the column view on its own tables, which reverses D84 and was not adopted. Recorded as a gap in [GAP-vs-FINDER](../gaps/GAP-vs-FINDER.md) and the [roadmap](../ROADMAP.md).
+
+Not covered: a drag with a real mouse or trackpad by a person (the list-view control rules out the synthetic input as the cause, but nobody has dragged by hand); Finder's Desktop as a target; modifier keys during the drag; dropping *into* the column view from elsewhere, which this pass did not test.
+
 ## Inferred, not evidence
 
 - **Selection does not navigate.** Finder makes the deepest selected folder the window's location. Tursora keeps the location on the first column's folder and moves it only when a folder is opened. This is a design choice (D84), driven by per-folder view properties being re-applied on navigation; it is not a claim about Finder.
@@ -90,4 +110,5 @@ Confirmed in a packaged build before release: with the column dragged to its 100
 - Automated: `ColumnViewSmokeTests` — mode plumbing, per-folder persistence including a file written before the mode existed, the column chain through a three-level fixture, selection through the pane's generic API, the location staying put, change-broadcast reporting for open columns, read-only rename refusal, zoom, mode round trips. Three consecutive green runs are required before commit.
 - Automated, added 2026-09-16 with the fixes above: a drawn row carries an icon attachment; hides the extension when the preference says so; answers type-select with the real name; reads its own name to assistive clients rather than U+FFFC; is dimmed in both text and icon when cut (icon fade measured by alpha coverage, 0.576 → 0.260); a selected PDF is held by the preview column; the preview column takes the autoresizing path **and** starts from a non-zero frame; rename preselects the base name in all three views; and the preview pane, hidden and reopened on the same file, shows it again.
 - Each of those checks was mutation-tested: the fix it covers was reverted one at a time and the check was confirmed to fail. Eight of eight. Two checks failed that test on the first attempt and were rewritten — one asserted state the test had seeded itself, one went through a path that cleared the pane before the reopen.
-- **Not yet done:** the column view has not been looked at in a packaged build. Column widths, the preview column's appearance and keyboard movement between columns are unverified by eye. The two bugs above are what that gap costs: both were plainly visible on screen and neither was visible to the suite.
+- Computer-use, 2026-12-16: dragging out of the column view does not start (section above).
+- **Not yet done:** column widths, the preview column's appearance and keyboard movement between columns are unverified by eye in a packaged build. The two bugs above are what that gap costs: both were plainly visible on screen and neither was visible to the suite.
