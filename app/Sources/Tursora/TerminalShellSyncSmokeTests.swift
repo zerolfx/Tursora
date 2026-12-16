@@ -56,6 +56,17 @@ enum TerminalShellSyncSmokeTests: SmokeSuite {
                     TerminalPanelPresentation.isSameDirectory(URL(fileURLWithPath: "/private/tmp", isDirectory: true),
                                                               URL(fileURLWithPath: "/tmp", isDirectory: true)))
 
+        // The shells put gethostname() into their OSC 7 URLs; ProcessInfo's
+        // reverse-DNS name can differ from it (an ISP's name for the uplink),
+        // and the kernel name must stay accepted regardless.
+        try require("the machine's own kernel hostname is always accepted as local",
+                    TerminalPanelPresentation.kernelHostName.map { TerminalPanelPresentation.localHostNames.contains($0) } == true)
+        if let kernelName = TerminalPanelPresentation.kernelHostName {
+            try require("a report from the kernel hostname resolves to a local folder",
+                        TerminalPanelPresentation.localDirectory("file://\(kernelName)/tmp",
+                                                                 localHostNames: TerminalPanelPresentation.localHostNames)?.path == "/tmp")
+        }
+
         let directory = URL(fileURLWithPath: "/tmp/quoted ' folder; $HOME", isDirectory: true)
         let configuration = TerminalLaunchConfiguration.make(directory: directory, shell: "/bin/bash",
                                                             shellArguments: ["-i", "--rcfile", "/tmp/rc file"],

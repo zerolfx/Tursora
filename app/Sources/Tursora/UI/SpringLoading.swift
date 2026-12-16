@@ -157,9 +157,11 @@ extension IconGridViewController: SpringLoadingHost {
 extension SidebarViewController: SpringLoadingHost {
     /// A place springs open by becoming the pane's location.
     func springLoadingTarget(atRow row: Int, urls: [URL], sourceMask: NSDragOperation) -> URL? {
-        guard let url = placeURL(atRow: row) else { return nil }
-        // Volumes and folders are navigable; a place that is a file is not.
-        let isFolder = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
+        guard let place = place(atRow: row) else { return nil }
+        let url = place.url
+        // Volumes and folders are navigable; a file or app favourite is not,
+        // even though an app is a directory on disk.
+        let isFolder = !place.opensAsFile && (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
         return DragAndDrop.canSpringLoad(into: url, isNavigable: isFolder, isReadOnly: false,
                                          urls: urls, sourceMask: sourceMask) ? url : nil
     }

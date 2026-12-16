@@ -10,9 +10,13 @@ User-visible changes are recorded here. Add changes under Unreleased, then move 
 - **Move Items Here (⌥⌘V)**, **Deselect All (⌥⌘A)**, **Invert Selection**, **New Folder with Selection (⌃⌘N)** and **Show Package Contents** fill out everyday file commands across the three views.
 - **File → Recently Closed Tabs** lets you choose from the current window's ten retained tabs. Launch restoration also restores selections and scroll positions after their listings are ready.
 - **Compress** now appears in File Operations with Cancel during input staging and ZIP creation. Staging shows copied input bytes; ZIP creation shows an indeterminate indicator.
+- **Files and apps in Favourites**: drag a file or an app between sidebar favourites to keep it there, as in Finder. Clicking it opens it; the pane stays where it is.
+- **Applications and Utilities show Apple's apps**, which live on the system volume, as Finder's do.
 
 ### Fixed
 
+- New windows no longer open at the 560 × 360 minimum. A window now opens at 1000 × 640 or at the size you last gave it, and that size is remembered ([#40](https://github.com/zerolfx/Tursora/issues/40)).
+- The terminal panel's folder following works on Macs whose network name differs from the name the shell reports.
 - **Set Tursora as Default** on macOS 26 and later no longer fails with only "The file couldn't be opened." That macOS refuses to let any application, Finder included, change which application opens folders. Tursora now says so and offers what macOS still allows: after your confirmation, Show in Finder and Reveal in Finder in every other application open Tursora with the item selected. **Use Finder Again** undoes it. Folders opened any other way keep opening in Finder; drop a folder on Tursora's Dock icon or run `open -a Tursora` to open it in Tursora ([#38](https://github.com/zerolfx/Tursora/issues/38)).
 - A file dropped on the Dock icon opens its folder with the file selected, and an application dropped there is shown in its folder instead of being opened as a folder.
 - Changing zoom, icon previews or recursive folder-size calculation keeps the selected files and scroll position.

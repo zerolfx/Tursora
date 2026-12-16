@@ -19,6 +19,7 @@ enum WorkspaceSessionSmokeTests: SmokeSuite {
                     try Data("workspace fixture".utf8).write(to: folder.appendingPathComponent("needle.txt"))
                 }
                 geometryChecks()
+                newWindowSize(at: folders[0])
                 for mode: ViewMode in [.details, .icons] {
                     try await roundTrip(mode: mode, folders: folders, fixture: fixture)
                 }
@@ -384,6 +385,45 @@ enum WorkspaceSessionSmokeTests: SmokeSuite {
         baseline = changes
         wc.tabs.toggleSplit()
         check("closing a pane reports the surviving location", changes > baseline && wc.workspaceSessionState.tabs[0].panes.count == 1 && wc.browser === right)
+    }
+
+    /// Issue #40: a new window opens at the default size, a remembered frame
+    /// is restored over it once content and toolbar are attached, and the
+    /// minimum-size frame the bug saved is discarded. Smoke windows have no
+    /// autosave name (it would write the production domain), so the restore
+    /// step is supplied here through the same seam AppKit's autosave uses.
+    @MainActor private static func newWindowSize(at folder: URL) {
+        let store = DirectoryViewPropertiesStore(fileURL: folder.deletingLastPathComponent().appendingPathComponent("window-size.json"))
+        func open() -> MainWindowController {
+            MainWindowController(provider: LocalFileProvider(), places: PlacesModel(), initialURL: folder, viewPropertiesStore: store)
+        }
+        let fresh = open()
+        defer { fresh.close() }
+        guard let window = fresh.window else { check("window size: a new window exists", false); return }
+        check("window size: a new window opens at the default content size, not the content's own",
+              window.contentRect(forFrameRect: window.frame).size == MainWindowController.defaultContentSize,
+              "\(window.contentRect(forFrameRect: window.frame).size)")
+        check("window size: a smoke window has no autosave name", window.frameAutosaveName.isEmpty && MainWindowController.frameAutosaveName == nil)
+        let screen = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let remembered = NSRect(x: screen.minX + 40, y: screen.minY + 40,
+                                width: min(1200, screen.width - 80), height: min(760, screen.height - 80))
+        fresh.applyInitialFrame { $0.setFrame(remembered, display: false) }
+        check("window size: a remembered frame is restored over the default", window.frame == remembered,
+              "\(window.frame) vs \(remembered)")
+        let collapsed = "\(Int(screen.minX + 100)) \(Int(screen.minY + 100)) \(Int(window.minSize.width)) \(Int(window.minSize.height)) "
+            + "\(Int(screen.minX)) \(Int(screen.minY)) \(Int(screen.width)) \(Int(screen.height))"
+        fresh.applyInitialFrame { $0.setFrame(from: collapsed) }
+        check("window size: the minimum-size frame issue #40 saved is discarded for the default",
+              window.contentRect(forFrameRect: window.frame).size == MainWindowController.defaultContentSize,
+              "\(window.frame) from \(collapsed)")
+        check("window size: a descriptor's size is its third and fourth fields",
+              MainWindowController.descriptorSize("210 687 560 360 0 0 1920 1050") == NSSize(width: 560, height: 360)
+              && MainWindowController.descriptorSize("garbage") == nil)
+        let minimum = NSSize(width: 560, height: 360)
+        check("window size: only a frame at the minimum in both directions counts as collapsed",
+              MainWindowController.isCollapsedFrame(minimum, minimum: minimum)
+              && !MainWindowController.isCollapsedFrame(NSSize(width: 560, height: 700), minimum: minimum)
+              && !MainWindowController.isCollapsedFrame(NSSize(width: 900, height: 360), minimum: minimum))
     }
 
     private static func geometryChecks() {

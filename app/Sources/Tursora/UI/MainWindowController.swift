@@ -83,6 +83,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         static let group = NSToolbarItem.Identifier("tursora.group")
     }
 
+    /// The content size a new window opens at when no size is remembered.
+    static let defaultContentSize = NSSize(width: 1000, height: 640)
+    /// AppKit's frame autosave always writes UserDefaults.standard, even when
+    /// our own stores use an isolated smoke/QA suite, so isolated runs use none.
+    static var frameAutosaveName: String? { AppDefaults.isolatedDomain == nil ? "TursoraMainWindow" : nil }
+
     init(provider: FileProvider, places: PlacesModel, initialURL: URL,
          viewPropertiesStore: DirectoryViewPropertiesStore = .shared) {
         self.provider = provider
@@ -91,7 +97,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         self.tabs = TabsController(provider: provider, initialURL: initialURL, host: nil, viewPropertiesStore: viewPropertiesStore)
 
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 1000, height: 640),
+            contentRect: NSRect(origin: .zero, size: Self.defaultContentSize),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered, defer: false)
         window.minSize = NSSize(width: 560, height: 360)
@@ -99,10 +105,6 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         window.titleVisibility = .hidden
         window.titlebarSeparatorStyle = .automatic
         window.tabbingMode = .disallowed          // D1: tabs are ours, not the window's
-        // AppKit's frame autosave always writes UserDefaults.standard, even
-        // when our own stores use an isolated smoke/QA suite.
-        if AppDefaults.isolatedDomain == nil { window.setFrameAutosaveName("TursoraMainWindow") }
-        window.center()
         super.init(window: window)
         window.delegate = self
         tabs.host = self
@@ -136,6 +138,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         toolbar.displayMode = .iconOnly
         toolbar.allowsUserCustomization = false
         window.toolbar = toolbar
+        applyInitialFrame(autosaveName: Self.frameAutosaveName)
         window.contentView?.layoutSubtreeIfNeeded()
         splitViewController.splitView.setPosition(190, ofDividerAt: 0)
 
@@ -148,6 +151,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         tabs.onTabsChanged = { [weak self] in self?.validateNavigation(); self?.syncFilterUI() }
         tabs.onWorkspaceSessionChanged = { [weak self] in self?.onSessionChanged?() }
         sidebar.onSelectPlace = { [weak self] url in self?.browser.navigate(to: url) }
+        sidebar.onOpenFile = { [weak self] url in _ = self?.browser.fileOpener(url) }
         sidebar.onOpenInNewTab = { [weak self] url in self?.tabs.newTab(at: url) }
         sidebar.onOpenInOtherPane = { [weak self] url in self?.tabs.openInOtherPane(url) }
         sidebar.onDropFiles = { [weak self] urls, dest, op in self?.browser.dropFiles(urls, to: dest, op: op) }
@@ -195,6 +199,52 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
                                     foldersLimitToHome: sidebar.foldersPanel?.model.limitsToHome ?? true,
                                     previewVisible: isPreviewVisible,
                                     previewWidth: Double(previewPanel?.view.bounds.width ?? previewWidth ?? 360))
+    }
+
+    /// Sizes a new window, once its content controller and toolbar are attached
+    /// (issue #40, D116). Attaching the content resizes the window to the
+    /// content's own size, and with the autosave name already set that was the
+    /// minimum, which AppKit then saved: every new window opened at the minimum
+    /// and no resize was ever remembered. Now the default size is applied first
+    /// and a remembered frame restored over it. The autosave name has one owner,
+    /// so a second window reads the remembered frame without owning it (the
+    /// application cascades its position). A remembered frame at the minimum is
+    /// the one the bug wrote and is discarded.
+    func applyInitialFrame(autosaveName: String?) {
+        applyInitialFrame { window in
+            guard let autosaveName else { return }
+            // Only the first window owns the name; every window reads the frame.
+            _ = window.setFrameAutosaveName(autosaveName)
+            window.setFrameUsingName(autosaveName)
+        }
+    }
+
+    /// `restore` puts back a remembered frame, if there is one; the smoke
+    /// suite passes its own, since AppKit's autosave writes the real domain.
+    func applyInitialFrame(restore: (NSWindow) -> Void) {
+        guard let window else { return }
+        window.setContentSize(Self.defaultContentSize)
+        window.center()
+        restore(window)
+        if let saved = Self.descriptorSize(window.frameDescriptor),
+           Self.isCollapsedFrame(saved, minimum: window.minSize) {
+            window.setContentSize(Self.defaultContentSize)
+            window.center()
+        }
+    }
+
+    /// The size in a frame descriptor ("x y width height screen…"), the form
+    /// AppKit saves; it leaves the toolbar out, so it is not `frame.size`.
+    static func descriptorSize(_ descriptor: String) -> NSSize? {
+        let fields = descriptor.split(separator: " ").compactMap { Double($0) }
+        guard fields.count >= 4 else { return nil }
+        return NSSize(width: fields[2], height: fields[3])
+    }
+
+    /// A remembered frame no larger than the window's minimum in both
+    /// directions is the one issue #40 saved, not a size anybody chose.
+    static func isCollapsedFrame(_ size: NSSize, minimum: NSSize) -> Bool {
+        size.width <= minimum.width && size.height <= minimum.height
     }
 
     /// The application owns window ordering and minimization after every

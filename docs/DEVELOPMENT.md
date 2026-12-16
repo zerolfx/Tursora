@@ -55,6 +55,12 @@ Automated verification uses an in-app self check ([DECISIONS.md](DECISIONS.md) D
 cd app && swift build && TURSORA_SMOKE_TEST=1 .build/debug/Tursora
 ```
 
+While iterating on one area, `TURSORA_SMOKE_ONLY` runs only the named suites (comma-separated names from the `steps` table, Preferences isolation always included) and ends with `SMOKE TEST FILTERED RUN PASSED`; a name that matches no suite fails. Only a full run prints `SMOKE TEST PASSED`, and only full runs count towards the three below:
+
+```bash
+cd app && TURSORA_SMOKE_ONLY="Drag and drop,Merged folders" TURSORA_SMOKE_TEST=1 .build/debug/Tursora
+```
+
 Run it **three times** before committing; a few checks depend on timing (FSEvents, deferred rebuilds). Clean up leftovers if a run was interrupted:
 
 ```bash

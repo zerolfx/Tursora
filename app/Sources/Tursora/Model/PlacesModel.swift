@@ -12,6 +12,9 @@ final class PlacesModel {
         /// Locations (volumes) cannot.
         var isRemovable: Bool = false
         var isBuiltIn: Bool = false
+        /// A file or package (such as an app) kept in Favourites: clicking it
+        /// opens it with its application instead of browsing into it.
+        var opensAsFile: Bool = false
     }
 
     struct Section {
@@ -106,8 +109,8 @@ final class PlacesModel {
                 places.append(Place(name: name, url: url, symbolName: b.symbol, isRemovable: true, isBuiltIn: true))
             } else if ref.hasPrefix("path:") {
                 let url = URL(fileURLWithPath: String(ref.dropFirst("path:".count)))
-                guard FileManager.default.fileExists(atPath: url.path) else { continue }
-                places.append(Place(name: url.lastPathComponent, url: url, symbolName: "folder", isRemovable: true))
+                guard let place = Self.userFavourite(at: url) else { continue }
+                places.append(place)
             } else { continue }
             refs.append(ref)
         }
@@ -122,7 +125,22 @@ final class PlacesModel {
 
     func isFavourite(_ url: URL) -> Bool { favouriteIndex(of: url) != nil }
 
-    /// Insert a folder at a favourites position (nil = append).
+    /// A user favourite for a path, or nil when nothing is there. A folder
+    /// browses; a file or a package (an app, a bundle) opens as a file, shows
+    /// a document or app symbol, and an app is named without ".app".
+    static func userFavourite(at url: URL) -> Place? {
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory) else { return nil }
+        let isPackage = isDirectory.boolValue && NSWorkspace.shared.isFilePackage(atPath: url.path)
+        guard !isDirectory.boolValue || isPackage else {
+            return Place(name: url.lastPathComponent, url: url, symbolName: "folder", isRemovable: true)
+        }
+        let isApp = url.pathExtension.lowercased() == "app"
+        return Place(name: isApp ? url.deletingPathExtension().lastPathComponent : url.lastPathComponent,
+                     url: url, symbolName: isApp ? "app" : "doc", isRemovable: true, opensAsFile: true)
+    }
+
+    /// Insert a folder, file or app at a favourites position (nil = append).
     func addFavourite(_ url: URL, at index: Int? = nil) {
         guard !isFavourite(url) else { return }
         var order = storedOrder()

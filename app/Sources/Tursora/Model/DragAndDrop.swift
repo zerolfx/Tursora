@@ -78,7 +78,7 @@ enum DragAndDrop {
         guard let destination, isNavigable, !isReadOnly, !urls.isEmpty else { return false }
         let target = destination.standardizedFileURL
         if urls.contains(where: { $0.standardizedFileURL == target }) { return false }
-        if urls.allSatisfy({ $0.deletingLastPathComponent().standardizedFileURL == target }) { return false }
+        if urls.allSatisfy({ FolderMerge.finder.lists($0, in: target) }) { return false }
         if ArchiveWorkspace.shared.containsArchiveLocation(destination) { return false }
         return !FileOperations.dropOperation(for: urls, into: destination, sourceMask: sourceMask).isEmpty
     }

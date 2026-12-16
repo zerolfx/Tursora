@@ -118,6 +118,8 @@ struct PaletteEntry: Equatable {
     /// The destination for a folder row; `nil` for commands.
     let url: URL?
     let kind: Kind
+    /// A file or app favourite: running the row opens it instead of browsing.
+    var opensAsFile: Bool = false
 }
 
 struct PaletteMatch: Equatable {
@@ -161,8 +163,9 @@ enum CommandPalette {
         for place in favourites {
             let id = favouriteID(for: place.url)
             guard !excluded.contains(id), seen.insert(id).inserted else { continue }
-            result.append(PaletteEntry(id: id, title: "Go to \(place.name)", category: favouriteCategory,
-                                       shortcut: "", url: place.url, kind: .favourite))
+            result.append(PaletteEntry(id: id, title: "\(place.opensAsFile ? "Open" : "Go to") \(place.name)",
+                                       category: favouriteCategory, shortcut: "", url: place.url, kind: .favourite,
+                                       opensAsFile: place.opensAsFile))
         }
         for url in recentFolders {
             let id = recentID(for: url)
