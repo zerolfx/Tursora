@@ -200,10 +200,13 @@ enum FileOperations {
     /// AppKit narrows the drag source's mask by the held modifier, so the
     /// modifiers arrive here as the mask itself: `.copy` for ⌥ and `.generic`
     /// for ⌘ (see `DragAndDrop.sourceMask(readOnly:local:)`).
-    static func dropOperation(for urls: [URL], into destination: URL, sourceMask: NSDragOperation) -> NSDragOperation {
+    static func dropOperation(for urls: [URL], into destination: URL, sourceMask: NSDragOperation,
+                              merge: FolderMerge = .finder) -> NSDragOperation {
         guard !urls.isEmpty else { return [] }
         if urls.contains(where: { $0.standardizedFileURL == destination.standardizedFileURL }) { return [] }
-        let alreadyThere = urls.allSatisfy { $0.deletingLastPathComponent().standardizedFileURL == destination.standardizedFileURL }
+        // An app merged into Applications from the system volume is already
+        // "there": dropping it back on the same pane must not copy it (D117).
+        let alreadyThere = urls.allSatisfy { merge.lists($0, in: destination) }
         if sourceMask == .copy { return .copy }
         if alreadyThere { return [] }
         if sourceMask == .generic { return .move }      // ⌘ moves, whatever the volumes

@@ -15,6 +15,8 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
     private var isArrangingPanels = false
 
     var onSelectPlace: ((URL) -> Void)?
+    /// A file or app favourite was clicked: open it rather than browse.
+    var onOpenFile: ((URL) -> Void)?
     var onOpenInNewTab: ((URL) -> Void)?
     var onOpenInOtherPane: ((URL) -> Void)?
     /// Files dropped onto a place: (urls, destination folder, .move or .copy).
@@ -68,9 +70,23 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
 
     /// The location of the place on `row`, for collaborators outside this file
     /// (spring loading); nil for section headers and empty rows.
-    func placeURL(atRow row: Int) -> URL? {
+    func placeURL(atRow row: Int) -> URL? { place(atRow: row)?.url }
+
+    func place(atRow row: Int) -> PlacesModel.Place? {
         guard row >= 0, row < outlineView.numberOfRows else { return nil }
-        return (outlineView.item(atRow: row) as? PlaceNode)?.place.url
+        return (outlineView.item(atRow: row) as? PlaceNode)?.place
+    }
+
+    /// A click on a file or app favourite opens it; the pane stays where it
+    /// is and the highlight stays on its folder, because such a row is never
+    /// selected. Arrow keys pass over it without opening anything.
+    @objc private func placeClicked(_ sender: Any?) { openFilePlace(atRow: outlineView.clickedRow) }
+
+    @discardableResult
+    func openFilePlace(atRow row: Int) -> Bool {
+        guard let place = place(atRow: row), place.opensAsFile else { return false }
+        onOpenFile?(place.url)
+        return true
     }
 
     func symbolView(atRow row: Int) -> NSImageView? {
@@ -120,6 +136,8 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
         outlineView.rowSizeStyle = .default
         outlineView.dataSource = self
         outlineView.delegate = self
+        outlineView.target = self
+        outlineView.action = #selector(placeClicked(_:))
         contextMenu.delegate = self
         outlineView.menu = contextMenu
         outlineView.contextMenuForRow = { [weak self] row in self?.contextMenu(forRow: row) }
@@ -238,8 +256,10 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
             menu.addItem(mi)
         }
         add("Open", #selector(ctxOpen(_:)))
-        add("Open in New Tab", #selector(ctxOpenInNewTab(_:)))
-        add("Open in Other Pane", #selector(ctxOpenInOtherPane(_:)))
+        if !place.opensAsFile {
+            add("Open in New Tab", #selector(ctxOpenInNewTab(_:)))
+            add("Open in Other Pane", #selector(ctxOpenInOtherPane(_:)))
+        }
         if place.isRemovable {
             menu.addItem(.separator())
             add("Remove from Favourites", #selector(ctxRemove(_:)))
@@ -252,7 +272,8 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
     }
 
     @objc private func ctxOpen(_ sender: NSMenuItem) {
-        if let place = sender.representedObject as? PlacesModel.Place { onSelectPlace?(place.url) }
+        guard let place = sender.representedObject as? PlacesModel.Place else { return }
+        if place.opensAsFile { onOpenFile?(place.url) } else { onSelectPlace?(place.url) }
     }
     @objc private func ctxOpenInNewTab(_ sender: NSMenuItem) {
         if let place = sender.representedObject as? PlacesModel.Place { onOpenInNewTab?(place.url) }
@@ -310,21 +331,31 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
         let urls = info.fileURLs
         guard !urls.isEmpty else { return [] }
 
-        if let node = item as? PlaceNode, index == NSOutlineViewDropOnItemIndex {
+        if let node = item as? PlaceNode, index == NSOutlineViewDropOnItemIndex, !node.place.opensAsFile {
             // Dropping files onto a place: move on the same volume, copy otherwise; ⌥ forces copy.
             if urls.contains(where: { $0.standardizedFileURL == node.place.url.standardizedFileURL }) { return [] }
             let wantsCopy = info.draggingSourceOperationMask == .copy
                 || !FileOperations.sameVolume(urls[0], node.place.url)
             return wantsCopy ? .copy : .move
         }
-        // Dropping folders between favourites adds them at that position.
-        let allFolders = urls.allSatisfy { (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }
-        if allFolders, item as? SectionNode === fav || item is PlaceNode {
+        // Dropping folders, files or apps between favourites adds them at that
+        // position; a file favourite is not a drop destination itself, so a
+        // drop on one inserts beside it. Only items on disk qualify: an
+        // archive entry's logical URL is not a place anyone can return to (D101).
+        if Self.canBecomeFavourites(urls), item as? SectionNode === fav || item is PlaceNode {
             let target = reorderTargetIndex(item: item, childIndex: index, pointerY: outlineView.convert(info.draggingLocation, from: nil).y)
             outlineView.setDropItem(fav, dropChildIndex: target)
             return .link
         }
         return []
+    }
+
+    /// Whether dropped URLs can be kept in Favourites: each must exist on disk
+    /// and must not be inside an open archive.
+    static func canBecomeFavourites(_ urls: [URL], workspace: ArchiveWorkspace = .shared) -> Bool {
+        !urls.isEmpty && urls.allSatisfy {
+            $0.isFileURL && FileManager.default.fileExists(atPath: $0.path) && !workspace.containsArchiveLocation($0)
+        }
     }
 
     /// Where a dragged favourite would be inserted, as a child index of the
@@ -365,7 +396,7 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
         }
         let urls = info.fileURLs
         guard !urls.isEmpty else { return false }
-        if let node = item as? PlaceNode, index == NSOutlineViewDropOnItemIndex {
+        if let node = item as? PlaceNode, index == NSOutlineViewDropOnItemIndex, !node.place.opensAsFile {
             let op: NSDragOperation = (info.draggingSourceOperationMask == .copy
                 || !FileOperations.sameVolume(urls[0], node.place.url)) ? .copy : .move
             onDropFiles?(urls, node.place.url, op)
@@ -403,7 +434,8 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
     }
 
     func outlineView(_ outlineView: NSOutlineView, shouldSelectItem item: Any) -> Bool {
-        item is PlaceNode
+        guard let node = item as? PlaceNode else { return false }
+        return !node.place.opensAsFile
     }
 
     func outlineView(_ outlineView: NSOutlineView, viewFor tableColumn: NSTableColumn?, item: Any) -> NSView? {

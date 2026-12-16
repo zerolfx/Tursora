@@ -5,7 +5,7 @@ Start with the behavior, architecture or workflow document for your task, then u
 | Read this when… | Document |
 |---|---|
 | you need the intended behaviour of a feature | [SPEC.md](SPEC.md) — v1 spec, each section states whether it matches Dolphin or Finder |
-| you wonder why something is the way it is | [DECISIONS.md](DECISIONS.md) — decision log D0–D113 |
+| you wonder why something is the way it is | [DECISIONS.md](DECISIONS.md) — decision log D0–D118 |
 | you are changing code | [ARCHITECTURE.md](ARCHITECTURE.md) — object graph, per-file map, data flows, notifications, persistence, threading |
 | you are building, testing or releasing | [DEVELOPMENT.md](DEVELOPMENT.md) — toolchain, smoke test, conventions, AppKit pitfalls, release checklist |
 | you are editing or previewing the bilingual product site | [site/README.md](../site/README.md) — English default, Chinese page, shared workflows/screenshots, Python static build and browser checks; [architecture](ARCHITECTURE.md#product-page) |
@@ -21,6 +21,7 @@ Start with the behavior, architecture or workflow document for your task, then u
 | you are changing file-operation tasks or their lifecycle | [research/file-operation-tasks.md](research/file-operation-tasks.md) — Dolphin routing evidence, transfer boundaries, adversarial review and verification |
 | you are checking the three feature PRs together | [research/pr-integration-2026-09-12.md](research/pr-integration-2026-09-12.md) — merge stages, cross-feature fixes and validation status |
 | you are checking the customization, folder-tree and distribution changes together | [research/customization-integration.md](research/customization-integration.md) — combined smoke, isolated packaged-app evidence and current verification stage |
+| you are checking what was adopted from the forks, or the window-size fix for issue #40 | [research/fork-adoption-2026-12-16.md](research/fork-adoption-2026-12-16.md) — provenance, measurements, what was left and why |
 | you are changing the column view or adding a file view | [research/column-view.md](research/column-view.md) — Finder evidence for the column view, what is inferred, and its verification status |
 | you are changing split-pane paths, tab titles or tab context actions | [research/pane-paths-and-tab-actions.md](research/pane-paths-and-tab-actions.md) — pinned Dolphin semantics, target ownership, fresh-window detach and current verification; [SPEC.md §2–4](SPEC.md#2-location-bar-matches-dolphin-the-core-differentiator) |
 | you are changing Get Info section defaults | [research/info-disclosures.md](research/info-disclosures.md) — local Finder evidence and explicit-choice migration |

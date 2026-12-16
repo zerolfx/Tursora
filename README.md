@@ -93,7 +93,7 @@ The features below are in the latest release. See the [version history](CHANGELO
     <tr>
       <td>
         <strong>Open a favorite where you need it</strong>
-        <p>Right-click a Favorite to open it in a new tab or the other pane. <strong>Open in Other Pane</strong> creates a split when needed, keeping the original folder in place.</p>
+        <p>Right-click a Favorite to open it in a new tab or the other pane. <strong>Open in Other Pane</strong> creates a split when needed, keeping the original folder in place. Drag files and apps between Favorites to keep them there too; clicking one opens it.</p>
       </td>
       <td><a href="docs/images/features/favorites.png"><img src="docs/images/features/favorites.png" width="600" alt="The Favorites sidebar beside a split workspace in light appearance"></a></td>
     </tr>

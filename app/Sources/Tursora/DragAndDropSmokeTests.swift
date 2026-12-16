@@ -377,6 +377,77 @@ enum DragAndDropSmokeTests: SmokeSuite {
               sprung.map { $0.standardizedFileURL } == [alpha.standardizedFileURL], sprung.map(\.path).description)
         check("sidebar: spring loading moved no files", fm.fileExists(atPath: dragged.path))
 
+        // Files and apps can be kept in Favourites; such a place opens rather
+        // than browses. An app is a directory on disk, so each rule that used
+        // to ask the filesystem "is it a folder?" is checked against one.
+        let app = fixture.appendingPathComponent("Tool.app")
+        try fm.createDirectory(at: app.appendingPathComponent("Contents"), withIntermediateDirectories: true)
+        let folderPlace = PlacesModel.userFavourite(at: alpha)
+        let filePlace = PlacesModel.userFavourite(at: dragged)
+        let appPlace = PlacesModel.userFavourite(at: app)
+        check("favourites: a folder browses, with a folder symbol",
+              folderPlace?.opensAsFile == false && folderPlace?.symbolName == "folder" && folderPlace?.name == "Alpha")
+        check("favourites: a file opens as a file, with a document symbol and its full name",
+              filePlace?.opensAsFile == true && filePlace?.symbolName == "doc" && filePlace?.name == "sidebar-dragged.txt")
+        check("favourites: an app opens as a file, with an app symbol and no .app",
+              appPlace?.opensAsFile == true && appPlace?.symbolName == "app" && appPlace?.name == "Tool")
+        check("favourites: a missing path is not a favourite",
+              PlacesModel.userFavourite(at: fixture.appendingPathComponent("missing.txt")) == nil)
+        check("favourites: files, apps and folders on disk can be dropped into Favourites",
+              SidebarViewController.canBecomeFavourites([dragged, app, alpha]))
+        check("favourites: a path that is not on disk (an archive entry's logical URL) cannot",
+              !SidebarViewController.canBecomeFavourites([dragged, fixture.appendingPathComponent("a.zip/inner")]))
+        check("favourites: an empty drag adds nothing", !SidebarViewController.canBecomeFavourites([]))
+
+        places.addFavourite(dragged)
+        places.addFavourite(app)
+        defer { places.removeFavourite(dragged); places.removeFavourite(app) }
+        await waitUntil("the sidebar shows the file and app favourites") {
+            wc.sidebar.row(for: dragged) >= 0 && wc.sidebar.row(for: app) >= 0
+        }
+        let fileRow = wc.sidebar.row(for: dragged), appRow = wc.sidebar.row(for: app)
+        check("favourites: the file and app rows hold places that open as files",
+              wc.sidebar.place(atRow: fileRow)?.opensAsFile == true && wc.sidebar.place(atRow: appRow)?.opensAsFile == true)
+        let outline = wc.sidebar.outlineView
+        check("favourites: a file or app row is never selected, so arrow keys pass over it",
+              !wc.sidebar.outlineView(outline, shouldSelectItem: outline.item(atRow: fileRow)!)
+              && !wc.sidebar.outlineView(outline, shouldSelectItem: outline.item(atRow: appRow)!)
+              && wc.sidebar.outlineView(outline, shouldSelectItem: outline.item(atRow: wc.sidebar.row(for: alpha))!))
+        var opened: [URL] = []
+        let previousOpener = wc.browser.fileOpener
+        wc.browser.fileOpener = { opened.append($0); return true }
+        defer { wc.browser.fileOpener = previousOpener }
+        let before = wc.browser.currentURL
+        check("favourites: clicking a file favourite opens it", wc.sidebar.openFilePlace(atRow: fileRow))
+        check("favourites: clicking an app favourite opens it", wc.sidebar.openFilePlace(atRow: appRow))
+        check("favourites: a click on a folder favourite opens nothing (selection browses it)",
+              !wc.sidebar.openFilePlace(atRow: wc.sidebar.row(for: alpha)))
+        check("favourites: the file and the app went to their applications, in order",
+              opened.map(\.standardizedFileURL) == [dragged.standardizedFileURL, app.standardizedFileURL],
+              "\(opened.map(\.lastPathComponent))")
+        check("favourites: opening a file favourite leaves the pane where it was",
+              wc.browser.currentURL?.standardizedFileURL == before?.standardizedFileURL)
+        sprung.removeAll()
+        check("favourites: an app favourite never springs open, though it is a directory",
+              !wc.sidebar.activateSpringLoading(atRow: appRow, urls: [alpha], sourceMask: plain) && sprung.isEmpty)
+        let fileMenu = outline.contextMenuForRow?(fileRow)?.items.map(\.title) ?? []
+        check("favourites: a file favourite's menu opens it and offers no tab or pane",
+              fileMenu.contains("Open") && !fileMenu.contains("Open in New Tab") && !fileMenu.contains("Open in Other Pane"),
+              "\(fileMenu)")
+        let folderMenu = outline.contextMenuForRow?(wc.sidebar.row(for: alpha))?.items.map(\.title) ?? []
+        check("favourites: a folder favourite's menu still offers a tab and a pane",
+              folderMenu.contains("Open in New Tab") && folderMenu.contains("Open in Other Pane"), "\(folderMenu)")
+        let entries = CommandPalette.entries(actions: [], bindings: [:], favourites: [filePlace!, folderPlace!], recentFolders: [])
+        check("favourites: the palette opens a file favourite and goes to a folder one",
+              entries.map(\.title) == ["Open sidebar-dragged.txt", "Go to Alpha"] && entries.map(\.opensAsFile) == [true, false],
+              "\(entries.map(\.title))")
+        opened.removeAll()
+        let fileEntry = entries[0]
+        check("favourites: running a file favourite from the palette opens it without moving the pane",
+              CommandPaletteRunner.run(fileEntry, in: wc)
+              && opened.map(\.standardizedFileURL) == [dragged.standardizedFileURL]
+              && wc.browser.currentURL?.standardizedFileURL == before?.standardizedFileURL)
+
         wc.toggleFoldersPanel(nil)
         guard let panel = wc.sidebar.foldersPanel else {
             check("folder tree: the panel is created", false); return

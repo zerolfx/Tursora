@@ -9,6 +9,12 @@ enum SmokeTest: SmokeSuite {
 
     static var isRequested: Bool { ProcessInfo.processInfo.environment["TURSORA_SMOKE_TEST"] != nil }
 
+    /// Suite names from `TURSORA_SMOKE_ONLY` (comma-separated), or nil for a full run.
+    static var onlySuites: Set<String>? {
+        guard let value = ProcessInfo.processInfo.environment["TURSORA_SMOKE_ONLY"] else { return nil }
+        return Set(value.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty })
+    }
+
     static func run(_ wc: MainWindowController) {
         // Keep the last completed check available even if AppKit catches an
         // Objective-C exception before the asynchronous suite can report it.
@@ -40,6 +46,7 @@ enum SmokeTest: SmokeSuite {
             ("Preferences isolation", { done in PreferencesIsolationSmokeTests.run(); done() }),
             ("Dock menu", DockMenuSmokeTests.run),
             ("Directory view properties", DirectoryViewPropertiesSmokeTests.run),
+            ("Merged folders", MergedFoldersSmokeTests.run),
             ("View options and column widths", ViewOptionsSmokeTests.run),
             ("Directory loading", DirectoryLoadingSmokeTests.run),
             ("Path completion", PathCompletionSmokeTests.run),
@@ -100,8 +107,30 @@ enum SmokeTest: SmokeSuite {
                 preferencesIntegration(wc) { windowChrome(wc) { navigation(wc) } }
             }),
         ]
+        // TURSORA_SMOKE_ONLY=<suite name>[,<suite name>…] runs only those
+        // steps-table entries and exits, so a flaky suite can be looped without
+        // paying for a full run. A filtered run never prints the full run's
+        // "SMOKE TEST PASSED" line, and a name that matches no suite fails
+        // rather than reporting an empty run as green. Preferences isolation
+        // always runs first: it snapshots the production domain that later
+        // suites verify is unchanged.
+        let only = SmokeTest.onlySuites
+        let isolation = "Preferences isolation"
+        let selected = only.map { names in steps.filter { names.contains($0.name) || $0.name == isolation } } ?? steps
+        if let only {
+            let unknown = only.subtracting(steps.map(\.name))
+            check("TURSORA_SMOKE_ONLY names existing suites", unknown.isEmpty && !only.isEmpty,
+                  "unknown: \(unknown.sorted()); suites: \(steps.map(\.name))")
+        }
         func runSteps(_ remaining: ArraySlice<Step>) {
-            guard let step = remaining.first else { return }
+            guard let step = remaining.first else {
+                if only != nil {
+                    SmokeReport.shared.finishRun()
+                    print("SMOKE TEST FILTERED RUN PASSED (\(selected.map(\.name).joined(separator: ", ")))")
+                    exit(0)
+                }
+                return
+            }
             SmokeReport.shared.beginSuite(step.name)
             step.run {
                 SmokeReport.shared.endSuite()
@@ -110,7 +139,7 @@ enum SmokeTest: SmokeSuite {
         }
         // A cold directory listing can outlive the old one-second delay.
         // Generation records completion, including an empty result or an error.
-        awaitInitialListing(wc.browser.model) { runSteps(steps[...]) }
+        awaitInitialListing(wc.browser.model) { runSteps(selected[...]) }
     }
 
     private static func after(_ s: Double, _ f: @escaping () -> Void) {
@@ -1833,7 +1862,8 @@ enum SmokeTest: SmokeSuite {
             PreferencesIsolationSmokeTests.verifyProductionUnchanged()
             check("all grouped matrices completed", SmokeReport.shared.allGroupsFinished)
             SmokeReport.shared.finishRun()
-            print("SMOKE TEST PASSED")
+            // Only a full run may print the green sentinel (TURSORA_SMOKE_ONLY).
+            print(SmokeTest.onlySuites == nil ? "SMOKE TEST PASSED" : "SMOKE TEST FILTERED RUN PASSED")
             exit(0)
         }
     }

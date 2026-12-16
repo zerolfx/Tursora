@@ -102,6 +102,7 @@ enum CommandPaletteRunner {
         switch entry.kind {
         case .favourite, .recent:
             guard let url = entry.url else { return false }
+            if entry.opensAsFile { return controller.browser.fileOpener(url) }
             controller.browser.navigate(to: url)
             return true
         case .command:
