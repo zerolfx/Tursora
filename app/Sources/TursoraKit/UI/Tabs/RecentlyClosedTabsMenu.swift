@@ -17,17 +17,9 @@ final class RecentlyClosedTabsMenu: NSMenu, NSMenuDelegate {
     func refresh(for tabs: TabsController?) {
         removeAllItems()
         for page in tabs?.recentlyClosedPages ?? [] {
-            let item = NSMenuItem(title: page.tabTitle.plain,
-                                  action: #selector(TabsController.reopenSelectedClosedTab(_:)), keyEquivalent: "")
-            item.target = tabs
-            item.representedObject = page
-            item.toolTip = page.panes.map { $0.chromeLocationURL.path }.joined(separator: "\n")
-            addItem(item)
+            let row = addRow(page.tabTitle.plain) { [weak tabs] in tabs?.reopenClosedTab(page) }
+            row.toolTip = page.panes.map { $0.chromeLocationURL.path }.joined(separator: "\n")
         }
-        if items.isEmpty {
-            let empty = NSMenuItem(title: "No Recently Closed Tabs", action: nil, keyEquivalent: "")
-            empty.isEnabled = false
-            addItem(empty)
-        }
+        if items.isEmpty { addRow("No Recently Closed Tabs", enabled: false) {} }
     }
 }

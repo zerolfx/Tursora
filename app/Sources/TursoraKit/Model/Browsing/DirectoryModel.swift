@@ -14,24 +14,29 @@ final class FileNode {
     var url: URL { item.url }
 }
 
-extension URL {
-    /// What identifies an item when a URL built by the app meets a listed one.
-    /// A listing ends a folder's URL in a slash and `appendingPathComponent`
-    /// may not, and two URLs differing only in that are not equal.
-    var itemPath: String { standardizedFileURL.path }
-}
-
 /// Loads and sorts one directory, plus any subfolders the user expands in
 /// place. The root listing happens off the main thread; subfolder listings
 /// are synchronous (they happen on expand, and local folders list fast).
 final class DirectoryModel {
 
-    enum SortKey: String {
-        case name, size, kind, dateModified
-        // Finder's ArrangeByMenu.nib also offers these three; the raw values
-        // match GroupKey's so a saved file written before they existed still
-        // decodes (DirectoryViewProperties falls back to .name on an unknown).
-        case dateCreated, dateAdded, dateLastOpened
+    /// In the order of the Sort By menus. The three dates Finder's
+    /// ArrangeByMenu.nib also offers share their raw values with GroupKey, and a
+    /// file saved before they existed still decodes (DirectoryViewProperties
+    /// falls back to .name on an unknown one).
+    enum SortKey: String, CaseIterable, Codable {
+        case name, dateModified, dateCreated, dateLastOpened, dateAdded, size, kind
+
+        var title: String {
+            switch self {
+            case .name: return "Name"
+            case .dateModified: return "Date Modified"
+            case .dateCreated: return "Date Created"
+            case .dateLastOpened: return "Date Last Opened"
+            case .dateAdded: return "Date Added"
+            case .size: return "Size"
+            case .kind: return "Kind"
+            }
+        }
     }
 
     let provider: FileProvider
@@ -71,15 +76,17 @@ final class DirectoryModel {
     /// Bumped on every fresh listing, so views can tell a re-sort from a reload.
     private(set) var generation = 0
 
-    var showHidden = false      { didSet { resort() } }
+    /// Changed as a whole, so that several changes cost one re-sort.
+    var arrangement = Arrangement() { didSet { if arrangement != oldValue { resort() } } }
+    var showHidden: Bool { get { arrangement.showHidden } set { arrangement.showHidden = newValue } }
+    var sortKey: SortKey { get { arrangement.sortKey } set { arrangement.sortKey = newValue } }
+    var ascending: Bool { get { arrangement.ascending } set { arrangement.ascending = newValue } }
+    var groupKey: GroupKey { get { arrangement.groupKey } set { arrangement.groupKey = newValue } }
     /// Filter-bar text. Plain text matches case-insensitively anywhere in the
     /// name; `*` / `?` make it a wildcard pattern (Dolphin's rules).
-    var nameFilter = ""         { didSet { if nameFilter != oldValue { resort() } } }
-    var groupKey: GroupKey = .none { didSet { if groupKey != oldValue { resort() } } }
+    var nameFilter = "" { didSet { if nameFilter != oldValue { resort() } } }
     /// Root entries before the name filter (hidden-file rule still applied) — for "3 of 12 items".
-    var unfilteredCount: Int { (showHidden ? allNodes : allNodes.filter { !$0.item.isHidden }).count }
-    var sortKey: SortKey = .name { didSet { resort() } }
-    var ascending = true        { didSet { resort() } }
+    var unfilteredCount: Int { allNodes.lazy.filter { self.arrangement.includes($0.item) }.count }
 
     /// Search results have no directory destination and never expand into unfiltered children.
     private(set) var isSearchResults = false
@@ -118,7 +125,7 @@ final class DirectoryModel {
 
     func load(_ target: URL, completion: (() -> Void)? = nil) {
         isSearchResults = false
-        let changingDirectory = url?.standardizedFileURL != target.standardizedFileURL
+        let changingDirectory = !target.isSameItem(as: url)
         if changingDirectory { folderSizes.cancel() }
         url = target
         loadToken += 1
@@ -162,13 +169,10 @@ final class DirectoryModel {
         }
     }
 
-    /// Change both sort parameters with a single re-sort.
     func setSort(key: SortKey, ascending: Bool) {
-        guard key != sortKey || ascending != self.ascending else { return }
-        self.sortKey = key            // triggers a resort via didSet …
-        if ascending != self.ascending {
-            self.ascending = ascending   // … and at most one more
-        }
+        var sorted = arrangement
+        (sorted.sortKey, sorted.ascending) = (key, ascending)
+        arrangement = sorted
     }
 
     func reload() {
@@ -279,9 +283,10 @@ final class DirectoryModel {
     /// Hidden-file filter + sort, applied to one level. Recurses into loaded
     /// subfolders so a sort change reorders every visible level.
     private func arrange(_ list: [FileNode]) -> [FileNode] {
-        var visible = showHidden ? list : list.filter { !$0.item.isHidden }
+        let arrangement = arrangement, size = folderSizes.sortValue
+        var visible = list.filter { arrangement.includes($0.item) }
         if !nameFilter.isEmpty { visible = visible.filter { Self.matches($0.item.name, filter: nameFilter) } }
-        visible.sort { compare($0.item, $1.item) }
+        visible.sort { arrangement.areInOrder($0.item, $1.item, size: size) }
         for n in visible where n.allChildren != nil {
             n.children = arrange(n.allChildren!)
         }
@@ -294,69 +299,5 @@ final class DirectoryModel {
             return NSPredicate(format: "SELF LIKE[c] %@", "*" + filter + "*").evaluate(with: name)
         }
         return name.localizedCaseInsensitiveContains(filter)
-    }
-
-    private func compare(_ a: FileItem, _ b: FileItem) -> Bool {
-        guard a.url.standardizedFileURL != b.url.standardizedFileURL else { return false }
-        let nameOrder = a.name.localizedStandardCompare(b.name)
-        // Recursive results can have equal names. Their real paths provide a
-        // stable, strict tie-breaker in either sorting direction.
-        let nameAscending = nameOrder == .orderedSame
-            ? a.url.path.compare(b.url.path) == .orderedAscending : nameOrder == .orderedAscending
-        // Finder keeps folders on top only "In windows when sorting by name"
-        // (PreferencesWindow.nib). Under every other key folders take part in the
-        // sort like any other item, so a recently changed folder appears next to
-        // the files changed at the same time. See D76, which supersedes D16.
-        if sortKey == .name, a.isNavigable != b.isNavigable {
-            return a.isNavigable          // ahead of files in either direction
-        }
-        let ordered: Bool
-        switch sortKey {
-        case .name:
-            ordered = nameAscending
-        case .size:
-            // Folders sort by whatever has been measured for them; until a
-            // value arrives they stay together ahead of the measured ones.
-            let sa = folderSizes.sortValue(for: a) ?? -1
-            let sb = folderSizes.sortValue(for: b) ?? -1
-            ordered = sa == sb
-                ? nameAscending
-                : sa < sb
-        case .kind:
-            let c = a.kindDescription.localizedStandardCompare(b.kindDescription)
-            ordered = c == .orderedSame
-                ? nameAscending
-                : c == .orderedAscending
-        case .dateModified:
-            let da = a.modificationDate ?? .distantPast
-            let db = b.modificationDate ?? .distantPast
-            ordered = da == db
-                ? nameAscending
-                : da < db
-        case .dateCreated:
-            return Self.compareDates(a.creationDate, b.creationDate,
-                                     nameAscending: nameAscending, ascending: ascending)
-        case .dateAdded:
-            return Self.compareDates(a.addedDate, b.addedDate,
-                                     nameAscending: nameAscending, ascending: ascending)
-        case .dateLastOpened:
-            return Self.compareDates(a.accessDate, b.accessDate,
-                                     nameAscending: nameAscending, ascending: ascending)
-        }
-        return ascending ? ordered : !ordered
-    }
-
-    /// The three keys Finder added after Date Modified. An item with no date
-    /// sinks to the bottom in *both* directions, the way folders always lead:
-    /// reversing the order must not promote "no date" to the top.
-    static func compareDates(_ a: Date?, _ b: Date?, nameAscending: Bool, ascending: Bool) -> Bool {
-        switch (a, b) {
-        case (nil, nil): return ascending ? nameAscending : !nameAscending
-        case (nil, _): return false
-        case (_, nil): return true
-        case (let da?, let db?):
-            let ordered = da == db ? nameAscending : da < db
-            return ascending ? ordered : !ordered
-        }
     }
 }

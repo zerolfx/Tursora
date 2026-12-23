@@ -1,21 +1,5 @@
 import Foundation
 
-protocol SearchCancellable: AnyObject {
-    func cancel()
-}
-
-enum SearchEvent {
-    case batch([FileItem])
-    case finished(String)
-    case failed(String)
-}
-
-protocol SearchBackend {
-    /// Events may arrive on any queue, including synchronously during start.
-    @discardableResult
-    func start(_ request: SearchRequest, event: @escaping (SearchEvent) -> Void) -> SearchCancellable
-}
-
 enum SearchStatus: Equatable {
     case idle, searching, finished(String), cancelled, failed(String)
 

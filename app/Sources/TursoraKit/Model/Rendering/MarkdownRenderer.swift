@@ -323,8 +323,6 @@ enum MarkdownRenderer {
 
     /// `- ` for a bullet, `1. ` for an ordered item. Nil when the block is not
     /// a list item, which is also how the caller knows not to indent.
-    /// `- ` for a bullet, `1. ` for an ordered item. Nil when the block is not
-    /// a list item, which is also how the caller knows not to indent.
     ///
     /// `components` runs **innermost first**, and both halves of the answer
     /// have to come from the same level. Taking the last `.listItem` gives a

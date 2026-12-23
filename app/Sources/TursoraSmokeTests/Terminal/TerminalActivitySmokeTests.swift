@@ -6,26 +6,23 @@ import SwiftTerm
 /// Real task fixtures run in isolated shells without user startup files. The
 /// separate session suite covers the window's retain/hide/confirmation path.
 enum TerminalActivitySmokeTests: SmokeSuite {
+    static let name = "Terminal activity"
     static let checkPrefix = "terminal activity: "
-    static func run(completion: @escaping () -> Void) {
-        Task { @MainActor in
-            print("== terminal activity ==")
-            pureChecks()
-            do {
-                let root = try SmokeFixtures.temporaryDirectory("terminal-activity")
-                defer { try? FileManager.default.removeItem(at: root) }
-                try shellNameChecks(root)
-                await restartCancellationChecks(root)
-                try await jobChecks(root)
-                await execChecks(root)
-                try await scriptShellChecks(root)
-                await orphanChecks(root)
-                completion()
-            } catch { check("controlled PTY fixtures complete", false, error.localizedDescription) }
-        }
+
+    static func run() async throws {
+        let root = try SmokeFixtures.temporaryDirectory("terminal-activity")
+        defer { try? FileManager.default.removeItem(at: root) }
+        pureChecks()
+        try shellNameChecks(root)
+        await restartCancellationChecks(root)
+        try await jobChecks(root)
+        try await execChecks(root)
+        try await scriptShellChecks(root)
+        try await orphanChecks(root)
     }
 
-    @MainActor private static func restartCancellationChecks(_ root: URL) async {
+    @MainActor
+    private static func restartCancellationChecks(_ root: URL) async {
         let panel = TerminalPanelController(initialDirectory: root)
         panel.installTerminal(LocalProcessTerminalView(frame: NSRect(x: 0, y: 0, width: 500, height: 120)), in: root)
         var launches: [URL] = []
@@ -73,10 +70,9 @@ enum TerminalActivitySmokeTests: SmokeSuite {
         check("shutdown requires the captured birth identity before signalling or reaping a child", TerminalActivity.ownsShell(idle, expected: shell) && !TerminalActivity.ownsShell(reused, expected: shell) && !TerminalActivity.ownsShell(idle, expected: nil))
         check("unreadable leader metadata cannot be mistaken for an idle session", TerminalActivity.Session.missingShellInformation(shell: shell, table: .init(records: [], unavailablePIDs: [shell.pid], isComplete: true), shellIsAlive: true))
         check("missing live leader remains unknown even if enumeration claims completeness", TerminalActivity.Session.missingShellInformation(shell: shell, table: .init(records: [], unavailablePIDs: [], isComplete: true), shellIsAlive: true))
-        if let current = TerminalActivity.readProcess(getpid()) {
-            let stale = Record(identity: .init(pid: current.pid, startedSeconds: current.identity.startedSeconds + 1, startedMicroseconds: current.identity.startedMicroseconds), parentPID: current.parentPID, sessionID: current.sessionID, name: current.name, status: current.status)
-            check("signal helper rejects the app and mismatched birth identities", !TerminalActivity.signal(current, 0) && !TerminalActivity.signal(stale, 0))
-        } else { check("own process metadata is available", false) }
+        guard let current = TerminalActivity.readProcess(getpid()) else { fail("own process metadata is available") }
+        let stale = Record(identity: .init(pid: current.pid, startedSeconds: current.identity.startedSeconds + 1, startedMicroseconds: current.identity.startedMicroseconds), parentPID: current.parentPID, sessionID: current.sessionID, name: current.name, status: current.status)
+        check("signal helper rejects the app and mismatched birth identities", !TerminalActivity.signal(current, 0) && !TerminalActivity.signal(stale, 0))
     }
 
     /// A configured shell may run under another name than its path suggests.
@@ -110,95 +106,97 @@ enum TerminalActivitySmokeTests: SmokeSuite {
               tasks([record(shell, "Python"), child]) == [child.pid] && tasks([record(shell, "Python", status: SSTOP)]) == [shell.pid])
     }
 
-    @MainActor private static func jobChecks(_ root: URL) async throws {
-        let probe = await ready(root)
-        let session = TerminalActivity.Session(process: probe.process)!
-        defer { TerminalProcessLifecycle.stop(probe.process, session: session) }
-        check("real idle PTY shell does not warn", !session.snapshot().requiresConfirmation)
-        probe.send("/bin/sleep 30\n")
-        await expectEventually("foreground job is detected independently of shell PID") {
-            let value = session.snapshot()
-            return tcgetpgrp(probe.process.childfd) != probe.process.shellPid && value.tasks.contains { $0.name == "sleep" }
+    @MainActor
+    private static func jobChecks(_ root: URL) async throws {
+        try await withIdleShell(in: root) { probe, session in
+            let process = probe.process
+            try require("real idle PTY shell does not warn", !session.snapshot().requiresConfirmation)
+            process.send("/bin/sleep 30\n")
+            try await requireEventually("foreground job is detected independently of shell PID") {
+                !process.shellOwnsTerminal && session.snapshot().tasks.contains { $0.name == "sleep" }
+            }
+            process.send("\u{1a}")
+            try await requireEventually("Control-Z leaves a stopped task at an idle shell prompt") {
+                process.shellOwnsTerminal && session.snapshot().tasks.contains(where: \.isStopped)
+            }
+            process.send("bg\nprintf '\\n__BACKGROUND_READY__\\n'\n")
+            try await requireEventually("background job continues while shell owns the foreground") {
+                probe.output.contains("\r\n__BACKGROUND_READY__\r\n") && process.shellOwnsTerminal
+                    && session.snapshot().tasks.contains { $0.name == "sleep" && !$0.isStopped }
+            }
+            process.send("/bin/sh -c 'trap \"\" HUP; /bin/sleep 30' &\nprintf '\\n__HUP_IGNORED__\\n'\n")
+            try await requireEventually("additional HUP-ignoring background work starts") {
+                probe.output.contains("\r\n__HUP_IGNORED__\r\n") && session.snapshot().tasks.filter { $0.name == "sleep" }.count >= 2
+            }
+
+            let sentinel = Process()
+            sentinel.executableURL = URL(fileURLWithPath: "/bin/sleep")
+            sentinel.arguments = ["30"]
+            try sentinel.run()
+            defer { if sentinel.isRunning { sentinel.terminate() }; sentinel.waitUntilExit() }
+            let members = session.ownedProcesses().filter { !$0.isZombie }
+            let shellPID = process.shellPid
+            var firstFinished = false
+            var secondFinished = false
+            var allFinished = false
+            TerminalProcessLifecycle.stop(process, session: session) { firstFinished = true }
+            TerminalProcessLifecycle.stop(process, session: session) { secondFinished = true }
+            TerminalProcessLifecycle.whenAllStopped { allFinished = true }
+            try require("duplicate callers and the global shutdown barrier wait for cleanup", !firstFinished && !secondFinished && !allFinished)
+            try await requireEventually("owned shell shutdown and all completion barriers finish") { firstFinished && secondFinished && allFinished }
+            try await requireEventually("foreground and HUP-ignoring background jobs all stop") { members.allSatisfy(noLongerRunning) }
+            try require("shutdown does not signal an unrelated sibling process", sentinel.isRunning && kill(sentinel.processIdentifier, 0) == 0)
+            try require("shutdown reaps only its direct shell child", isReaped(shellPID) && process.childfd == -1 && !process.running)
         }
-        probe.send("\u{1a}")
-        await expectEventually("Control-Z leaves a stopped task at an idle shell prompt") {
-            session.snapshot().tasks.contains( where: \.isStopped) && tcgetpgrp(probe.process.childfd) == probe.process.shellPid
-        }
-        probe.send("bg\nprintf '\\n__BACKGROUND_READY__\\n'\n")
-        await expectEventually("background job continues while shell owns the foreground") {
-            probe.output.contains("\r\n__BACKGROUND_READY__\r\n") && tcgetpgrp(probe.process.childfd) == probe.process.shellPid
-                && session.snapshot().tasks.contains { $0.name == "sleep" && !$0.isStopped }
-        }
-        probe.send("/bin/sh -c 'trap \"\" HUP; /bin/sleep 30' &\nprintf '\\n__HUP_IGNORED__\\n'\n")
-        await expectEventually("additional HUP-ignoring background work starts") {
-            probe.output.contains("\r\n__HUP_IGNORED__\r\n") && session.snapshot().tasks.filter { $0.name == "sleep" }.count >= 2
-        }
-        let sentinel = Process()
-        sentinel.executableURL = URL(fileURLWithPath: "/bin/sleep")
-        sentinel.arguments = ["30"]
-        try sentinel.run()
-        defer { if sentinel.isRunning { sentinel.terminate() }; sentinel.waitUntilExit() }
-        let members = session.ownedProcesses().filter { !$0.isZombie }
-        let shellPID = probe.process.shellPid
-        var firstFinished = false
-        var secondFinished = false
-        var allFinished = false
-        TerminalProcessLifecycle.stop(probe.process, session: session) { firstFinished = true }
-        TerminalProcessLifecycle.stop(probe.process, session: session) { secondFinished = true }
-        TerminalProcessLifecycle.whenAllStopped { allFinished = true }
-        check("duplicate callers and the global shutdown barrier wait for cleanup", !firstFinished && !secondFinished && !allFinished)
-        await expectEventually("owned shell shutdown and all completion barriers finish") { firstFinished && secondFinished && allFinished }
-        await expectEventually("foreground and HUP-ignoring background jobs all stop") { members.allSatisfy(noLongerRunning) }
-        check("shutdown does not signal an unrelated sibling process", sentinel.isRunning && kill(sentinel.processIdentifier, 0) == 0)
-        var status: Int32 = 0
-        let result = waitpid(shellPID, &status, WNOHANG)
-        check("shutdown reaps only its direct shell child", result == -1 && errno == ECHILD && probe.process.childfd == -1 && !probe.process.running)
     }
 
-    @MainActor private static func execChecks(_ root: URL) async {
-        let probe = await ready(root)
-        let session = TerminalActivity.Session(process: probe.process)!
-        let shell = session.shell
-        probe.send("exec /bin/sleep 30\n")
-        await expectEventually("real exec preserves shell PID but still requires confirmation") {
-            let value = session.snapshot()
-            return tcgetpgrp(probe.process.childfd) == shell.pid && value.tasks.contains { $0.pid == shell.pid && $0.name == "sleep" }
+    @MainActor
+    private static func execChecks(_ root: URL) async throws {
+        try await withIdleShell(in: root) { probe, session in
+            let shell = session.shell
+            probe.process.send("exec /bin/sleep 30\n")
+            try await requireEventually("real exec preserves shell PID but still requires confirmation") {
+                tcgetpgrp(probe.process.childfd) == shell.pid
+                    && session.snapshot().tasks.contains { $0.pid == shell.pid && $0.name == "sleep" }
+            }
+            await probe.process.stop(session: session)
+            try require("exec'ed command is reaped during confirmed shutdown", TerminalActivity.readProcess(shell.pid) == nil)
         }
-        await stop(probe.process, session: session)
-        check("exec'ed command is reaped during confirmed shutdown", TerminalActivity.readProcess(shell.pid) == nil)
     }
 
-    @MainActor private static func scriptShellChecks(_ root: URL) async throws {
+    @MainActor
+    private static func scriptShellChecks(_ root: URL) async throws {
         // tail stands in for an interpreter that no list of shells names.
         let script = root.appendingPathComponent("idle-script-shell")
         try "#!/usr/bin/tail -f\n".write(to: script, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script.path)
-        let probe = Probe()
-        probe.process.startProcess(executable: script.path, args: [], environment: ["PATH=/usr/bin:/bin"], currentDirectory: root.path)
-        await expectEventually("a script shell runs under its interpreter's name") {
-            TerminalActivity.readProcess(probe.process.shellPid)?.name == "tail"
+        try await PTYProbe.running({
+            $0.startProcess(executable: script.path, args: [], environment: ["PATH=/usr/bin:/bin"], currentDirectory: root.path)
+        }) { probe, unnamed in
+            try await requireEventually("a script shell runs under its interpreter's name") {
+                TerminalActivity.readProcess(probe.process.shellPid)?.name == "tail"
+            }
+            let session = TerminalActivity.Session(process: probe.process, expectedShell: script.path)!
+            try require("an idle script shell needs no confirmation once it is the configured one",
+                        unnamed.snapshot().requiresConfirmation && !session.snapshot().requiresConfirmation, "\(session.snapshot().tasks)")
         }
-        let unnamed = TerminalActivity.Session(process: probe.process)!
-        let session = TerminalActivity.Session(process: probe.process, expectedShell: script.path)!
-        check("an idle script shell needs no confirmation once it is the configured one",
-              unnamed.snapshot().requiresConfirmation && !session.snapshot().requiresConfirmation, "\(session.snapshot().tasks)")
-        await stop(probe.process, session: session)
     }
 
-    @MainActor private static func orphanChecks(_ root: URL) async {
-        let probe = await ready(root)
-        let session = TerminalActivity.Session(process: probe.process)!
-        probe.send("/bin/sh -c 'trap \"\" HUP; /bin/sleep 30' &\nprintf '\\n__ORPHAN_READY__\\n'\n")
-        await expectEventually("orphan fixture owns HUP-ignoring work") {
-            probe.output.contains("\r\n__ORPHAN_READY__\r\n") && session.snapshot().tasks.contains { $0.name == "sleep" }
+    @MainActor
+    private static func orphanChecks(_ root: URL) async throws {
+        try await withIdleShell(in: root) { probe, session in
+            probe.process.send("/bin/sh -c 'trap \"\" HUP; /bin/sleep 30' &\nprintf '\\n__ORPHAN_READY__\\n'\n")
+            try await requireEventually("orphan fixture owns HUP-ignoring work") {
+                probe.output.contains("\r\n__ORPHAN_READY__\r\n") && session.snapshot().tasks.contains { $0.name == "sleep" }
+            }
+            let jobs = session.ownedProcesses().filter { $0.pid != session.shell.pid && !$0.isZombie }
+            probe.process.send("exit\n")
+            try await requireEventually("shell can exit while a background task retains the PTY session") {
+                TerminalActivity.readProcess(session.shell.pid) == nil && session.snapshot().requiresConfirmation
+            }
+            await probe.process.stop(session: session)
+            try await requireEventually("natural shell exit does not abandon retained session jobs") { jobs.allSatisfy(noLongerRunning) }
         }
-        let jobs = session.ownedProcesses().filter { $0.pid != session.shell.pid && !$0.isZombie }
-        probe.send("exit\n")
-        await expectEventually("shell can exit while a background task retains the PTY session") {
-            TerminalActivity.readProcess(session.shell.pid) == nil && session.snapshot().requiresConfirmation
-        }
-        await stop(probe.process, session: session)
-        await expectEventually("natural shell exit does not abandon retained session jobs") { jobs.allSatisfy(noLongerRunning) }
     }
 
     private static func noLongerRunning(_ record: TerminalActivity.ProcessRecord) -> Bool {
@@ -206,27 +204,12 @@ enum TerminalActivitySmokeTests: SmokeSuite {
         return current.identity != record.identity || current.isZombie
     }
 
-    @MainActor private static func ready(_ root: URL) async -> Probe {
-        let probe = Probe()
-        probe.process.startProcess(executable: "/bin/sh", args: ["-f", "-i"],
-                                   environment: ["PATH=/usr/bin:/bin", "HOME=\(root.path)", "ENV=/dev/null", "TERM=xterm-256color", "PS1=$ "], currentDirectory: root.path)
-        probe.send("stty -echo; printf '\\n__ACTIVITY_READY__\\n'\n")
-        await expectEventually("controlled shell is ready") { probe.output.contains("\r\n__ACTIVITY_READY__\r\n") }
-        return probe
-    }
-
-    @MainActor private static func stop(_ process: LocalProcess, session: TerminalActivity.Session) async {
-        await withCheckedContinuation { continuation in
-            TerminalProcessLifecycle.stop(process, session: session) { continuation.resume() }
+    @MainActor
+    private static func withIdleShell(in root: URL, _ body: (PTYProbe, TerminalActivity.Session) async throws -> Void) async throws {
+        try await PTYProbe.running({ $0.startPlainShell(home: root) }) { probe, session in
+            probe.process.send("stty -echo; printf '\\n__ACTIVITY_READY__\\n'\n")
+            try await requireEventually("controlled shell is ready") { probe.output.contains("\r\n__ACTIVITY_READY__\r\n") }
+            try await body(probe, session)
         }
-    }
-
-    private final class Probe: LocalProcessDelegate {
-        lazy var process = LocalProcess(delegate: self)
-        var output = ""
-        func send(_ text: String) { process.send(data: Array(text.utf8)[...]) }
-        func dataReceived(slice: ArraySlice<UInt8>) { output += String(decoding: slice, as: UTF8.self) }
-        func processTerminated(_ source: LocalProcess, exitCode: Int32?) {}
-        func getWindowSize() -> winsize { winsize(ws_row: 24, ws_col: 100, ws_xpixel: 0, ws_ypixel: 0) }
     }
 }

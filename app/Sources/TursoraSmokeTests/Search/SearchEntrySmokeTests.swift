@@ -4,40 +4,37 @@ import AppKit
 /// The one toolbar field starts as a local filter and keeps its pane identity
 /// when the user expands recursive search options or another pane becomes active.
 enum SearchEntrySmokeTests: SmokeSuite {
-    static let checkPrefix = "search entry: "
-    static func run(completion: @escaping () -> Void) {
-        Task { @MainActor in
-            print("== unified filter and search entry ==")
-            let fixture = FileManager.default.temporaryDirectory
-                .appendingPathComponent("tursora-search-entry-" + UUID().uuidString).resolvingSymlinksInPath()
-            defer { try? FileManager.default.removeItem(at: fixture) }
-            do {
-                let root = fixture.appendingPathComponent("Root"), child = root.appendingPathComponent("Child")
-                try FileManager.default.createDirectory(at: child, withIntermediateDirectories: true)
-                try "root match".write(to: root.appendingPathComponent("needle.txt"), atomically: true, encoding: .utf8)
-                try "other match".write(to: root.appendingPathComponent("other.txt"), atomically: true, encoding: .utf8)
-                try "nested match".write(to: child.appendingPathComponent("needle-child.txt"), atomically: true, encoding: .utf8)
-                await savedQueries(root: root)
-                await customDates(root: root, fixture: fixture)
-                for mode: ViewMode in [.details, .icons] {
-                    await entry(mode: mode, root: root, child: child, fixture: fixture)
-                }
-                completion()
-            } catch { check("temporary search entry fixtures are available", false, error.localizedDescription) }
-        }
+    nonisolated static let name = "Search entry"
+    nonisolated static let checkPrefix = "search entry: "
+
+    /// Longer than the delay after which a typed name is searched for by itself.
+    private static let debounce: TimeInterval = 0.65
+    private static let rootNames: Set = ["needle.txt", "other.txt", "Child"]
+    private static let childNames: Set = ["needle-child.txt"]
+
+    @MainActor static func run() async throws {
+        try await savedQueries()
+        try await customDates()
+        for mode: ViewMode in [.details, .icons] { try await entry(mode: mode) }
     }
 
-    @MainActor private static func entry(mode: ViewMode, root: URL, child: URL, fixture: URL) async {
-        let store = DirectoryViewPropertiesStore(fileURL: fixture.appendingPathComponent("\(mode)-views.json"))
-        let wc = MainWindowController(provider: LocalFileProvider(), places: PlacesModel(), initialURL: root, viewPropertiesStore: store)
-        defer { wc.close() }
-        wc.window?.makeKeyAndOrderFront(nil)
+    @MainActor private static func fixture() throws -> SmokeWorkspace {
+        let workspace = try SmokeWorkspace("search-entry")
+        for path in ["needle.txt", "other.txt", "Child/needle-child.txt"] { try workspace.file(path, path) }
+        return workspace
+    }
+
+    @MainActor private static func entry(mode: ViewMode) async throws {
+        let workspace = try fixture()
+        defer { workspace.remove() }
+        let root = workspace.root, child = root.appendingPathComponent("Child", isDirectory: true)
+        let wc = workspace.openWindow(key: true)
         let browser = wc.browser
-        await listed(browser, at: root)
+        await listed(browser, at: root, names: rootNames)
         browser.setViewMode(mode)
         let page = wc.tabs.currentPage
-        guard let field = wc.searchField, let toolbar = wc.window?.toolbar else {
-            check("\(mode): the window has its search entry", false); return
+        guard let field = wc.filterField.searchField, let toolbar = wc.window?.toolbar else {
+            fail("\(mode): the window has its search entry")
         }
         check("\(mode): only one search toolbar item remains", toolbar.items.filter { $0 is NSSearchToolbarItem }.count == 1 && !toolbar.items.contains { $0.itemIdentifier.rawValue == "tursora.recursiveSearch" })
         check("\(mode): empty filter has no accessory panel", browser.searchPanel.view.isHidden && !browser.searchPanel.isShowingOptions)
@@ -46,7 +43,7 @@ enum SearchEntrySmokeTests: SmokeSuite {
         check("\(mode): toolbar typing filters this folder immediately", browser.nameFilter == "needle" && browser.model.items.map(\.name) == ["needle.txt"] && !browser.isSearching,
               "filter=\(browser.nameFilter.debugDescription), items=\(browser.model.items.map(\.name)), searching=\(browser.isSearching), field=\(field.stringValue.debugDescription), paneText=\(browser.searchFieldText.debugDescription), unfiltered=\(browser.model.unfilteredCount)")
         check("\(mode): typing reveals only the compact options affordance", !browser.searchPanel.view.isHidden && !browser.searchPanel.isShowingOptions && !browser.searchPanel.optionsButton.isHiddenOrHasHiddenAncestor)
-        await pause(0.65)
+        await timersFired(within: debounce)
         check("\(mode): filtering never schedules recursive work", !browser.isSearching && browser.searchSession.request == nil)
         let beforeSameDirectory = browser.model.generation
         browser.navigate(to: root)
@@ -55,7 +52,7 @@ enum SearchEntrySmokeTests: SmokeSuite {
         browser.searchPanel.optionsButton.performClick(nil)
         check("\(mode): expanding options preserves the existing query", browser.searchPanel.isShowingOptions && browser.searchPanel.currentRequest.name == "needle" && field.stringValue == "needle")
         check("\(mode): advanced entry describes name search", field.placeholderString == "Search by Name")
-        check("\(mode): advanced options contain no second name entry", !browser.searchPanel.nameField.isDescendant(of: browser.searchPanel.view) || browser.searchPanel.nameField.isHiddenOrHasHiddenAncestor)
+        check("\(mode): advanced options contain no second name entry", descendants(of: browser.searchPanel.view).compactMap { $0 as? NSTextField }.filter { $0.isEditable && !$0.isHiddenOrHasHiddenAncestor } == [browser.searchPanel.contentField])
         check("\(mode): advanced options contain no Search submit button", !descendants(of: browser.searchPanel.view).contains { ($0 as? NSButton)?.title == "Search" && !$0.isHiddenOrHasHiddenAncestor })
         let focusedEditor = field.currentEditor()
         check("\(mode): expansion focuses the existing toolbar editor", focusedEditor is NSTextView && wc.window?.firstResponder === focusedEditor)
@@ -72,8 +69,8 @@ enum SearchEntrySmokeTests: SmokeSuite {
         type("other", in: wc)
         let fallback = wc.tabs.newTab(at: root)
         _ = wc.tabs.closeTab(at: wc.tabs.pages.firstIndex { $0 === page }!)
-        await listed(fallback, at: root)
-        await pause(0.65)
+        await listed(fallback, at: root, names: rootNames)
+        await timersFired(within: debounce)
         check("\(mode): closing a tab cancels its delayed draft without losing it", browser.searchPanel.currentRequest.name == "other" && browser.searchSession.request?.name == "needle")
         check("\(mode): reopening restores the original pane and draft", wc.tabs.reopenClosedTab() && wc.browser === browser && field.stringValue == "other")
         await searched(browser, name: "other")
@@ -85,14 +82,14 @@ enum SearchEntrySmokeTests: SmokeSuite {
 
         type("other", in: wc)
         let other = page.split(with: root)
-        await listed(other, at: root)
+        await listed(other, at: root, names: rootNames)
         check("\(mode): the new pane owns an empty filter entry", wc.browser === other && field.stringValue.isEmpty && !other.searchPanel.isShowingOptions)
         await searched(browser, name: "other")
         check("\(mode): a pending query stays attached to its original pane", browser.model.items.map(\.name) == ["other.txt"] && !other.isSearching && other.searchSession.request == nil && field.stringValue.isEmpty)
         page.activate(browser)
         check("\(mode): returning to the pane restores its recursive draft", field.stringValue == "other" && browser.searchPanel.isShowingOptions && field.placeholderString == "Search by Name")
         let additional = wc.tabs.newTab(at: root)
-        await listed(additional, at: root)
+        await listed(additional, at: root, names: rootNames)
         check("\(mode): a new tab does not inherit the search draft", field.stringValue.isEmpty && !additional.searchPanel.isShowingOptions && !additional.isSearching)
         wc.tabs.selectTab(at: wc.tabs.pages.firstIndex { $0 === page }!)
         check("\(mode): returning to the tab restores its active pane entry", wc.browser === browser && field.stringValue == "other")
@@ -114,23 +111,23 @@ enum SearchEntrySmokeTests: SmokeSuite {
 
         type("needle", in: wc)
         let beforeReturn = browser.searchSession.generation
-        guard let editor = field.currentEditor() as? NSTextView else { check("\(mode): Return has a real field editor", false); return }
-        let handled = wc.control(field, textView: editor, doCommandBy: #selector(NSResponder.insertNewline(_:)))
+        guard let editor = field.currentEditor() as? NSTextView else { fail("\(mode): Return has a real field editor") }
+        let handled = wc.filterField.control(field, textView: editor, doCommandBy: #selector(NSResponder.insertNewline(_:)))
         check("\(mode): Return submits immediately instead of waiting for debounce", handled && browser.searchSession.generation > beforeReturn && browser.searchSession.request?.name == "needle")
         await searched(browser, name: "needle")
         let returnGeneration = browser.searchSession.generation
-        await pause(0.65)
+        await timersFired(within: debounce)
         check("\(mode): Return consumes the pending delayed submission", browser.searchSession.generation == returnGeneration,
               "generation=\(returnGeneration)→\(browser.searchSession.generation), query=\(String(describing: browser.searchSession.request)), status=\(browser.searchSession.status.message)")
 
         type("other", in: wc)
         panel.clear(nil)
         let clearGeneration = browser.searchSession.generation
-        await pause(0.65)
+        await timersFired(within: debounce)
         check("\(mode): Clear cancels pending work and resets every condition", browser.searchSession.generation == clearGeneration && browser.searchSession.request == nil && panel.currentRequest.name.isEmpty && panel.currentRequest.content.isEmpty && panel.currentRequest.kind == .any && panel.currentRequest.modifiedAfter == nil && panel.currentRequest.modifiedBefore == nil)
         check("\(mode): Clear synchronizes the single toolbar entry", field.stringValue.isEmpty && browser.searchFieldText.isEmpty && browser.model.items.isEmpty)
         wc.window?.makeFirstResponder(panel.contentField)
-        wc.searchFieldDidEndSearching(field)
+        wc.filterField.searchFieldDidEndSearching(field)
         check("\(mode): blurring an empty name preserves advanced options", panel.isShowingOptions && !panel.view.isHidden && browser.isSearching && field.stringValue.isEmpty)
         panel.kindPopup.selectItem(at: SearchKind.allCases.firstIndex(of: .document)!)
         dispatch(panel.kindPopup)
@@ -142,14 +139,15 @@ enum SearchEntrySmokeTests: SmokeSuite {
         panel.clear(nil)
         type("", in: wc)
         let emptyGeneration = browser.searchSession.generation
-        await pause(0.65)
+        await timersFired(within: debounce)
         check("\(mode): an empty draft never starts an unrestricted recursive scan", browser.searchSession.request == nil && browser.searchSession.generation == emptyGeneration && browser.model.items.isEmpty)
 
         type("needle", in: wc)
+        let beforeChild = browser.model.generation
         browser.navigate(to: child)
-        await listed(browser, at: child)
+        await listed(browser, at: child, after: beforeChild, names: childNames)
         let navigationGeneration = browser.searchSession.generation
-        await pause(0.65)
+        await timersFired(within: debounce)
         check("\(mode): navigation cancels the pending query and collapses options", !browser.isSearching && !browser.searchPanel.isShowingOptions && browser.searchPanel.view.isHidden && browser.searchSession.request == nil && browser.searchSession.generation == navigationGeneration)
         check("\(mode): navigation clears the toolbar and restores filtering mode", field.stringValue.isEmpty && field.placeholderString == "Filter by Name")
         type("needle", in: wc)
@@ -161,14 +159,14 @@ enum SearchEntrySmokeTests: SmokeSuite {
         // installed cancel cell's actual target/action instead of a blur hook.
         panel.update(status: "Searching…", resultCount: browser.model.items.count, isRunning: true)
         guard let cancelCell = (field.cell as? NSSearchFieldCell)?.cancelButtonCell,
-              let cancelAction = cancelCell.action else { check("\(mode): the field has an explicit cancel action", false); return }
+              let cancelAction = cancelCell.action else { fail("\(mode): the field has an explicit cancel action") }
         check("\(mode): the field cancel action is dispatched", NSApp.sendAction(cancelAction, to: cancelCell.target, from: field))
         check("\(mode): native cancel leaves recursive mode", !browser.isSearching && !panel.isShowingOptions && field.stringValue.isEmpty,
               "searching=\(browser.isSearching), options=\(panel.isShowingOptions), field=\(field.stringValue.debugDescription), draft=\(browser.searchFieldText.debugDescription), filter=\(browser.nameFilter.debugDescription)")
         check("\(mode): leaving search resets its running presentation", !panel.isRunning && !panel.cancelButton.isEnabled)
-        await listed(browser, at: child)
+        await listed(browser, at: child, names: childNames)
         let closeGeneration = browser.searchSession.generation
-        await pause(0.65)
+        await timersFired(within: debounce)
         check("\(mode): cancelling the field leaves search without a delayed restart", !browser.isSearching && !browser.searchPanel.isShowingOptions && browser.searchPanel.view.isHidden && browser.searchSession.generation == closeGeneration && field.stringValue.isEmpty)
         check("\(mode): cancelling returns keyboard focus to the file view", wc.window?.firstResponder === browser.focusView)
     }
@@ -176,8 +174,8 @@ enum SearchEntrySmokeTests: SmokeSuite {
     @MainActor private static func compositionCommit(mode: ViewMode, in wc: MainWindowController) async {
         let browser = wc.browser
         wc.focusFilter(nil)
-        guard let field = wc.searchField, let editor = field.currentEditor() as? NSTextView else {
-            check("\(mode): IME regression has the real toolbar editor", false); return
+        guard let field = wc.filterField.searchField, let editor = field.currentEditor() as? NSTextView else {
+            fail("\(mode): IME regression has the real toolbar editor")
         }
         let notification = Notification(name: NSControl.textDidChangeNotification, object: field)
         let beforeComposition = browser.searchSession.generation
@@ -185,21 +183,21 @@ enum SearchEntrySmokeTests: SmokeSuite {
         editor.setMarkedText(candidate, selectedRange: NSRange(location: candidate.utf16.count, length: 0),
                              replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
         editor.didChangeText()
-        wc.controlTextDidChange(notification)
+        wc.filterField.controlTextDidChange(notification)
         check("\(mode): the candidate is stored while the editor still has marked text",
               editor.hasMarkedText() && field.stringValue == candidate && browser.searchPanel.currentRequest.name == candidate)
-        await pause(0.65)
+        await timersFired(within: debounce)
         check("\(mode): marked name text never starts a recursive query",
               browser.searchSession.generation == beforeComposition && browser.searchSession.request?.name == "needle")
         editor.unmarkText()
-        wc.controlTextDidChange(notification)
+        wc.filterField.controlTextDidChange(notification)
         check("\(mode): committing preserves the candidate characters", !editor.hasMarkedText() && field.stringValue == candidate)
         await searched(browser, name: candidate)
         let committedGeneration = browser.searchSession.generation
         check("\(mode): unchanged IME commit starts exactly one query and keeps editing focus",
               committedGeneration == beforeComposition + 1 && wc.window?.firstResponder === editor)
-        wc.controlTextDidChange(notification)
-        await pause(0.65)
+        wc.filterField.controlTextDidChange(notification)
+        await timersFired(within: debounce)
         check("\(mode): duplicate committed-text notification does not repeat the query",
               browser.searchSession.generation == committedGeneration)
 
@@ -208,20 +206,23 @@ enum SearchEntrySmokeTests: SmokeSuite {
         editor.setMarkedText("other", selectedRange: NSRange(location: 5, length: 0),
                              replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
         editor.didChangeText()
-        wc.controlTextDidChange(notification)
+        wc.filterField.controlTextDidChange(notification)
         editor.unmarkText()
-        let handled = wc.control(field, textView: editor, doCommandBy: #selector(NSResponder.insertNewline(_:)))
+        let handled = wc.filterField.control(field, textView: editor, doCommandBy: #selector(NSResponder.insertNewline(_:)))
         let returnGeneration = browser.searchSession.generation
         check("\(mode): Return immediately submits the committed IME candidate",
               handled && returnGeneration == committedGeneration + 1 && browser.searchSession.request?.name == "other")
-        wc.controlTextDidChange(notification)
+        wc.filterField.controlTextDidChange(notification)
         await searched(browser, name: "other")
-        await pause(0.65)
+        await timersFired(within: debounce)
         check("\(mode): the post-Return text notification cannot queue another IME query",
               browser.searchSession.generation == returnGeneration)
     }
 
-    @MainActor private static func savedQueries(root: URL) async {
+    @MainActor private static func savedQueries() async throws {
+        let workspace = try fixture()
+        defer { workspace.remove() }
+        let root = workspace.root
         let suite = "com.tursora.smoke.search-entry-saved." + UUID().uuidString
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -234,25 +235,25 @@ enum SearchEntrySmokeTests: SmokeSuite {
         panel.onSearch = { requests.append($0) }
         panel.onClear = { clears += 1 }
         let empty = store.save(name: "Empty Conditions", request: SearchRequest(rootURL: root))
-        panel.refreshSavedSearches(selecting: empty.id)
-        panel.openSavedButton.performClick(nil)
-        await pause(0.65)
+        panel.savedSearches.refresh(selecting: empty.id)
+        panel.savedSearches.openButton.performClick(nil)
+        await timersFired(within: debounce)
         check("opening empty saved conditions clears instead of scanning all files", requests.isEmpty && clears == 1 && panel.currentRequest == empty.request)
         let typed = store.save(name: "Documents", request: SearchRequest(rootURL: root, kind: .document))
-        panel.refreshSavedSearches(selecting: typed.id)
-        panel.openSavedButton.performClick(nil)
+        panel.savedSearches.refresh(selecting: typed.id)
+        panel.savedSearches.openButton.performClick(nil)
         check("opening saved type-only conditions still starts a valid query", requests == [typed.request] && clears == 1)
     }
 
     /// Custom Dates… is the user's choice even before a bound is set: the
     /// searches it starts must not put its rows away again.
-    @MainActor private static func customDates(root: URL, fixture: URL) async {
-        let store = DirectoryViewPropertiesStore(fileURL: fixture.appendingPathComponent("custom-dates-views.json"))
-        let wc = MainWindowController(provider: LocalFileProvider(), places: PlacesModel(), initialURL: root, viewPropertiesStore: store)
-        defer { wc.close() }
-        wc.window?.makeKeyAndOrderFront(nil)
+    @MainActor private static func customDates() async throws {
+        let workspace = try fixture()
+        defer { workspace.remove() }
+        let root = workspace.root
+        let wc = workspace.openWindow(key: true)
         let browser = wc.browser, panel = wc.browser.searchPanel
-        await listed(browser, at: root)
+        await listed(browser, at: root, names: rootNames)
         type("needle", in: wc)
         panel.optionsButton.performClick(nil)
         await searched(browser, name: "needle")
@@ -280,7 +281,7 @@ enum SearchEntrySmokeTests: SmokeSuite {
         panel.datePopup.selectItem(withTitle: "Custom Dates…")
         dispatch(panel.datePopup)
         browser.closeSearch()
-        await listed(browser, at: root)
+        await listed(browser, at: root, names: rootNames)
         browser.showSearch()
         check("custom dates: a new search does not start with an abandoned choice",
               panel.datePopup.titleOfSelectedItem == "Modified Anytime", panel.datePopup.titleOfSelectedItem ?? "nil")
@@ -288,7 +289,7 @@ enum SearchEntrySmokeTests: SmokeSuite {
 
     @MainActor private static func type(_ value: String, in wc: MainWindowController) {
         wc.focusFilter(nil)
-        guard let field = wc.searchField else { check("typing has a toolbar field", false); return }
+        guard let field = wc.filterField.searchField else { fail("typing has a toolbar field") }
         field.stringValue = value
         // Setting a control's value while it is edited can end the editing
         // session (it reliably does while the toolbar holds the field expanded
@@ -296,38 +297,18 @@ enum SearchEntrySmokeTests: SmokeSuite {
         // real field editor. Focus installs a fresh one seeded from the cell.
         if field.currentEditor() == nil { field.window?.makeFirstResponder(field) }
         field.currentEditor()?.string = value
-        wc.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: field))
+        wc.filterField.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: field))
     }
 
-    private static func descendants(of view: NSView) -> [NSView] {
+    @MainActor private static func descendants(of view: NSView) -> [NSView] {
         view.subviews.flatMap { [$0] + descendants(of: $0) }
     }
 
-    @MainActor private static func dispatch(_ control: NSControl) {
-        guard let action = control.action else { check("condition control has a production action", false); return }
-        check("condition control dispatches through its target", NSApp.sendAction(action, to: control.target, from: control))
-    }
-
-    @MainActor private static func listed(_ browser: BrowserViewController, at url: URL) async {
-        let expectedName = url.lastPathComponent == "Child" ? "needle-child.txt" : "needle.txt"
-        await expectEventually("directory listing finishes") {
-            browser.currentURL?.standardizedFileURL == url.standardizedFileURL
-                && browser.model.url?.standardizedFileURL == url.standardizedFileURL
-                && browser.model.generation > 0 && !browser.model.isSearchResults && !browser.isSearching
-                && browser.model.items.contains { $0.name == expectedName }
-        }
-    }
-
+    /// Also waits for the name: the results of an older query stay listed until the newer one starts.
     @MainActor private static func searched(_ browser: BrowserViewController, name: String) async {
         await expectEventually("recursive query for \(name) finishes") {
             browser.isSearching && browser.model.isSearchResults && browser.searchSession.request?.name == name && !browser.searchSession.status.isSearching
         }
-        guard case .finished = browser.searchSession.status else {
-            check("recursive query succeeds", false, browser.searchSession.status.message); return
-        }
-    }
-
-    @MainActor private static func pause(_ seconds: TimeInterval) async {
-        try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+        guard case .finished = browser.searchSession.status else { fail("recursive query succeeds", browser.searchSession.status.message) }
     }
 }

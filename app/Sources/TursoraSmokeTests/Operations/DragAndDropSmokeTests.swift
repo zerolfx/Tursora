@@ -8,40 +8,31 @@ import AppKit
 ///
 /// AppKit owns the spring-loading hover timer and the modifier that narrows a
 /// drag's source mask, so a headless run cannot produce either. The pure rules
-/// are checked as functions, and the UI path is driven through the same
-/// activation entry points AppKit calls (`activateSpringLoading(atRow:)`,
-/// `performDrop(urls:sourceMask:onSegment:)`) with the mask AppKit would have
-/// handed over.
-enum DragAndDropSmokeTests: SmokeSuite {
-    static let checkPrefix = "drag and drop: "
+/// are checked as functions, and the UI path is driven through what AppKit's
+/// callbacks use (`springTarget(atRow:)`, `performDrop(urls:sourceMask:onSegment:)`)
+/// with the mask AppKit would have handed over.
+@MainActor
+enum DragAndDropSmokeTests: FileSuite {
+    nonisolated static let name = "Drag and drop"
+    nonisolated static let checkPrefix = "drag and drop: "
 
-    static func run(completion: @escaping () -> Void) {
-        Task { @MainActor in
-            let fixture = FileManager.default.temporaryDirectory
-                .appendingPathComponent("tursora-drag-drop-" + UUID().uuidString)
-                .resolvingSymlinksInPath()
-            let savedFavourites = AppDefaults.shared.stringArray(forKey: "favouritesOrder")
-            defer {
-                AppDefaults.shared.set(savedFavourites, forKey: "favouritesOrder")
-                try? FileManager.default.removeItem(at: fixture)
-            }
-            do {
-                print("== drag and drop ==")
-                try FileManager.default.createDirectory(at: fixture, withIntermediateDirectories: true)
-                pureMasks()
-                try pureDropRule(in: fixture)
-                try pureTrashDrop(in: fixture)
-                try pureSpringLoading(in: fixture)
-                for mode: ViewMode in [.details, .icons] {
-                    try await breadcrumbDrops(mode: mode, in: fixture)
-                    try await springLoadedFolders(mode: mode, in: fixture)
-                }
-                try await sidebarAndFolderTree(in: fixture)
-                completion()
-            } catch {
-                check("fixtures complete", false, error.localizedDescription)
-            }
+    /// What a drag of Tursora's own offers while no modifier is held.
+    private static let plain: NSDragOperation = [.copy, .move, .generic]
+    /// Wide enough that every breadcrumb segment is visible.
+    private static let windowSize = NSSize(width: 1280, height: 720)
+
+    static func run() async throws {
+        pureMasks()
+        try pureDropRule()
+        try pureTrashDrop()
+        try await archiveRefusesDrops()
+        try pureSpringLoading()
+        for mode: ViewMode in [.details, .icons] {
+            try await breadcrumbDrops(mode: mode)
+            try await springLoadedFolders(mode: mode)
         }
+        for mode in ViewMode.allCases { try await fileViewDrops(mode: mode) }
+        try await sidebarAndFolderTree()
     }
 
     // MARK: - Pure: drag-source masks
@@ -65,7 +56,7 @@ enum DragAndDropSmokeTests: SmokeSuite {
         check("a ⌘-drag's move is reported back inside its narrowed mask",
               DragAndDrop.validationOperation(.move, sourceMask: .generic) == .generic)
         check("an ordinary move is reported unchanged",
-              DragAndDrop.validationOperation(.move, sourceMask: [.copy, .move, .generic]) == .move)
+              DragAndDrop.validationOperation(.move, sourceMask: plain) == .move)
         check("a ⌥-drag's copy is reported unchanged",
               DragAndDrop.validationOperation(.copy, sourceMask: .copy) == .copy)
         check("a refused drop stays refused",
@@ -74,79 +65,93 @@ enum DragAndDropSmokeTests: SmokeSuite {
 
     // MARK: - Pure: the shared drop rule with ⌘
 
-    private static func pureDropRule(in fixture: URL) throws {
-        let fm = FileManager.default
-        let home = fixture.appendingPathComponent("Rules")
-        let sibling = fixture.appendingPathComponent("Sibling")
-        try fm.createDirectory(at: home, withIntermediateDirectories: true)
-        try fm.createDirectory(at: sibling, withIntermediateDirectories: true)
-        let note = home.appendingPathComponent("note.txt")
-        try Data("drag".utf8).write(to: note)
+    private static func pureDropRule() throws {
+        let workspace = try SmokeWorkspace("drop-rule")
+        defer { workspace.remove() }
+        let home = try workspace.folder("Rules"), sibling = try workspace.folder("Sibling")
+        let note = try workspace.file("Rules/note.txt")
         // A destination that does not exist has no volume identifier, so
         // `sameVolume` is false — the stand-in for "another volume" that a
         // headless run can rely on without mounting anything.
-        let otherVolume = fixture.appendingPathComponent("NotMounted/Inbox")
+        let otherVolume = workspace.root.appendingPathComponent("NotMounted/Inbox")
 
         check("plain drag onto the same volume moves",
-              FileOperations.dropOperation(for: [note], into: sibling, sourceMask: [.copy, .move, .generic]) == .move)
+              DragAndDrop.dropOperation(for: [note], into: sibling, sourceMask: plain) == .move)
         check("plain drag onto another volume copies",
-              FileOperations.dropOperation(for: [note], into: otherVolume, sourceMask: [.copy, .move, .generic]) == .copy)
+              DragAndDrop.dropOperation(for: [note], into: otherVolume, sourceMask: plain) == .copy)
         // Every Mac mounts Preboot as a volume of its own. Nothing is written there.
-        let linkedVolume = fixture.appendingPathComponent("LinkedVolume"), linkedSibling = fixture.appendingPathComponent("LinkedSibling")
-        try fm.createSymbolicLink(atPath: linkedVolume.path, withDestinationPath: "/System/Volumes/Preboot")
-        try fm.createSymbolicLink(at: linkedSibling, withDestinationURL: sibling)
+        let linkedVolume = workspace.root.appendingPathComponent("LinkedVolume")
+        let linkedSibling = workspace.root.appendingPathComponent("LinkedSibling")
+        try FileManager.default.createSymbolicLink(atPath: linkedVolume.path, withDestinationPath: "/System/Volumes/Preboot")
+        try FileManager.default.createSymbolicLink(at: linkedSibling, withDestinationURL: sibling)
         check("plain drag onto a link to another volume copies",
-              FileOperations.dropOperation(for: [note], into: linkedVolume, sourceMask: [.copy, .move, .generic]) == .copy)
+              DragAndDrop.dropOperation(for: [note], into: linkedVolume, sourceMask: plain) == .copy)
         check("plain drag onto a link to the same volume moves",
-              FileOperations.dropOperation(for: [note], into: linkedSibling, sourceMask: [.copy, .move, .generic]) == .move)
+              DragAndDrop.dropOperation(for: [note], into: linkedSibling, sourceMask: plain) == .move)
         check("a dragged link belongs to the volume it lies on, not the one it names",
-              FileOperations.dropOperation(for: [linkedVolume], into: sibling, sourceMask: [.copy, .move, .generic]) == .move)
+              DragAndDrop.dropOperation(for: [linkedVolume], into: sibling, sourceMask: plain) == .move)
         check("⌥ forces a copy on the same volume",
-              FileOperations.dropOperation(for: [note], into: sibling, sourceMask: .copy) == .copy)
+              DragAndDrop.dropOperation(for: [note], into: sibling, sourceMask: .copy) == .copy)
         check("⌘ moves on the same volume",
-              FileOperations.dropOperation(for: [note], into: sibling, sourceMask: .generic) == .move)
+              DragAndDrop.dropOperation(for: [note], into: sibling, sourceMask: .generic) == .move)
         check("⌘ moves across volumes too",
-              FileOperations.dropOperation(for: [note], into: otherVolume, sourceMask: .generic) == .move)
+              DragAndDrop.dropOperation(for: [note], into: otherVolume, sourceMask: .generic) == .move)
         check("⌘ onto the item's own folder is still a no-op",
-              FileOperations.dropOperation(for: [note], into: home, sourceMask: .generic).isEmpty)
+              DragAndDrop.dropOperation(for: [note], into: home, sourceMask: .generic).isEmpty)
         check("⌘ onto the item itself is still a no-op",
-              FileOperations.dropOperation(for: [sibling], into: sibling, sourceMask: .generic).isEmpty)
+              DragAndDrop.dropOperation(for: [sibling], into: sibling, sourceMask: .generic).isEmpty)
         check("an empty drag is refused whatever the modifier",
-              FileOperations.dropOperation(for: [], into: sibling, sourceMask: .generic).isEmpty)
+              DragAndDrop.dropOperation(for: [], into: sibling, sourceMask: .generic).isEmpty)
         check("the ⌘ branch reports itself as generic to AppKit",
               DragAndDrop.validationOperation(for: [note], into: sibling, sourceMask: .generic) == .generic)
         check("an ordinary drag still reports move to AppKit",
-              DragAndDrop.validationOperation(for: [note], into: sibling, sourceMask: [.copy, .move, .generic]) == .move)
+              DragAndDrop.validationOperation(for: [note], into: sibling, sourceMask: plain) == .move)
     }
 
     /// Dropping on the Trash is Move to Trash, which has no copy across
     /// volumes; only a drag that offers nothing but a copy stays one.
-    private static func pureTrashDrop(in fixture: URL) throws {
-        let note = fixture.appendingPathComponent("Rules/note.txt")
-        let otherVolume = fixture.appendingPathComponent("NotMounted/Trash")
+    private static func pureTrashDrop() throws {
+        let workspace = try SmokeWorkspace("drop-trash")
+        defer { workspace.remove() }
+        let note = try workspace.file("Rules/note.txt")
+        let otherVolume = workspace.root.appendingPathComponent("NotMounted/Trash")
         TrashLocation.userTrashOverride = otherVolume
         defer { TrashLocation.userTrashOverride = nil }
-        let plain: NSDragOperation = [.copy, .move, .generic]
         check("a drag from another volume moves to the Trash",
-              FileOperations.dropOperation(for: [note], into: otherVolume, sourceMask: plain) == .move)
+              DragAndDrop.dropOperation(for: [note], into: otherVolume, sourceMask: plain) == .move)
         check("a copy-only drag onto the Trash stays a copy",
-              FileOperations.dropOperation(for: [note], into: otherVolume, sourceMask: .copy) == .copy)
+              DragAndDrop.dropOperation(for: [note], into: otherVolume, sourceMask: .copy) == .copy)
         check("a folder inside the Trash follows the ordinary rule",
-              FileOperations.dropOperation(for: [note], into: otherVolume.appendingPathComponent("inner"), sourceMask: plain) == .copy)
+              DragAndDrop.dropOperation(for: [note], into: otherVolume.appendingPathComponent("inner"), sourceMask: plain) == .copy)
+    }
+
+    /// The rule itself refuses, so a view needs no check of its own.
+    private static func archiveRefusesDrops() async throws {
+        let workspace = try SmokeWorkspace("drop-archive")
+        defer { workspace.remove() }
+        let note = try workspace.file("note.txt")
+        _ = try workspace.file("Packed/inner/leaf.txt")
+        let archive = try await SmokeFixtures.compress([workspace.root.appendingPathComponent("Packed")], to: workspace.root)
+        check("a ZIP nobody has opened is no folder inside an archive", !ArchiveWorkspace.shared.locate(archive).isMounted)
+        let session = try await ArchiveWorkspace.shared.prepared(archive)
+        let inside = archive.appendingPathComponent("Packed")
+        for mask: NSDragOperation in [plain, .copy, .generic] {
+            check("an open ZIP and a folder in it refuse every drop (mask \(mask.rawValue))",
+                  DragAndDrop.dropOperation(for: [note], into: archive, sourceMask: mask).isEmpty
+                  && DragAndDrop.dropOperation(for: [note], into: inside, sourceMask: mask).isEmpty)
+        }
+        check("a folder in a ZIP never springs open",
+              !DragAndDrop.canSpringLoad(into: inside, isNavigable: true, isReadOnly: false, urls: [note], sourceMask: plain))
+        withExtendedLifetime(session) {}
     }
 
     // MARK: - Pure: what may spring open
 
-    private static func pureSpringLoading(in fixture: URL) throws {
-        let fm = FileManager.default
-        let root = fixture.appendingPathComponent("Spring")
-        let target = root.appendingPathComponent("Target")
-        try fm.createDirectory(at: target, withIntermediateDirectories: true)
-        let outside = fixture.appendingPathComponent("outside.txt")
-        try Data("drag".utf8).write(to: outside)
-        let inside = target.appendingPathComponent("inside.txt")
-        try Data("drag".utf8).write(to: inside)
-        let plain: NSDragOperation = [.copy, .move, .generic]
+    private static func pureSpringLoading() throws {
+        let workspace = try SmokeWorkspace("spring-rule")
+        defer { workspace.remove() }
+        let target = try workspace.folder("Target")
+        let outside = try workspace.file("outside.txt"), inside = try workspace.file("Target/inside.txt")
 
         check("a folder springs open for a drag from elsewhere",
               DragAndDrop.canSpringLoad(into: target, isNavigable: true, isReadOnly: false,
@@ -175,36 +180,18 @@ enum DragAndDropSmokeTests: SmokeSuite {
         check("no target means no spring loading",
               !DragAndDrop.canSpringLoad(into: nil, isNavigable: true, isReadOnly: false,
                                          urls: [outside], sourceMask: plain))
-        let enabled: NSSpringLoadingOptions = DragAndDrop.springLoadingOptions(
-            into: target, isNavigable: true, isReadOnly: false, urls: [outside], sourceMask: plain)
-        let disabled: NSSpringLoadingOptions = DragAndDrop.springLoadingOptions(
-            into: outside, isNavigable: false, isReadOnly: false, urls: [inside], sourceMask: plain)
-        check("the options AppKit receives follow the same rule",
-              enabled.contains(.enabled) && !disabled.contains(.enabled))
-        // The hover delay itself belongs to the system, not to Tursora.
-        let delay: TimeInterval? = DragAndDrop.systemSpringLoadingDelay
-        let described: String = delay.map { "\($0)s" } ?? "unset"
-        check("the hover delay comes from the system's own springing preference",
-              delay == nil || delay! > 0, "com.apple.springing.delay = " + described)
     }
 
     // MARK: - Breadcrumb segments as drop targets
 
-    @MainActor private static func breadcrumbDrops(mode: ViewMode, in fixture: URL) async throws {
-        let fm = FileManager.default
-        let root = fixture.appendingPathComponent("Crumbs-\(mode)")
-        let deep = root.appendingPathComponent("Deep")
-        let other = fixture.appendingPathComponent("Other-\(mode)")
-        try fm.createDirectory(at: deep, withIntermediateDirectories: true)
-        try fm.createDirectory(at: other, withIntermediateDirectories: true)
-        let note = deep.appendingPathComponent("note.txt")
-        try Data("crumb".utf8).write(to: note)
-
-        let store = DirectoryViewPropertiesStore(fileURL: fixture.appendingPathComponent("crumbs-\(mode).json"))
-        let wc = MainWindowController(provider: LocalFileProvider(), places: PlacesModel(),
-                                      initialURL: deep, viewPropertiesStore: store)
-        defer { wc.close() }
-        wc.window?.setContentSize(NSSize(width: 1280, height: 720))
+    private static func breadcrumbDrops(mode: ViewMode) async throws {
+        let workspace = try SmokeWorkspace("breadcrumb")
+        defer { workspace.remove() }
+        let root = try workspace.folder("Crumbs"), deep = try workspace.folder("Crumbs/Deep")
+        let other = try workspace.folder("Other")
+        let note = try workspace.file("Crumbs/Deep/note.txt", "crumb")
+        let moved = root.appendingPathComponent("note.txt")
+        let wc = workspace.openWindow(at: deep, size: windowSize)
         wc.window?.center()
         await listed(wc.browser, at: deep)
         let left = wc.browser
@@ -218,15 +205,14 @@ enum DragAndDropSmokeTests: SmokeSuite {
         wc.window?.contentView?.layoutSubtreeIfNeeded()
 
         let bar = left.addressBar
-        let last = bar.segmentCount - 1
+        let last = bar.segments.count - 1
         let parent = last - 1
         check("\(mode): the breadcrumb ends at the browsed folder",
-              bar.segmentURLForTesting(last)?.standardizedFileURL == deep.standardizedFileURL,
+              samePath(bar.segments[last].url, deep),
               bar.segmentTitles.description)
         check("\(mode): the segment before it is the parent folder",
-              bar.segmentURLForTesting(parent)?.standardizedFileURL == root.standardizedFileURL)
+              samePath(bar.segments[parent].url, root))
 
-        let plain: NSDragOperation = [.copy, .move, .generic]
         check("\(mode): dropping into an ancestor moves within the volume",
               bar.dropOperation(for: [note], atSegment: parent, sourceMask: plain) == .move)
         check("\(mode): ⌥ over a segment copies",
@@ -240,16 +226,14 @@ enum DragAndDropSmokeTests: SmokeSuite {
         check("\(mode): an empty drag is refused",
               bar.dropOperation(for: [], atSegment: parent, sourceMask: plain).isEmpty)
 
-        let frame = bar.segmentFrameForTesting(parent)
-        check("\(mode): the parent segment is visible and hit-testable", frame != .zero,
+        let frame = bar.segmentButtons[parent].frame
+        check("\(mode): the parent segment is visible and hit-testable", !bar.segmentButtons[parent].isHidden && frame != .zero,
               "titles=\(bar.segmentTitles) barWidth=\(bar.bounds.width)")
-        if frame != .zero {
-            check("\(mode): the pointer over that button resolves to its segment",
-                  bar.segmentIndex(at: NSPoint(x: frame.midX, y: frame.midY)) == parent)
-            check("\(mode): a point outside every segment resolves to nothing",
-                  bar.segmentIndex(at: NSPoint(x: bar.bounds.width - 1, y: frame.midY)) == nil
-                  || bar.segmentIndex(at: NSPoint(x: bar.bounds.width - 1, y: frame.midY)) == last)
-        }
+        check("\(mode): the pointer over that button resolves to its segment",
+              bar.segmentIndex(at: NSPoint(x: frame.midX, y: frame.midY)) == parent)
+        check("\(mode): a point outside every segment resolves to nothing",
+              bar.segmentIndex(at: NSPoint(x: bar.bounds.width - 1, y: frame.midY)) == nil
+              || bar.segmentIndex(at: NSPoint(x: bar.bounds.width - 1, y: frame.midY)) == last)
 
         bar.beginEditing()
         check("\(mode): the path field replaces the drop targets while editing",
@@ -260,35 +244,93 @@ enum DragAndDropSmokeTests: SmokeSuite {
 
         check("\(mode): the drop is accepted on the parent segment",
               bar.performDrop(urls: [note], sourceMask: plain, onSegment: parent))
-        await waitUntil("\(mode): the breadcrumb drop moves the file") {
-            fm.fileExists(atPath: root.appendingPathComponent("note.txt").path)
-                && !fm.fileExists(atPath: note.path)
-        }
-        check("\(mode): the file now lives in the ancestor folder",
-              fm.fileExists(atPath: root.appendingPathComponent("note.txt").path) && !fm.fileExists(atPath: note.path))
+        await expectEventually("\(mode): the file now lives in the ancestor folder") { exists(moved) && !exists(note) }
         check("\(mode): dropping on the item's own folder is not accepted",
-              !bar.performDrop(urls: [root.appendingPathComponent("note.txt")], sourceMask: plain, onSegment: parent))
+              !bar.performDrop(urls: [moved], sourceMask: plain, onSegment: parent))
+    }
+
+    // MARK: - Drops on a file view
+
+    /// Through what AppKit asks each native view, over a folder and over the
+    /// empty space beside the items.
+    private static func fileViewDrops(mode: ViewMode) async throws {
+        let workspace = try SmokeWorkspace("view-drops")
+        defer { workspace.remove() }
+        let root = try workspace.folder("Target"), folder = try workspace.folder("Target/Folder")
+        try workspace.file("Target/note.txt")
+        let dragged = try workspace.file("dragged.txt")
+        let wc = workspace.openWindow(at: root, size: windowSize), pane = wc.browser
+        await listed(pane, at: root)
+        pane.setViewMode(mode)
+        pane.setGroupKey(.kind)
+        wc.window?.contentView?.layoutSubtreeIfNeeded()
+
+        let board = NSPasteboard(name: .init("tursora-smoke-view-drops-" + UUID().uuidString))
+        defer { board.releaseGlobally() }
+        var dropped: [(destination: URL, operation: NSDragOperation)] = []
+        pane.fileView.onDropFiles = { dropped.append(($1, $2)) }
+        /// What the view answers to a drag over `url`, and whether it then takes the drop.
+        func drop(on url: URL?, _ mask: NSDragOperation) -> (hovering: NSDragOperation, taken: Bool) {
+            board.clearContents()
+            board.writeObjects([dragged as NSURL])
+            let drag = FakeDraggingInfo(pasteboard: board, mask: mask)
+            dropped = []
+            switch mode {
+            case .details:
+                let list = pane.fileList, node = url.flatMap(pane.model.node(for:)), onItem = NSOutlineViewDropOnItemIndex
+                return (list.outlineView(list.tableView, validateDrop: drag, proposedItem: node, proposedChildIndex: onItem),
+                        list.outlineView(list.tableView, acceptDrop: drag, item: node, childIndex: onItem))
+            case .icons:
+                let grid = pane.iconGrid
+                var path = (url.flatMap { indexPath(of: $0, in: grid) } ?? IndexPath(item: 0, section: 0)) as NSIndexPath
+                var place: NSCollectionView.DropOperation = url == nil ? .before : .on
+                let hovering = grid.collectionView(grid.collectionView, validateDrop: drag, proposedIndexPath: &path, dropOperation: &place)
+                return (hovering, grid.collectionView(grid.collectionView, acceptDrop: drag, indexPath: path as IndexPath, dropOperation: place))
+            case .columns:
+                let columns = pane.columnView, browser = columns.browser
+                var row = url.flatMap { url in
+                    (0..<columns.rowCount(inColumn: 0)).first { samePath((browser.item(atRow: $0, inColumn: 0) as? FileNode)?.url, url) }
+                } ?? -1
+                var column = 0, place = NSBrowser.DropOperation.on
+                let hovering = columns.browser(browser, validateDrop: drag, proposedRow: &row, column: &column, dropOperation: &place)
+                return (hovering, columns.browser(browser, acceptDrop: drag, atRow: row, column: column, dropOperation: place))
+            }
+        }
+        func went(to destination: URL) -> Bool {
+            dropped.count == 1 && samePath(dropped.first?.destination, destination) && dropped.first?.operation == .move
+        }
+        let onFolder = drop(on: folder, plain)
+        check("\(mode): a drop on a folder moves into that folder", onFolder.hovering == .move && onFolder.taken && went(to: folder),
+              "\(onFolder) \(dropped)")
+        let beside = drop(on: nil, plain)
+        check("\(mode): a drop beside the items moves into the listed folder",
+              beside.hovering == .move && beside.taken && went(to: root), "\(beside) \(dropped)")
+        let command = drop(on: folder, .generic)
+        check("\(mode): a ⌘-drop is answered within its mask and still moves",
+              command.hovering == .generic && command.taken && went(to: folder), "\(command) \(dropped)")
+        pane.fileView.isReadOnly = true
+        for url in [folder, nil] {
+            let refused = drop(on: url, plain)
+            check("\(mode): a read-only location refuses a drop \(url == nil ? "beside the items" : "on a folder"), hovering and landing",
+                  refused.hovering.isEmpty && !refused.taken && dropped.isEmpty, "\(refused) \(dropped)")
+        }
     }
 
     // MARK: - Spring-loaded folders in both file views
 
-    @MainActor private static func springLoadedFolders(mode: ViewMode, in fixture: URL) async throws {
-        let fm = FileManager.default
-        let root = fixture.appendingPathComponent("Hover-\(mode)")
-        let alpha = root.appendingPathComponent("Alpha")
-        let other = fixture.appendingPathComponent("HoverOther-\(mode)")
-        try fm.createDirectory(at: alpha, withIntermediateDirectories: true)
-        try fm.createDirectory(at: other, withIntermediateDirectories: true)
-        try Data("hover".utf8).write(to: root.appendingPathComponent("note.txt"))
-        try Data("hover".utf8).write(to: alpha.appendingPathComponent("inner.txt"))
-        let dragged = other.appendingPathComponent("dragged.txt")
-        try Data("hover".utf8).write(to: dragged)
+    /// AppKit owns the hover timer, so a suite does what the timer would.
+    private static func springs(_ target: SpringTarget?, open urls: [URL]) -> Bool {
+        target?.open(for: urls, sourceMask: plain) ?? false
+    }
 
-        let store = DirectoryViewPropertiesStore(fileURL: fixture.appendingPathComponent("hover-\(mode).json"))
-        let wc = MainWindowController(provider: LocalFileProvider(), places: PlacesModel(),
-                                      initialURL: root, viewPropertiesStore: store)
-        defer { wc.close() }
-        wc.window?.setContentSize(NSSize(width: 1280, height: 720))
+    private static func springLoadedFolders(mode: ViewMode) async throws {
+        let workspace = try SmokeWorkspace("spring")
+        defer { workspace.remove() }
+        let root = try workspace.folder("Hover"), alpha = try workspace.folder("Hover/Alpha")
+        let other = try workspace.folder("Other")
+        let note = try workspace.file("Hover/note.txt"), inner = try workspace.file("Hover/Alpha/inner.txt")
+        let dragged = try workspace.file("Other/dragged.txt")
+        let wc = workspace.openWindow(at: root, size: windowSize)
         await listed(wc.browser, at: root)
         let left = wc.browser
         left.setViewMode(mode)
@@ -302,114 +344,114 @@ enum DragAndDropSmokeTests: SmokeSuite {
         var sprung: [URL] = []
         let originalSpringLoad = left.fileView.onSpringLoad
         left.fileView.onSpringLoad = { url in sprung.append(url); originalSpringLoad?(url) }
-        let plain: NSDragOperation = [.copy, .move, .generic]
 
         if mode == .details {
             let list = left.fileList
             guard let folderRow = row(of: alpha, in: list),
-                  let fileRow = row(of: root.appendingPathComponent("note.txt"), in: list) else {
-                check("\(mode): the fixture rows are listed", false, "rows=\(list.tableView.numberOfRows)")
-                return
+                  let fileRow = row(of: note, in: list) else {
+                fail("\(mode): the fixture rows are listed", "rows=\(list.tableView.numberOfRows)")
             }
             check("\(mode): a file row never springs open",
-                  !list.activateSpringLoading(atRow: fileRow, urls: [dragged], sourceMask: plain))
+                  !springs(list.springTarget(atRow: fileRow), open: [dragged]))
             check("\(mode): a folder already holding the drag never springs open",
-                  !list.activateSpringLoading(atRow: folderRow, urls: [alpha.appendingPathComponent("inner.txt")], sourceMask: plain))
+                  !springs(list.springTarget(atRow: folderRow), open: [inner]))
             check("\(mode): an ended drag never springs open",
-                  !list.activateSpringLoading(atRow: folderRow, urls: [], sourceMask: plain))
+                  !springs(list.springTarget(atRow: folderRow), open: []))
             check("\(mode): a row outside the list never springs open",
-                  !list.activateSpringLoading(atRow: -1, urls: [dragged], sourceMask: plain))
-            if let header = groupHeaderRow(in: list) {
-                check("\(mode): a group header never springs open",
-                      !list.activateSpringLoading(atRow: header, urls: [dragged], sourceMask: plain))
-            } else {
-                check("\(mode): grouping is active for the header case", false, "no group row found")
+                  !springs(list.springTarget(atRow: -1), open: [dragged]))
+            guard let header = groupHeaderRow(in: list) else {
+                fail("\(mode): grouping is active for the header case", "no group row found")
             }
+            check("\(mode): a group header never springs open",
+                  !springs(list.springTarget(atRow: header), open: [dragged]))
             list.isReadOnly = true
             check("\(mode): a read-only pane never springs open",
-                  !list.activateSpringLoading(atRow: folderRow, urls: [dragged], sourceMask: plain))
+                  !springs(list.springTarget(atRow: folderRow), open: [dragged]))
             list.isReadOnly = false
+            // AppKit asks the native view, with the drag in window coordinates.
+            let board = NSPasteboard(name: .init("tursora-smoke-spring-" + UUID().uuidString))
+            defer { board.releaseGlobally() }
+            func options(overRow row: Int) -> NSSpringLoadingOptions {
+                board.clearContents()
+                board.writeObjects([dragged as NSURL])
+                let drag = FakeDraggingInfo(pasteboard: board, mask: plain), rect = list.tableView.rect(ofRow: row)
+                drag.draggingLocation = list.tableView.convert(NSPoint(x: rect.midX, y: rect.midY), to: nil)
+                return list.tableView.springLoadingEntered(drag)
+            }
+            check("the options AppKit receives follow the same rule",
+                  options(overRow: folderRow).contains(.enabled) && !options(overRow: fileRow).contains(.enabled))
             check("\(mode): hovering the folder springs it open",
-                  list.activateSpringLoading(atRow: folderRow, urls: [dragged], sourceMask: plain))
+                  springs(list.springTarget(atRow: folderRow), open: [dragged]))
         } else {
             guard let grid = left.fileView as? IconGridViewController else {
-                check("\(mode): the grid is mounted", false); return
+                fail("\(mode): the grid is mounted")
             }
             guard let folderPath = indexPath(of: alpha, in: grid),
-                  let filePath = indexPath(of: root.appendingPathComponent("note.txt"), in: grid) else {
-                check("\(mode): the fixture items are laid out", false,
+                  let filePath = indexPath(of: note, in: grid) else {
+                fail("\(mode): the fixture items are laid out",
                       "sections=\(grid.collectionView.numberOfSections)")
-                return
             }
             check("\(mode): a file icon never springs open",
-                  !grid.activateSpringLoading(at: filePath, urls: [dragged], sourceMask: plain))
+                  !springs(grid.springTarget(at: filePath), open: [dragged]))
             check("\(mode): a folder already holding the drag never springs open",
-                  !grid.activateSpringLoading(at: folderPath, urls: [alpha.appendingPathComponent("inner.txt")], sourceMask: plain))
+                  !springs(grid.springTarget(at: folderPath), open: [inner]))
             check("\(mode): an ended drag never springs open",
-                  !grid.activateSpringLoading(at: folderPath, urls: [], sourceMask: plain))
+                  !springs(grid.springTarget(at: folderPath), open: []))
             check("\(mode): an index path outside the grid never springs open",
-                  !grid.activateSpringLoading(at: IndexPath(item: 99, section: 99), urls: [dragged], sourceMask: plain))
+                  !springs(grid.springTarget(at: IndexPath(item: 99, section: 99)), open: [dragged]))
             grid.isReadOnly = true
             check("\(mode): a read-only pane never springs open",
-                  !grid.activateSpringLoading(at: folderPath, urls: [dragged], sourceMask: plain))
+                  !springs(grid.springTarget(at: folderPath), open: [dragged]))
             grid.isReadOnly = false
             check("\(mode): hovering the folder springs it open",
-                  grid.activateSpringLoading(at: folderPath, urls: [dragged], sourceMask: plain))
+                  springs(grid.springTarget(at: folderPath), open: [dragged]))
         }
 
         check("\(mode): exactly the hovered folder was reported once",
-              sprung.map { $0.standardizedFileURL } == [alpha.standardizedFileURL], sprung.map(\.path).description)
+              sprung.count == 1 && samePath(sprung.first, alpha), sprung.map(\.path).description)
         await listed(left, at: alpha)
         check("\(mode): the pane navigated into the sprung folder",
-              left.currentURL?.standardizedFileURL == alpha.standardizedFileURL, left.currentURL?.path ?? "nil")
+              samePath(left.currentURL, alpha), left.currentURL?.path ?? "nil")
         check("\(mode): the other pane of the split did not move",
-              right.currentURL?.standardizedFileURL == other.standardizedFileURL)
+              samePath(right.currentURL, other))
         check("\(mode): spring loading moved no files",
-              fm.fileExists(atPath: dragged.path) && fm.fileExists(atPath: root.appendingPathComponent("note.txt").path))
+              exists(dragged) && exists(note))
     }
 
     // MARK: - Places sidebar and folder tree
 
-    @MainActor private static func sidebarAndFolderTree(in fixture: URL) async throws {
-        let fm = FileManager.default
-        let root = fixture.appendingPathComponent("Tree")
-        let alpha = root.appendingPathComponent("Alpha")
-        try fm.createDirectory(at: alpha.appendingPathComponent("Nested"), withIntermediateDirectories: true)
-        let dragged = fixture.appendingPathComponent("sidebar-dragged.txt")
-        try Data("sidebar".utf8).write(to: dragged)
-
-        let store = DirectoryViewPropertiesStore(fileURL: fixture.appendingPathComponent("tree.json"))
+    private static func sidebarAndFolderTree() async throws {
+        let workspace = try SmokeWorkspace("spring-sidebar")
+        defer { workspace.remove() }
+        let root = try workspace.folder("Tree"), alpha = try workspace.folder("Tree/Alpha")
+        try workspace.folder("Tree/Alpha/Nested")
+        let dragged = try workspace.file("sidebar-dragged.txt")
         let places = PlacesModel()
-        // Root the folder tree inside the fixture instead of the user's Home,
-        // so the test never enumerates real folders.
-        let wc = MainWindowController(provider: RootedProvider(home: root), places: places,
-                                      initialURL: root, viewPropertiesStore: store)
-        defer { wc.close() }
-        wc.window?.setContentSize(NSSize(width: 1280, height: 720))
+        // The folder tree starts from Home; a home inside the fixture keeps it off the user's folders.
+        let wc = workspace.openWindow(at: root, provider: SmokeFixtures.HeldProvider(root: root), places: places, size: windowSize)
         await listed(wc.browser, at: root)
         places.addFavourite(alpha)
         await waitUntil("the sidebar shows the new favourite") { wc.sidebar.row(for: alpha) >= 0 }
 
         var sprung: [URL] = []
         wc.sidebar.onSpringLoad = { sprung.append($0) }
-        let plain: NSDragOperation = [.copy, .move, .generic]
         let placeRow = wc.sidebar.row(for: alpha)
         check("sidebar: the favourite has a row", placeRow >= 0, "\(placeRow)")
         check("sidebar: a section header never springs open",
-              !wc.sidebar.activateSpringLoading(atRow: 0, urls: [dragged], sourceMask: plain))
+              !springs(wc.sidebar.springTarget(atRow: 0), open: [dragged]))
         check("sidebar: an ended drag never springs open",
-              !wc.sidebar.activateSpringLoading(atRow: placeRow, urls: [], sourceMask: plain))
+              !springs(wc.sidebar.springTarget(atRow: placeRow), open: []))
         check("sidebar: hovering a place springs it open",
-              wc.sidebar.activateSpringLoading(atRow: placeRow, urls: [dragged], sourceMask: plain))
+              springs(wc.sidebar.springTarget(atRow: placeRow), open: [dragged]))
         check("sidebar: the sprung place is the one hovered",
-              sprung.map { $0.standardizedFileURL } == [alpha.standardizedFileURL], sprung.map(\.path).description)
-        check("sidebar: spring loading moved no files", fm.fileExists(atPath: dragged.path))
+              sprung.count == 1 && samePath(sprung.first, alpha), sprung.map(\.path).description)
+        check("sidebar: spring loading moved no files", exists(dragged))
 
         // Files and apps can be kept in Favourites; such a place opens rather
         // than browses. An app is a directory on disk, so each rule that used
         // to ask the filesystem "is it a folder?" is checked against one.
-        let app = fixture.appendingPathComponent("Tool.app")
-        try fm.createDirectory(at: app.appendingPathComponent("Contents"), withIntermediateDirectories: true)
+        let app = try workspace.folder("Tool.app")
+        try workspace.folder("Tool.app/Contents")
         let folderPlace = PlacesModel.userFavourite(at: alpha)
         let filePlace = PlacesModel.userFavourite(at: dragged)
         let appPlace = PlacesModel.userFavourite(at: app)
@@ -420,16 +462,15 @@ enum DragAndDropSmokeTests: SmokeSuite {
         check("favourites: an app opens as a file, with an app symbol and no .app",
               appPlace?.opensAsFile == true && appPlace?.symbolName == "app" && appPlace?.name == "Tool")
         check("favourites: a missing path is not a favourite",
-              PlacesModel.userFavourite(at: fixture.appendingPathComponent("missing.txt")) == nil)
+              PlacesModel.userFavourite(at: workspace.root.appendingPathComponent("missing.txt")) == nil)
         check("favourites: files, apps and folders on disk can be dropped into Favourites",
               SidebarViewController.canBecomeFavourites([dragged, app, alpha]))
         check("favourites: a path that is not on disk (an archive entry's logical URL) cannot",
-              !SidebarViewController.canBecomeFavourites([dragged, fixture.appendingPathComponent("a.zip/inner")]))
+              !SidebarViewController.canBecomeFavourites([dragged, workspace.root.appendingPathComponent("a.zip/inner")]))
         check("favourites: an empty drag adds nothing", !SidebarViewController.canBecomeFavourites([]))
 
         places.addFavourite(dragged)
         places.addFavourite(app)
-        defer { places.removeFavourite(dragged); places.removeFavourite(app) }
         await waitUntil("the sidebar shows the file and app favourites") {
             wc.sidebar.row(for: dragged) >= 0 && wc.sidebar.row(for: app) >= 0
         }
@@ -442,22 +483,20 @@ enum DragAndDropSmokeTests: SmokeSuite {
               && !wc.sidebar.outlineView(outline, shouldSelectItem: outline.item(atRow: appRow)!)
               && wc.sidebar.outlineView(outline, shouldSelectItem: outline.item(atRow: wc.sidebar.row(for: alpha))!))
         var opened: [URL] = []
-        let previousOpener = wc.browser.fileOpener
         wc.browser.fileOpener = { opened.append($0); return true }
-        defer { wc.browser.fileOpener = previousOpener }
         let before = wc.browser.currentURL
         check("favourites: clicking a file favourite opens it", wc.sidebar.openFilePlace(atRow: fileRow))
         check("favourites: clicking an app favourite opens it", wc.sidebar.openFilePlace(atRow: appRow))
         check("favourites: a click on a folder favourite opens nothing (selection browses it)",
               !wc.sidebar.openFilePlace(atRow: wc.sidebar.row(for: alpha)))
         check("favourites: the file and the app went to their applications, in order",
-              opened.map(\.standardizedFileURL) == [dragged.standardizedFileURL, app.standardizedFileURL],
+              opened.map(\.standardizedFileURL.path) == [dragged.path, app.path],
               "\(opened.map(\.lastPathComponent))")
         check("favourites: opening a file favourite leaves the pane where it was",
-              wc.browser.currentURL?.standardizedFileURL == before?.standardizedFileURL)
+              samePath(wc.browser.currentURL, before))
         sprung.removeAll()
         check("favourites: an app favourite never springs open, though it is a directory",
-              !wc.sidebar.activateSpringLoading(atRow: appRow, urls: [alpha], sourceMask: plain) && sprung.isEmpty)
+              !springs(wc.sidebar.springTarget(atRow: appRow), open: [alpha]) && sprung.isEmpty)
         let fileMenu = outline.contextMenuForRow?(fileRow)?.items.map(\.title) ?? []
         check("favourites: a file favourite's menu opens it and offers no tab or pane",
               fileMenu.contains("Open") && !fileMenu.contains("Open in New Tab") && !fileMenu.contains("Open in Other Pane"),
@@ -473,47 +512,45 @@ enum DragAndDropSmokeTests: SmokeSuite {
         let fileEntry = entries[0]
         check("favourites: running a file favourite from the palette opens it without moving the pane",
               CommandPaletteRunner.run(fileEntry, in: wc)
-              && opened.map(\.standardizedFileURL) == [dragged.standardizedFileURL]
-              && wc.browser.currentURL?.standardizedFileURL == before?.standardizedFileURL)
+              && opened.map(\.standardizedFileURL.path) == [dragged.path]
+              && samePath(wc.browser.currentURL, before))
 
-        try await sidebarDrops(in: wc, places: places, alpha: alpha, dragged: dragged)
+        try await sidebarDrops(in: wc, of: workspace, places: places, alpha: alpha, dragged: dragged)
 
         wc.toggleFoldersPanel(nil)
         guard let panel = wc.sidebar.foldersPanel else {
-            check("folder tree: the panel is created", false); return
+            fail("folder tree: the panel is created")
         }
         panel.follow(root)
         await expectEventually("folder tree: the fixture root is listed", detail: {
             "root=\(panel.model.root?.url.path ?? "nil") rows=\(panel.outlineView.numberOfRows)"
         }) {
-            panel.model.root?.url.standardizedFileURL == root.standardizedFileURL
+            samePath(panel.model.root?.url, root)
                 && panel.model.root?.children != nil && panel.outlineView.numberOfRows >= 2
         }
         guard let node = treeNode(for: alpha, in: panel) else {
-            check("folder tree: Alpha has a row", false, "rows=\(panel.outlineView.numberOfRows)")
-            return
+            fail("folder tree: Alpha has a row", "rows=\(panel.outlineView.numberOfRows)")
         }
         let row = panel.outlineView.row(forItem: node)
         check("folder tree: Alpha starts collapsed", !panel.outlineView.isItemExpanded(node))
         check("folder tree: an ended drag never springs open",
-              !panel.activateSpringLoading(atRow: row, urls: [], sourceMask: plain))
+              !springs(panel.springTarget(atRow: row), open: []))
         check("folder tree: a row outside the tree never springs open",
-              !panel.activateSpringLoading(atRow: -1, urls: [dragged], sourceMask: plain))
+              !springs(panel.springTarget(atRow: -1), open: [dragged]))
         check("folder tree: hovering a node expands it in place",
-              panel.activateSpringLoading(atRow: row, urls: [dragged], sourceMask: plain))
+              springs(panel.springTarget(atRow: row), open: [dragged]))
         check("folder tree: the node is now open", panel.outlineView.isItemExpanded(node))
         check("folder tree: expanding did not navigate the pane",
-              wc.browser.currentURL?.standardizedFileURL == root.standardizedFileURL,
+              samePath(wc.browser.currentURL, root),
               wc.browser.currentURL?.path ?? "nil")
-        check("folder tree: spring loading moved no files", fm.fileExists(atPath: dragged.path))
+        check("folder tree: spring loading moved no files", exists(dragged))
     }
 
     /// Drops on the sidebar and the tab strip follow the shared rule, and their
     /// badge stays inside the mask AppKit narrowed to.
-    @MainActor private static func sidebarDrops(in wc: MainWindowController, places: PlacesModel, alpha: URL, dragged: URL) async throws {
-        let fixture = dragged.deletingLastPathComponent()
-        let inside = alpha.appendingPathComponent("inside.txt")
-        try Data("inside".utf8).write(to: inside)
+    private static func sidebarDrops(in wc: MainWindowController, of workspace: SmokeWorkspace, places: PlacesModel,
+                                     alpha: URL, dragged: URL) async throws {
+        let inside = try workspace.file("Tree/Alpha/inside.txt")
         let board = NSPasteboard(name: .init("tursora-smoke-drop-" + UUID().uuidString))
         defer { board.releaseGlobally() }
         func drag(_ urls: [URL], _ mask: NSDragOperation) -> FakeDraggingInfo {
@@ -521,13 +558,10 @@ enum DragAndDropSmokeTests: SmokeSuite {
             board.writeObjects(urls as [NSURL])
             return FakeDraggingInfo(pasteboard: board, mask: mask)
         }
-        let plain: NSDragOperation = [.copy, .move, .generic]
         let sidebar = wc.sidebar, outline = wc.sidebar.outlineView
         let onItem = NSOutlineViewDropOnItemIndex
         var dropped: [(urls: [URL], destination: URL, operation: NSDragOperation)] = []
-        let previousDrop = sidebar.onDropFiles
-        sidebar.onDropFiles = { dropped.append(($0, $1, $2)) }
-        defer { sidebar.onDropFiles = previousDrop }
+        sidebar.actions.dropFiles = { dropped.append(($0, $1, $2)) }
         func validate(_ urls: [URL], _ mask: NSDragOperation) -> NSDragOperation {
             sidebar.outlineView(outline, validateDrop: drag(urls, mask), proposedItem: outline.item(atRow: sidebar.row(for: alpha)),
                                 proposedChildIndex: onItem)
@@ -539,15 +573,15 @@ enum DragAndDropSmokeTests: SmokeSuite {
         check("sidebar: ⌥ copies", validate([dragged], .copy) == .copy)
         check("sidebar: ⌘ answers inside the narrowed mask", validate([dragged], .generic) == .generic, "\(validate([dragged], .generic).rawValue)")
         check("sidebar: a ⌘-drop is carried out as a move", accept([dragged], .generic) && dropped.last?.operation == .move
-              && dropped.last?.destination.standardizedFileURL == alpha.standardizedFileURL)
+              && samePath(dropped.last?.destination, alpha))
         dropped.removeAll()
         check("sidebar: an item already in the place is refused", validate([inside], plain).isEmpty, "\(validate([inside], plain).rawValue)")
         check("sidebar: a refused drop starts nothing", !accept([inside], plain) && dropped.isEmpty)
 
         wc.tabs.newTab(at: alpha, activate: false)
-        await waitUntil("the second tab is listed") { wc.tabs.pages.last?.active.currentURL?.standardizedFileURL == alpha.standardizedFileURL }
+        await waitUntil("the second tab is listed") { samePath(wc.tabs.pages.last?.active.currentURL, alpha) }
         wc.window?.contentView?.layoutSubtreeIfNeeded()
-        let bar = wc.tabs.tabBar, frame = bar.tabFrameForTesting(1)
+        let bar = wc.tabs.tabBar, frame = bar.frame(of: bar.items[1])
         func hover(_ mask: NSDragOperation) -> NSDragOperation {
             let info = drag([dragged], mask)
             info.draggingLocation = bar.convert(NSPoint(x: frame.midX, y: frame.midY), to: nil)
@@ -556,21 +590,17 @@ enum DragAndDropSmokeTests: SmokeSuite {
         check("tab strip: a plain drag over a tab moves", hover(plain) == .move)
         check("tab strip: ⌘ answers inside the narrowed mask", hover(.generic) == .generic, "\(hover(.generic).rawValue)")
         bar.draggingExited(nil)
-        let previousTabDrop = bar.onFilesDroppedOnTab
         bar.onFilesDroppedOnTab = { _, urls, operation in dropped.append((urls, alpha, operation)) }
         check("tab strip: a ⌘-drop is carried out as a move",
               bar.performDrop(urls: [dragged], sourceMask: .generic, onTabAt: 1) && dropped.last?.operation == .move)
-        bar.onFilesDroppedOnTab = previousTabDrop
         wc.tabs.closeTab(at: 1)
 
         // Folders dropped between favourites land together, in order, even
         // when one of them is already a favourite.
-        let folders = ["Fav A", "Fav B", "Fav C", "Fav X", "Fav Y"].map { fixture.appendingPathComponent($0, isDirectory: true) }
-        for url in folders { try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true) }
+        let folders = try ["Fav A", "Fav B", "Fav C", "Fav X", "Fav Y"].map(workspace.folder)
         for url in folders.prefix(3) { places.addFavourite(url) }
-        defer { folders.forEach(places.removeFavourite) }
         await waitUntil("the sidebar shows the folder favourites") { folders.prefix(3).allSatisfy { sidebar.row(for: $0) >= 0 } }
-        guard let index = places.favouriteIndex(of: folders[1]) else { check("sidebar: Fav B is a favourite", false); return }
+        guard let index = places.favouriteIndex(of: folders[1]) else { fail("sidebar: Fav B is a favourite") }
         check("sidebar: a mixed drop between favourites is accepted",
               sidebar.outlineView(outline, acceptDrop: drag([folders[0], folders[3], folders[4]], plain), item: outline.item(atRow: 0), childIndex: index))
         let order = places.sections[0].places.map(\.name).filter { $0.hasPrefix("Fav ") }
@@ -579,54 +609,27 @@ enum DragAndDropSmokeTests: SmokeSuite {
 
     // MARK: - Helpers
 
-    @MainActor private static func row(of url: URL, in list: FileListViewController) -> Int? {
-        let target = url.standardizedFileURL
-        for row in 0..<list.tableView.numberOfRows where list.item(atRow: row)?.url.standardizedFileURL == target {
-            return row
-        }
-        return nil
+    private static func row(of url: URL, in list: FileListViewController) -> Int? {
+        (0..<list.tableView.numberOfRows).first { list.item(atRow: $0).map { samePath($0.url, url) } ?? false }
     }
 
-    @MainActor private static func groupHeaderRow(in list: FileListViewController) -> Int? {
-        for row in 0..<list.tableView.numberOfRows where list.tableView.item(atRow: row) is GroupNode { return row }
-        return nil
+    private static func groupHeaderRow(in list: FileListViewController) -> Int? {
+        (0..<list.tableView.numberOfRows).first { list.tableView.item(atRow: $0) is GroupNode }
     }
 
-    @MainActor private static func indexPath(of url: URL, in grid: IconGridViewController) -> IndexPath? {
-        let target = url.standardizedFileURL
+    private static func indexPath(of url: URL, in grid: IconGridViewController) -> IndexPath? {
         for section in 0..<grid.collectionView.numberOfSections {
             for item in 0..<grid.collectionView.numberOfItems(inSection: section) {
                 let path = IndexPath(item: item, section: section)
-                if grid.item(at: path)?.url.standardizedFileURL == target { return path }
+                if let found = grid.item(at: path), samePath(found.url, url) { return path }
             }
         }
         return nil
     }
 
-    @MainActor private static func treeNode(for url: URL, in panel: FoldersPanelController) -> FolderTreeModel.Node? {
-        let target = url.standardizedFileURL
-        for row in 0..<panel.outlineView.numberOfRows {
-            if let node = panel.outlineView.item(atRow: row) as? FolderTreeModel.Node,
-               node.url.standardizedFileURL == target { return node }
-        }
-        return nil
-    }
-
-    /// `LocalFileProvider` rooted at a fixture, so the folder tree (which
-    /// starts from Home) stays inside the test's own directory.
-    private final class RootedProvider: FileProvider {
-        let homeURL: URL
-        private let inner = LocalFileProvider()
-        init(home: URL) { homeURL = home }
-        func displayName(for url: URL) -> String { inner.displayName(for: url) }
-        func listDirectory(_ url: URL) throws -> [FileItem] { try inner.listDirectory(url) }
-    }
-
-    @MainActor private static func listed(_ pane: BrowserViewController, at url: URL) async {
-        await waitUntil("directory listing", detail: { "\(pane.currentURL?.path ?? "nil") vs \(url.path)" }) {
-            pane.currentURL?.standardizedFileURL == url.standardizedFileURL
-                && pane.model.url?.standardizedFileURL == url.standardizedFileURL
-                && pane.model.generation > 0 && !pane.isPreparingArchive && !pane.model.isSearchResults
-        }
+    private static func treeNode(for url: URL, in panel: FoldersPanelController) -> FolderTreeModel.Node? {
+        (0..<panel.outlineView.numberOfRows).lazy
+            .compactMap { panel.outlineView.item(atRow: $0) as? FolderTreeModel.Node }
+            .first { samePath($0.url, url) }
     }
 }

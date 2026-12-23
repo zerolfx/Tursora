@@ -27,14 +27,13 @@ struct FolderMerge {
     ])
 
     /// The folder merged into `folder`'s listing, if any.
-    func source(for folder: URL) -> URL? { sources[folder.standardizedFileURL.path] }
+    func source(for folder: URL) -> URL? { sources[folder.itemPath] }
 
     /// Whether `item` is listed directly in `folder`: its parent is the
     /// folder, or the folder merged into it.
     func lists(_ item: URL, in folder: URL) -> Bool {
-        let parent = item.deletingLastPathComponent().standardizedFileURL
-        if parent == folder.standardizedFileURL { return true }
-        return source(for: folder).map { parent == $0.standardizedFileURL } ?? false
+        let parent = item.deletingLastPathComponent()
+        return parent.isSameItem(as: folder) || parent.isSameItem(as: source(for: folder))
     }
 }
 

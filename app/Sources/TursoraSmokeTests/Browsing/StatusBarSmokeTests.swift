@@ -4,29 +4,27 @@ import AppKit
 /// File-status wording and narrow-pane controls stay independent of terminal
 /// visibility. Exact strings also reject accidental disk-capacity suffixes.
 enum StatusBarSmokeTests: SmokeSuite {
+    static let name = "Status bar"
     static let checkPrefix = "file status: "
-    static func run(completion: @escaping () -> Void) {
-        Task { @MainActor in
-            print("== file status bar ==")
-            textAndLayoutChecks()
-            await paneChecks()
-            completion()
-        }
+
+    @MainActor static func run() async throws {
+        textAndLayoutChecks()
+        try await paneChecks()
     }
 
     @MainActor private static func textAndLayoutChecks() {
         let bar = StatusBarView(frame: NSRect(x: 0, y: 0, width: 720, height: StatusBarView.height))
         guard let label = bar.subviews.compactMap({ $0 as? NSTextField }).first,
               let spinner = bar.subviews.compactMap({ $0 as? NSProgressIndicator }).first else {
-            check("file label and progress indicator exist", false); return
+            fail("file label and progress indicator exist")
         }
         let cases: [(String, () -> Void)] = [
             ("12 items", { bar.update(itemCount: 12, selectedCount: 0) }),
             ("1 item", { bar.update(itemCount: 1, selectedCount: 0) }),
             ("3 of 12 items", { bar.update(itemCount: 3, totalCount: 12, selectedCount: 0) }),
             ("3 of 12 selected", { bar.update(itemCount: 12, selectedCount: 3) }),
-            ("Search Results — 4 items", { bar.update(itemCount: 4, selectedCount: 0, searchStatus: "Search Results") }),
-            ("ZIP · Read-only — 1 of 2 selected", { bar.update(itemCount: 2, selectedCount: 1, archiveStatus: "ZIP · Read-only") })
+            ("Search Results — 4 items", { bar.update(itemCount: 4, selectedCount: 0, context: .search) }),
+            ("ZIP · Read-only — 1 of 2 selected", { bar.update(itemCount: 2, selectedCount: 1, context: .archive) })
         ]
         bar.beginBusy()
         for (expected, update) in cases {
@@ -48,7 +46,7 @@ enum StatusBarSmokeTests: SmokeSuite {
             }
         }
         check("ZIP context retains its read-only explanation", label.toolTip?.contains("temporary copies") == true)
-        bar.update(itemCount: 4, selectedCount: 0, searchStatus: "Search Results")
+        bar.update(itemCount: 4, selectedCount: 0, context: .search)
         check("search context retains its file-location explanation", label.toolTip?.contains("original file locations") == true)
         bar.update(itemCount: 12, selectedCount: 0)
         check("normal status removes contextual tooltip", label.toolTip == nil && bar.toolTip == nil)
@@ -61,19 +59,11 @@ enum StatusBarSmokeTests: SmokeSuite {
         bar.endBusy()
     }
 
-    @MainActor private static func paneChecks() async {
-        let previousEnabled = AppPreferences.experimentalTerminalEnabled
-        AppPreferences.experimentalTerminalEnabled = true
-        let provider = SmokeFixtures.EmptyProvider()
-        let viewFile = provider.homeURL.appendingPathComponent("tursora-file-status-" + UUID().uuidString + ".json")
-        let controller = MainWindowController(provider: provider, places: PlacesModel(), initialURL: provider.homeURL,
-            viewPropertiesStore: DirectoryViewPropertiesStore(fileURL: viewFile))
-        defer {
-            controller.shutdownTerminal()
-            controller.close()
-            AppPreferences.experimentalTerminalEnabled = previousEnabled
-            try? FileManager.default.removeItem(at: viewFile)
-        }
+    @MainActor private static func paneChecks() async throws {
+        AppPreferences.shared.experimentalTerminalEnabled = true
+        let workspace = try SmokeWorkspace("file-status")
+        defer { workspace.remove() }
+        let controller = workspace.openWindow()
         await loaded(controller.browser)
         for mode in [ViewMode.details, .icons] {
             controller.browser.setViewMode(mode)
@@ -81,19 +71,20 @@ enum StatusBarSmokeTests: SmokeSuite {
         }
         controller.toggleSplit(nil)
         await loaded(controller.browser)
-        controller.tabs.newTab(at: provider.homeURL)
+        controller.tabs.newTab(at: workspace.root)
         await loaded(controller.browser)
         controller.toggleTerminal(nil)
-        check("opening terminal leaves every pane footer unchanged", controller.isTerminalVisible && noFooterButtons(controller)
+        check("opening terminal leaves every pane footer unchanged", controller.terminal.isVisible && noFooterButtons(controller)
             && controller.tabs.pages.flatMap(\.panes).allSatisfy { $0.statusBar.statusText == "0 items" })
-        controller.hideTerminal()
+        controller.terminal.hide()
         controller.tabs.selectTab(at: 0)
-        check("hidden terminal and tab changes add no footer controls", !controller.isTerminalVisible && noFooterButtons(controller))
+        check("hidden terminal and tab changes add no footer controls", !controller.terminal.isVisible && noFooterButtons(controller))
     }
 
     private static func noFooterButtons(_ controller: MainWindowController) -> Bool {
         controller.tabs.pages.flatMap(\.panes).allSatisfy { !$0.statusBar.subviews.contains { $0 is NSButton } }
     }
+
     @MainActor private static func loaded(_ browser: BrowserViewController) async {
         await expectEventually("pane fixture loads") { browser.model.generation > 0 }
     }

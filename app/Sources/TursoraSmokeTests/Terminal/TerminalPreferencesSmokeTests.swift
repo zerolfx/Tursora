@@ -1,28 +1,23 @@
 import AppKit
-import Darwin
 import SwiftTerm
 @testable import TursoraKit
 
-/// All preferences use a private suite. The one real PTY starts our controlled
-/// executable, which ignores login arguments and execs /bin/sh without rc files.
+/// The preferences, their settings page and one real PTY. The configured shell is a
+/// script of the suite's own that ignores the login arguments and runs /bin/sh
+/// without startup files.
 enum TerminalPreferencesSmokeTests: SmokeSuite {
+    static let name = "Terminal preferences"
     static let checkPrefix = "terminal preferences: "
-    static func run(completion: @escaping () -> Void) {
-        print("== terminal preferences ==")
-        let suite = "Tursora.TerminalPreferencesSmoke." + UUID().uuidString
-        let defaults = UserDefaults(suiteName: suite)!
-        defaults.removePersistentDomain(forName: suite)
-        let center = NotificationCenter()
-        let store = TerminalPreferences.Store(defaults: defaults, notificationCenter: center)
-        modelChecks(defaults: defaults, store: store)
-        settingsChecks(store: store)
-        realSessionChecks(store: store) {
-            defaults.removePersistentDomain(forName: suite)
-            completion()
-        }
+
+    static func run() async throws {
+        let store = TerminalPreferences()
+        try modelChecks(store)
+        settingsChecks(store)
+        try await realSessionChecks(store)
     }
 
-    private static func modelChecks(defaults: UserDefaults, store: TerminalPreferences.Store) {
+    private static func modelChecks(_ store: TerminalPreferences) throws {
+        let defaults = AppDefaults.shared
         check("defaults preserve existing terminal appearance without persisting", store.configuration == .init() && defaults.object(forKey: TerminalPreferences.storageKey) == nil)
         check("system mode resolves the supplied login shell", (try? store.configuration.resolvedShell(systemShell: "/selected/shell", isExecutable: { $0 == "/selected/shell" })) == "/selected/shell")
         for path in ["zsh", "~/bin/zsh", "", "/bin/zsh\0-c", "/bin/zsh\n-c", "/" + String(repeating: "a", count: 4096)] {
@@ -51,10 +46,10 @@ enum TerminalPreferencesSmokeTests: SmokeSuite {
         value.theme = .custom
         value.foreground = "abcdef"
         value.background = "#112233"
-        save(value, to: store)
-        let restored = TerminalPreferences.Store(defaults: defaults, notificationCenter: NotificationCenter())
+        try store.set(value)
+        let restored = TerminalPreferences()
         check("stored appearance round-trips into a new store", restored.configuration.fontSize == 18 && restored.configuration.theme == .custom && restored.configuration.foreground == "#ABCDEF" && restored.configuration.background == "#112233")
-        save(value, to: store)
+        try store.set(value)
         check("unchanged normalized values do not notify again", notifications == 1)
         let valid = store.configuration
         for size in [0.0, 7.0, 37.0, Double.nan, Double.infinity] {
@@ -68,7 +63,7 @@ enum TerminalPreferencesSmokeTests: SmokeSuite {
         value = valid; value.shellMode = .custom; value.customShell = "/no-such-tursora-shell"
         check("reject a missing custom shell without changing appearance or shell", rejects { try store.set(value) } && store.configuration == valid)
         value = valid; value.shellMode = .custom; value.customShell = "/bin/sh"
-        save(value, to: store)
+        try store.set(value)
         check("custom shell is persisted and chosen over system shell", restored.configuration.customShell == "/bin/sh" && (try? restored.configuration.resolvedShell(systemShell: "/bin/zsh")) == "/bin/sh")
         check("launch revalidates a shell that disappeared", rejects { _ = try restored.configuration.resolvedShell(isExecutable: { _ in false }) })
 
@@ -85,13 +80,11 @@ enum TerminalPreferencesSmokeTests: SmokeSuite {
         check("reset removes the persisted configuration", defaults.object(forKey: TerminalPreferences.storageKey) == nil)
     }
 
-    private static func settingsChecks(store: TerminalPreferences.Store) {
+    private static func settingsChecks(_ store: TerminalPreferences) {
         let page = TerminalSettingsViewController(preferences: store)
         let second = TerminalSettingsViewController(preferences: store)
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 540, height: 660), styleMask: [.titled], backing: .buffered, defer: false)
-        window.isReleasedWhenClosed = false
-        window.contentViewController = page
-        window.setContentSize(NSSize(width: 540, height: 660))
+        let window = NSWindow(showing: page, width: 540, height: 660)
+        defer { window.close() }
         _ = second.view
         check("system shell disables custom path controls", !page.shellPath.isEnabled && !page.applyShellButton.isEnabled && page.shellMode.indexOfSelectedItem == 0)
         page.shellMode.selectItem(at: 1)
@@ -133,7 +126,6 @@ enum TerminalPreferencesSmokeTests: SmokeSuite {
         page.shellPath.stringValue = "/bin/zsh"
         page.foregroundField.stringValue = "#A0B0C0"
         page.backgroundField.stringValue = "#D0E0F0"
-        let oldKey = NSApp.keyWindow
         window.makeKeyAndOrderFront(nil)
         page.fontSize.nextKeyView = page.foregroundField
         window.makeFirstResponder(page.fontSize)
@@ -149,7 +141,6 @@ enum TerminalPreferencesSmokeTests: SmokeSuite {
         check("typing a size then Tab commits through the actual field editor", store.configuration.fontSize == 14 && page.sizeStepper.doubleValue == 14 && page.preview.font?.pointSize == 14 && second.fontSize.doubleValue == 14 && page.fontSize.currentEditor() == nil)
         check("font commit preserves unapplied shell and custom-color drafts", page.shellPath.stringValue == "/bin/zsh" && page.foregroundField.stringValue == "#A0B0C0" && page.backgroundField.stringValue == "#D0E0F0" && store.configuration.customShell == "/bin/sh" && store.configuration.foreground == "#012345")
         window.makeFirstResponder(nil)
-        if oldKey?.isVisible == true { oldKey?.makeKeyAndOrderFront(nil) }
         window.contentView?.layoutSubtreeIfNeeded()
         for control: NSView in [page.shellPath, page.applyShellButton, page.fontPicker, page.fontSize,
                                page.themePicker, page.foregroundField, page.backgroundField, page.applyColorsButton,
@@ -188,82 +179,75 @@ enum TerminalPreferencesSmokeTests: SmokeSuite {
         page.resetButton.performClick(nil)
         check("Restore Defaults works again once the panel is back on",
               store.configuration == .init() && page.themePicker.indexOfSelectedItem == 0 && !page.shellPath.isEnabled)
-        window.close()
     }
 
-    private static func realSessionChecks(store: TerminalPreferences.Store, completion: @escaping () -> Void) {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent("tursora-terminal-preferences-" + UUID().uuidString, isDirectory: true)
-        let directory = root.appendingPathComponent("quoted ' directory; $HOME", isDirectory: true)
-        let shell = root.appendingPathComponent("controlled ' shell; $SHELL")
-        do {
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            try "#!/bin/sh\nexec /bin/sh -f -i\n".write(to: shell, atomically: true, encoding: .utf8)
-            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: shell.path)
-        } catch { fail("controlled shell fixture", error.localizedDescription) }
+    @MainActor
+    private static func realSessionChecks(_ store: TerminalPreferences) async throws {
+        let files = try SmokeWorkspace("terminal-preferences")
+        defer { files.remove() }
+        let directory = try files.folder("quoted ' directory; $HOME")
+        let shell = try files.file("controlled ' shell; $SHELL", "#!/bin/sh\nexec /bin/sh -f -i\n")
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: shell.path)
         var value = store.configuration
         value.shellMode = .custom
         value.customShell = shell.path
-        save(value, to: store)
+        try store.set(value)
+
         let controller = TerminalPanelController(initialDirectory: directory, preferences: store)
-        let other = TerminalPanelController(initialDirectory: root, preferences: store)
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 720, height: 300), styleMask: [.titled], backing: .buffered, defer: false)
-        window.isReleasedWhenClosed = false
-        window.contentViewController = controller
-        window.setContentSize(NSSize(width: 720, height: 300))
+        let other = TerminalPanelController(initialDirectory: files.root, preferences: store)
+        let window = NSWindow(showing: controller, width: 720, height: 300)
         let terminal = LocalProcessTerminalView(frame: NSRect(x: 0, y: 0, width: 720, height: 240))
         controller.installTerminal(terminal, in: directory)
         let otherTerminal = LocalProcessTerminalView(frame: terminal.frame)
-        other.installTerminal(otherTerminal, in: root)
-        let configuration: TerminalLaunchConfiguration
-        do {
-            configuration = try controller.launchConfiguration(in: directory, environment: [
-                "PATH": "/usr/bin:/bin", "HOME": root.path, "ENV": "/dev/null", "PS1": "$ ",
-                "TURSORA_EXPECTED_CWD": directory.resolvingSymlinksInPath().path,
-            ])
-        } catch { fail("configured shell launch", error.localizedDescription) }
-        check("configured custom executable stays a literal argv value", configuration.arguments[4] == shell.path && !configuration.arguments[1].contains(shell.path))
+        other.installTerminal(otherTerminal, in: files.root)
+        defer {
+            controller.shutdown()
+            other.shutdown()
+            window.close()
+        }
+        let configuration = try controller.launchConfiguration(in: directory, environment: [
+            "PATH": "/usr/bin:/bin", "HOME": files.root.path, "ENV": "/dev/null", "PS1": "$ ",
+            "TURSORA_EXPECTED_CWD": directory.resolvingSymlinksInPath().path,
+        ])
+        try require("configured custom executable stays a literal argv value", configuration.arguments[4] == shell.path && !configuration.arguments[1].contains(shell.path))
         terminal.startProcess(executable: configuration.executable, args: configuration.arguments,
                               environment: configuration.environment, currentDirectory: directory.path)
-        check("saved custom shell starts a real owned PTY", controller.isRunning && isatty(terminal.process.childfd) == 1)
+        try require("saved custom shell starts a real owned PTY", controller.isRunning && isatty(terminal.process.childfd) == 1)
         let pid = terminal.process.shellPid
-        send("stty -echo; test -t 0 && test \"$PWD\" = \"$TURSORA_EXPECTED_CWD\" && printf '\\n__PREFERENCES_%s__\\n' READY\n", to: terminal)
-        waitFor("__PREFERENCES_READY__", in: terminal) {
-            send("printf '\\n__PRESERVED_%s__\\n' INPUT", to: terminal)
-            var changed = store.configuration
-            changed.fontSize = 18
-            changed.theme = .custom
-            changed.foreground = "#AABBCC"
-            changed.background = "#102030"
-            save(changed, to: store)
-            check("live appearance reaches both terminals without replacing the running PTY", controller.terminalView === terminal && terminal.process.shellPid == pid && controller.isRunning && terminal.font.pointSize == 18 && otherTerminal.font.pointSize == 18 && sameColor(terminal.nativeBackgroundColor, TerminalPreferences.Configuration.color("#102030")!))
-            send("\n", to: terminal)
-            waitFor("__PRESERVED_INPUT__", in: terminal) {
-                changed.shellMode = .system
-                save(changed, to: store)
-                check("shell preference change preserves the existing session", terminal.process.shellPid == pid && controller.isRunning && (try? controller.launchConfiguration(in: root).shell) == TerminalLaunchConfiguration.userShell)
-                changed.shellMode = .custom
-                save(changed, to: store)
-                try? FileManager.default.removeItem(at: shell)
-                check("a disappeared saved shell blocks the next launch without killing the current one", rejects { _ = try controller.launchConfiguration(in: root) } && controller.isRunning && terminal.process.shellPid == pid)
-                controller.processTerminated(source: terminal, exitCode: 0)
-                let ended = controller.titleLabel.toolTip
-                changed.fontSize = 14
-                save(changed, to: store)
-                check("appearance changes preserve the ended output and header", controller.titleLabel.toolTip == ended && ended?.contains("Session ended") == true && controller.statusState == .ended && controller.terminalView === terminal && output(terminal).contains("__PRESERVED_INPUT__"))
-                TerminalProcessLifecycle.stop(terminal.process) {
-                    var status: Int32 = 0
-                    check("configured shell is reaped after explicit shutdown", waitpid(pid, &status, WNOHANG) == -1 && errno == ECHILD)
-                    controller.shutdown()
-                    other.shutdown()
-                    window.close()
-                    store.reset()
-                    try? FileManager.default.removeItem(at: root)
-                    completion()
-                }
-            }
+        func received(_ marker: String) async throws {
+            try await requireEventually("real PTY receives \(marker)", detail: { terminal.text }) { terminal.text.contains(marker) }
         }
+        terminal.process.send("stty -echo; test -t 0 && test \"$PWD\" = \"$TURSORA_EXPECTED_CWD\" && printf '\\n__PREFERENCES_%s__\\n' READY\n")
+        try await received("__PREFERENCES_READY__")
+
+        terminal.process.send("printf '\\n__PRESERVED_%s__\\n' INPUT")
+        value.fontSize = 18
+        value.theme = .custom
+        value.foreground = "#AABBCC"
+        value.background = "#102030"
+        try store.set(value)
+        try require("live appearance reaches both terminals without replacing the running PTY", controller.terminalView === terminal && terminal.process.shellPid == pid && controller.isRunning && terminal.font.pointSize == 18 && otherTerminal.font.pointSize == 18 && sameColor(terminal.nativeBackgroundColor, TerminalPreferences.Configuration.color("#102030")!))
+        terminal.process.send("\n")
+        try await received("__PRESERVED_INPUT__")
+
+        value.shellMode = .system
+        try store.set(value)
+        try require("shell preference change preserves the existing session", terminal.process.shellPid == pid && controller.isRunning && (try? controller.launchConfiguration(in: files.root).shell) == TerminalLaunchConfiguration.userShell)
+        value.shellMode = .custom
+        try store.set(value)
+        try FileManager.default.removeItem(at: shell)
+        try require("a disappeared saved shell blocks the next launch without killing the current one", rejects { _ = try controller.launchConfiguration(in: files.root) } && controller.isRunning && terminal.process.shellPid == pid)
+        controller.processTerminated(source: terminal, exitCode: 0)
+        let ended = controller.header.titleLabel.toolTip
+        value.fontSize = 14
+        try store.set(value)
+        try require("appearance changes preserve the ended output and header", controller.header.titleLabel.toolTip == ended && ended?.contains("Session ended") == true && controller.state == .ended && controller.terminalView === terminal && terminal.text.contains("__PRESERVED_INPUT__"))
+        await terminal.process.stop()
+        try require("configured shell is reaped after explicit shutdown", isReaped(pid))
     }
 
+    /// Names the action, since most of these controls are fields and pop-ups
+    /// that the shared helper could only name by their class.
     private static func dispatch(_ control: NSControl) {
         guard let action = control.action else { fail("control action", "Missing action") }
         check("settings dispatch \(NSStringFromSelector(action))", NSApp.sendAction(action, to: control.target, from: control))
@@ -272,16 +256,5 @@ enum TerminalPreferencesSmokeTests: SmokeSuite {
         guard let a = first.usingColorSpace(.sRGB), let b = second.usingColorSpace(.sRGB) else { return false }
         return abs(a.redComponent - b.redComponent) < 0.002 && abs(a.greenComponent - b.greenComponent) < 0.002 && abs(a.blueComponent - b.blueComponent) < 0.002
     }
-    private static func save(_ value: TerminalPreferences.Configuration, to store: TerminalPreferences.Store) {
-        do { try store.set(value) } catch { fail("save valid preferences", error.localizedDescription) }
-    }
     private static func rejects(_ operation: () throws -> Void) -> Bool { do { try operation(); return false } catch { return true } }
-    private static func send(_ text: String, to terminal: LocalProcessTerminalView) { terminal.process.send(data: Array(text.utf8)[...]) }
-    private static func output(_ terminal: LocalProcessTerminalView) -> String { String(decoding: terminal.getTerminal().getBufferAsData(), as: UTF8.self) }
-    private static func waitFor(_ marker: String, in terminal: LocalProcessTerminalView, completion: @escaping () -> Void) {
-        Task { @MainActor in
-            await expectEventually("real PTY receives \(marker)", timeout: 10, interval: 30_000_000, detail: { output(terminal) }) { output(terminal).contains(marker) }
-            completion()
-        }
-    }
 }

@@ -3,10 +3,10 @@ import AppKit
 /// Resolves equivalent physical combinations without rewriting persisted keys.
 /// A literal '+' remains '+' on layouts where it is an unshifted key; only the
 /// current layout can say whether Shift–Equals produces the same character.
-struct ShortcutKeyboardLayout {
+struct ShortcutKeyboardLayout: Equatable {
     let shiftedCharacters: [String: String]
 
-    func canonical(_ shortcut: AppPreferences.Shortcut) -> AppPreferences.Shortcut {
+    func canonical(_ shortcut: Shortcut) -> Shortcut {
         guard shortcut.modifierFlags.contains(.shift),
               let shifted = shiftedCharacters[shortcut.keyEquivalent], shifted != shortcut.keyEquivalent else { return shortcut }
         return .init(keyEquivalent: shifted, modifierFlags: shortcut.modifierFlags.subtracting(.shift))
@@ -31,19 +31,17 @@ struct ShortcutKeyboardLayout {
     private final class Current {
         static let shared = Current()
         var layout = ShortcutKeyboardLayout.capture()
-        private var observer: NSObjectProtocol?
+        private var observer: NotificationToken?
         init() {
-            observer = NotificationCenter.default.addObserver(forName: NSTextInputContext.keyboardSelectionDidChangeNotification,
-                object: nil, queue: .main) { [weak self] _ in
-                    self?.layout = ShortcutKeyboardLayout.capture()
-                    AppPreferences.shared.shortcuts.keyboardLayoutDidChange()
-                }
+            observer = NotificationCenter.default.observe(NSTextInputContext.keyboardSelectionDidChangeNotification, queue: .main) { [weak self] _ in
+                self?.layout = ShortcutKeyboardLayout.capture()
+                ShortcutStore.shared.postChange()
+            }
         }
-        deinit { if let observer { NotificationCenter.default.removeObserver(observer) } }
     }
 }
 
-extension AppPreferences.Shortcut {
+extension Shortcut {
     func isEquivalent(to other: Self, layout: ShortcutKeyboardLayout = .current) -> Bool {
         self == other || layout.canonical(self) == layout.canonical(other)
     }

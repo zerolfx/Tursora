@@ -2,8 +2,16 @@ import AppKit
 @testable import TursoraKit
 
 enum ServerConnectionSmokeTests: SmokeSuite {
-    static func run() {
-        print("== server connections ==")
+    nonisolated static let name = "Server connections"
+
+    @MainActor static func run() async throws {
+        addresses()
+        volumes()
+        addressField()
+        connecting()
+    }
+
+    @MainActor private static func addresses() {
         check("server: SMB share and whitespace normalization",
               (try? ServerConnection.validatedURL("  smb://nas.local/Team  ").absoluteString) == "smb://nas.local/Team")
         check("server: CIFS normalizes to SMB",
@@ -26,6 +34,12 @@ enum ServerConnectionSmokeTests: SmokeSuite {
         check("server: embedded passwords stay out of mounts and error text",
               passwordError as? ServerConnection.ConnectionError == .embeddedPassword
               && !(passwordError?.localizedDescription.contains("secret") ?? true))
+        check("server: system user cancellation is distinct from failure",
+              ServerConnection.isCancellation(NSError(domain: NSOSStatusErrorDomain, code: -128))
+              && !ServerConnection.isCancellation(NSError(domain: NSPOSIXErrorDomain, code: Int(EHOSTUNREACH))))
+    }
+
+    @MainActor private static func volumes() {
         check("server: remote volumes offer Eject without removable flags",
               PlacesModel.canEjectVolume(isVolume: true, isLocal: false, isRemovable: false, isEjectable: false))
         check("server: fixed local volumes and nested favourites cannot eject",
@@ -35,7 +49,9 @@ enum ServerConnectionSmokeTests: SmokeSuite {
               PlacesModel.canEjectVolume(isVolume: true, isLocal: true, isRemovable: true, isEjectable: false))
         check("server: remote volumes use a network symbol",
               PlacesModel.volumeSymbol(isLocal: false, isInternal: false, isRemovable: true) == "network")
+    }
 
+    @MainActor private static func addressField() {
         let focusMount = MockMount()
         let focusController = ServerConnectionController(connection: focusMount)
         let field = focusController.addressField
@@ -60,8 +76,7 @@ enum ServerConnectionSmokeTests: SmokeSuite {
         returnController.addressField.stringValue = "smb://stale.invalid/share"
         returnController.window?.makeFirstResponder(returnController.addressField)
         guard let returnEditor = returnController.addressField.currentEditor() as? NSTextView else {
-            check("server UI: Return has a real address field editor", false)
-            return
+            fail("server UI: Return has a real address field editor")
         }
         returnEditor.string = "smb://typed.invalid/share"
         check("server UI: Return submits the latest field editor text exactly once",
@@ -70,7 +85,9 @@ enum ServerConnectionSmokeTests: SmokeSuite {
         check("server UI: Escape cancels a pending connection without another submit",
               returnController.control(returnController.addressField, textView: returnEditor, doCommandBy: #selector(NSResponder.cancelOperation(_:)))
               && returnMount.urls.count == 1 && !returnController.isConnecting)
+    }
 
+    @MainActor private static func connecting() {
         let mount = MockMount()
         let controller = ServerConnectionController(connection: mount)
         controller.addressField.stringValue = "ftp://server"
@@ -102,9 +119,7 @@ enum ServerConnectionSmokeTests: SmokeSuite {
         staleCompletion?(.success([mountedURL]))
         check("server UI: closing cancels and ignores stale completion",
               mount.cancelCount > 0 && !controller.isConnecting && navigated == nil)
-        check("server: system user cancellation is distinct from failure",
-              ServerConnection.isCancellation(NSError(domain: NSOSStatusErrorDomain, code: -128))
-              && !ServerConnection.isCancellation(NSError(domain: NSPOSIXErrorDomain, code: Int(EHOSTUNREACH))))
+
         var blockedNetwork = false
         ServerConnection().mount(URL(string: "smb://never-contact.invalid/share")!) { result in
             if case .failure(let error) = result {

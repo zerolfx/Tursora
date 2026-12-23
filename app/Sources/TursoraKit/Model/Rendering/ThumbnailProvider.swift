@@ -43,9 +43,8 @@ final class ThumbnailProvider {
     /// and office documents. Anything else would be extracted to get the
     /// generic icon back.
     private static func hasThumbnailer(_ item: FileItem) -> Bool {
-        let type = item.contentType ?? UTType(filenameExtension: item.url.pathExtension)
-        if TextThumbnailRenderer.isTextType(type, pathExtension: item.url.pathExtension) { return true }
-        guard let type else { return false }
+        if TextThumbnailRenderer.draws(item) { return true }
+        guard let type = item.contentType ?? UTType(filenameExtension: item.url.pathExtension) else { return false }
         return [.image, .pdf, .audiovisualContent, .rtf, .presentation, .spreadsheet, .compositeContent]
             .contains { type.conforms(to: $0) }
     }
@@ -118,8 +117,8 @@ final class ThumbnailProvider {
     /// Text is drawn here; everything else goes to the platform thumbnailer.
     private static func generate(_ item: FileItem, from file: URL, size: CGFloat, scale: CGFloat,
                                  completion: @escaping (NSImage?) -> Void) {
-        if TextThumbnailRenderer.supports(item),
-           let snippet = TextThumbnailRenderer.readSnippet(from: file),
+        if TextThumbnailRenderer.draws(item),
+           let snippet = TextSnippet.read(from: file, limit: TextThumbnailRenderer.maxLayoutCharacters),
            let image = TextThumbnailRenderer.render(text: snippet.text, size: size, scale: scale) {
             completion(image)
             return

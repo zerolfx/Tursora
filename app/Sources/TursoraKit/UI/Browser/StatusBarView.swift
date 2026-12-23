@@ -67,27 +67,35 @@ final class StatusBarView: NSView {
 
     var statusText: String { label.stringValue }
 
-    func update(itemCount: Int, totalCount: Int? = nil, selectedCount: Int, archiveStatus: String? = nil,
-                searchStatus: String? = nil, locationStatus: String? = nil) {
-        let hasContext = archiveStatus != nil || searchStatus != nil || locationStatus != nil
-        label.lineBreakMode = hasContext ? .byTruncatingTail : .byTruncatingMiddle
-        needsLayout = true
-        var parts: [String] = []
-        if let totalCount, totalCount != itemCount {
-            parts.append("\(itemCount) of \(totalCount) items")
-        } else {
-            parts.append(itemCount == 1 ? "1 item" : "\(itemCount) items")
+    /// The special places a pane can show.
+    enum Context {
+        case archive, search, trash
+
+        var title: String {
+            switch self {
+            case .archive: "ZIP · Read-only"
+            case .search: "Search Results"
+            case .trash: TrashLocation.statusContext
+            }
         }
-        if selectedCount > 0 { parts[0] = "\(selectedCount) of \(itemCount) selected" }
-        if let context = archiveStatus ?? searchStatus ?? locationStatus { parts.insert(context, at: 0) }
-        label.stringValue = parts.joined(separator: " — ")
-        label.toolTip = archiveStatus == nil ? nil
-            : "Read-only ZIP. Opened files are temporary copies kept until Tursora quits. Edits do not update the ZIP; use Save As to keep them."
-        if searchStatus != nil { label.toolTip = "Search results use their original file locations. Reveal in Enclosing Folder opens a result's parent." }
-        if archiveStatus == nil, searchStatus == nil, locationStatus != nil {
-            label.toolTip = "Items in the Trash. Put Back returns an item Tursora trashed to where it came from; Empty Trash erases everything."
+        var explanation: String {
+            switch self {
+            case .archive: "Read-only ZIP. Opened files are temporary copies kept until Tursora quits. Edits do not update the ZIP; use Save As to keep them."
+            case .search: "Search results use their original file locations. Reveal in Enclosing Folder opens a result's parent."
+            case .trash: "Items in the Trash. Put Back returns an item Tursora trashed to where it came from; Empty Trash erases everything."
+            }
         }
+    }
+
+    func update(itemCount: Int, totalCount: Int? = nil, selectedCount: Int, context: Context? = nil) {
+        var count = itemCount == 1 ? "1 item" : "\(itemCount) items"
+        if let totalCount, totalCount != itemCount { count = "\(itemCount) of \(totalCount) items" }
+        if selectedCount > 0 { count = "\(selectedCount) of \(itemCount) selected" }
+        label.stringValue = [context?.title, count].compactMap { $0 }.joined(separator: " — ")
+        label.lineBreakMode = context == nil ? .byTruncatingMiddle : .byTruncatingTail
+        label.toolTip = context?.explanation
         toolTip = label.toolTip
+        needsLayout = true
     }
 
     /// Nested-safe: several operations may overlap.

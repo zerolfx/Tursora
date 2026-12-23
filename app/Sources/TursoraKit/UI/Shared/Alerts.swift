@@ -60,6 +60,13 @@ enum Alerts {
         }
     }
 
+    /// Nothing is chosen on a headless run.
+    static func ask(_ panel: NSOpenPanel, on window: NSWindow?, answer: @escaping (URL?) -> Void) {
+        guard !RunMode.isHeadless else { print("   [open panel] \(panel.message ?? "")"); answer(nil); return }
+        let reply = { (response: NSApplication.ModalResponse) in answer(response == .OK ? panel.url : nil) }
+        if let window { panel.beginSheetModal(for: window, completionHandler: reply) } else { reply(panel.runModal()) }
+    }
+
     private static func log(_ alert: NSAlert, answer: Bool) {
         print("   [alert] \(alert.messageText) \(alert.informativeText)"
               + (alert.buttons.count > 1 ? " — \(answer ? "accepted" : "declined") on a headless run" : ""))

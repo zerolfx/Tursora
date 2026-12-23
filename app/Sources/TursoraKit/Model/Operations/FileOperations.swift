@@ -1,4 +1,4 @@
-import AppKit
+import Foundation
 import Darwin
 
 /// Filesystem mutations. Trash and rename remain synchronous system operations;
@@ -10,7 +10,23 @@ enum FileOperations {
     /// `extract` never runs through `TransferEngine` — it drives an external
     /// tool — but it is a first-class task kind so it appears in File
     /// Operations with the others, and so the wording in a row is its own.
-    enum Kind { case copy, move, extract, compress }
+    enum Kind {
+        case copy, move, extract, compress
+
+        /// What it is called in a task's title and in Edit ▸ Undo.
+        var verb: String {
+            switch self {
+            case .copy: return "Copy"
+            case .move: return "Move"
+            case .extract: return "Extract"
+            case .compress: return "Compress"
+            }
+        }
+
+        /// An archive is handled by an external tool, and a paused one would hold
+        /// its whole staging tree open inside the user's folder (D90).
+        var supportsPause: Bool { self == .copy || self == .move }
+    }
     enum ConflictResolution { case replace, keepBoth, skip, merge, cancel }
 
     /// What the UI learned when it asked: the choice, and whether it should
@@ -45,19 +61,13 @@ enum FileOperations {
         }
     }
 
-    typealias ConflictHandler = (Conflict) -> ConflictDecision
-    typealias AsyncConflictHandler = (Conflict, @escaping (ConflictDecision) -> Void) -> Void
+    /// Called on main. The answer may come later, so that one task's question
+    /// does not hold up the controls of the others.
+    typealias ConflictHandler = (Conflict, @escaping (ConflictDecision) -> Void) -> Void
 
     struct Failure {
         let url: URL
         let error: Error
-    }
-
-    /// A batch can make useful progress before another item fails. Keep the
-    /// successful destinations so callers can always record Put Back and undo.
-    struct TrashResult {
-        var moved: [(original: URL, trashed: URL)] = []
-        var failures: [Failure] = []
     }
 
     struct TransferResult {
@@ -97,16 +107,11 @@ enum FileOperations {
     // MARK: - Instant operations
 
     /// Creates "untitled folder" (or "untitled folder 2", …) inside `directory`.
-    static func createFolder(in directory: URL, name: String = "untitled folder") throws -> URL {
-        let base = directory.appendingPathComponent(name)
+    static func createFolder(in directory: URL) throws -> URL {
+        let base = directory.appendingPathComponent("untitled folder")
         let url = itemExists(base) ? uniqueURL(for: base) : base
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
         return url
-    }
-
-    /// Moves one item to an exact destination path (undoing a move or trash).
-    static func moveItem(at url: URL, to destination: URL) throws {
-        try FileManager.default.moveItem(at: url, to: destination)
     }
 
     /// A selected directory covers descendants only through actual directories.
@@ -114,7 +119,7 @@ enum FileOperations {
     /// the copied/removed tree, even when the link itself was not selected.
     /// FileManager attributes inspect each path's leaf without following a link.
     static func mutationSources(_ urls: [URL]) -> [URL] {
-        let paths = urls.map { $0.standardizedFileURL.path }
+        let paths = urls.map(\.itemPath)
         let selectedPaths = Set(paths)
         var directoryCache: [String: Bool] = [:]
         func isActualDirectory(_ path: String) -> Bool {
@@ -160,13 +165,15 @@ enum FileOperations {
         return target
     }
 
-    /// Finder-visible trash with Put Back. Every successful move is returned,
-    /// even when another source cannot be trashed; failures do not stop the batch.
+    /// Finder-visible trash with Put Back, whose origins it records. Every
+    /// successful move is returned, even when another source cannot be trashed;
+    /// failures do not stop the batch.
     /// While `TrashLocation.userTrashOverride` is set the items move into that
     /// fixture directory instead, so a check can never write into the real
     /// `~/.Trash`; with no override this is `FileManager.trashItem` unchanged.
-    static func trash(_ urls: [URL]) -> TrashResult {
-        var result = TrashResult()
+    static func trash(_ urls: [URL]) -> FileOutcome {
+        var moved: [FileChange.TrashedItem] = []
+        var failures: [Failure] = []
         for url in mutationSources(urls) {
             do {
                 if let fixture = TrashLocation.userTrashOverride {
@@ -174,17 +181,18 @@ enum FileOperations {
                     let destination = itemExists(base) ? uniqueURL(for: base) : base
                     try FileManager.default.createDirectory(at: fixture, withIntermediateDirectories: true)
                     try FileManager.default.moveItem(at: url, to: destination)
-                    result.moved.append((url, destination))
+                    moved.append((url, destination))
                     continue
                 }
                 var trashed: NSURL?
                 try FileManager.default.trashItem(at: url, resultingItemURL: &trashed)
-                if let destination = trashed as URL? { result.moved.append((url, destination)) }
+                if let destination = trashed as URL? { moved.append((url, destination)) }
             } catch {
-                result.failures.append(Failure(url: url, error: error))
+                failures.append(Failure(url: url, error: error))
             }
         }
-        return result
+        TrashOrigins.shared.record(moved)
+        return FileOutcome(change: moved.isEmpty ? nil : .trashed(moved), failures: failures)
     }
 
     /// Erases every item it can and returns the ones it could not, as `trash`
@@ -198,63 +206,26 @@ enum FileOperations {
         return failures
     }
 
-    /// Finder's drop rule, shared by the list, grid, sidebar, folder tree, tab
-    /// strip and breadcrumb: ⌥ forces a copy, ⌘ forces a move even across
-    /// volumes, otherwise the same volume moves and another volume copies; a
-    /// drop onto an item's own folder or onto itself does nothing. A plain drop
-    /// on the Trash moves there from any volume.
-    ///
-    /// AppKit narrows the drag source's mask by the held modifier, so the
-    /// modifiers arrive here as the mask itself: `.copy` for ⌥ and `.generic`
-    /// for ⌘ (see `DragAndDrop.sourceMask(readOnly:local:)`).
-    static func dropOperation(for urls: [URL], into destination: URL, sourceMask: NSDragOperation,
-                              merge: FolderMerge = .finder) -> NSDragOperation {
-        guard !urls.isEmpty else { return [] }
-        if urls.contains(where: { $0.standardizedFileURL == destination.standardizedFileURL }) { return [] }
-        // An app merged into Applications from the system volume is already
-        // "there": dropping it back on the same pane must not copy it (D117).
-        let alreadyThere = urls.allSatisfy { merge.lists($0, in: destination) }
-        if sourceMask == .copy { return .copy }
-        if alreadyThere { return [] }
-        if sourceMask == .generic { return .move }      // ⌘ moves, whatever the volumes
-        // Move to Trash, which copies nothing across volumes either.
-        if TrashLocation.isTrashDirectory(destination, roots: [TrashLocation.userTrashPath()]) { return .move }
-        return sameVolume(urls[0], destination) ? .move : .copy
-    }
-
-    /// `destination` may be a link to a folder on another volume, and that folder
-    /// receives the files. A dragged link is itself the item, so it is not followed.
-    static func sameVolume(_ item: URL, _ destination: URL) -> Bool {
-        let ka: Set<URLResourceKey> = [.volumeIdentifierKey]
-        guard let va = try? item.resourceValues(forKeys: ka).volumeIdentifier,
-              let vb = try? destination.resolvingSymlinksInPath().resourceValues(forKeys: ka).volumeIdentifier else { return false }
-        return va.isEqual(vb)
+    /// Erases `items`, the contents of `trash`. What could not be erased, or was
+    /// trashed meanwhile, is still there and keeps its origin.
+    static func emptyTrash(_ items: [URL], of trash: URL) -> FileOutcome {
+        let failures = delete(items)
+        TrashOrigins.shared.pruneMissing(under: trash)
+        return FileOutcome(failures: failures, otherDirectories: [trash])
     }
 
     // MARK: - Copy / move
 
-    /// Starts a task with fixed URLs; the worker owns mutation until completion.
-    /// Existing synchronous conflict handlers remain available for model callers;
-    /// the application supplies asyncConflict to keep its controls responsive.
-    @discardableResult
-    static func transfer(_ urls: [URL], to directory: URL, kind: Kind,
-                         conflict: @escaping ConflictHandler,
-                         task suppliedTask: TransferTask? = nil,
-                         options: TransferOptions = .init(),
-                         asyncConflict: AsyncConflictHandler? = nil,
-                         completion: @escaping (TransferResult) -> Void) -> TransferTask {
-        let task = suppliedTask ?? TransferTask(sources: urls, destination: directory, kind: kind)
-        let engine = TransferEngine(task: task, options: options, conflict: conflict, asyncConflict: asyncConflict)
+    /// Runs `task` in the background, which owns the files until `completion`,
+    /// called on main.
+    static func transfer(_ task: TransferTask, options: TransferOptions = .init(), conflict: @escaping ConflictHandler,
+                         completion: @escaping (TransferResult) -> Void) {
+        let engine = TransferEngine(task: task, options: options, conflict: conflict)
         DispatchQueue.global(qos: .userInitiated).async {
             let result = engine.run()
             DispatchQueue.main.async { completion(result) }
         }
-        return task
     }
-
-    /// Replay uses exclusive same-volume renames only, so NSUndoManager can
-    /// register its inverse while isUndoing/isRedoing is still true.
-    static func replay(_ journal: TransferJournal) throws -> TransferJournal { try journal.replay() }
 
     /// fileExists follows links and misses a dangling symlink conflict.
     static func itemExists(_ url: URL) -> Bool {

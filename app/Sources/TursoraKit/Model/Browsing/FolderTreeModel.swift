@@ -1,5 +1,4 @@
 import Foundation
-import Darwin
 
 /// A lazy folder-only tree. The UI never enumerates directories, and expanding
 /// a node never recursively scans its descendants.
@@ -28,26 +27,21 @@ final class FolderTreeModel {
     private var revealGeneration = UUID()
     private var needsSystemPrivateAncestor = false
     private var watcher: DirectoryWatcher?
-    private var observer: NSObjectProtocol?
+    private var observer: NotificationToken?
     private var refreshWork: DispatchWorkItem?
 
     init(provider: FileProvider) {
         self.provider = provider
-        observer = NotificationCenter.default.addObserver(forName: .tursoraDirectoriesChanged, object: nil, queue: .main) { [weak self] note in
-            self?.directoriesChanged(note.userInfo?["directories"] as? [URL] ?? [])
-        }
+        observer = DirectoryChanges.observe { [weak self] in self?.directoriesChanged($0.directories) }
     }
     deinit {
-        if let observer { NotificationCenter.default.removeObserver(observer) }
         refreshWork?.cancel()
         abandonPendingNodes()
     }
 
     static func rootURL(for location: URL, home: URL, limitsToHome: Bool) -> URL {
-        let path = location.standardizedFileURL.path
         let home = home.standardizedFileURL
-        return limitsToHome && (path == home.path || path.hasPrefix(home.path + "/"))
-            ? home : URL(fileURLWithPath: "/", isDirectory: true)
+        return limitsToHome && location.itemPath.isPath(atOrInside: home.path) ? home : URL(fileURLWithPath: "/", isDirectory: true)
     }
 
     static func folders(from items: [FileItem], showsHidden: Bool, includePrivateAncestor: Bool = false) -> [FileItem] {
@@ -80,7 +74,7 @@ final class FolderTreeModel {
             // resolvingSymlinksInPath back to those aliases on macOS. Resolve
             // off the UI thread and reveal the actual /private/... ancestors.
             DispatchQueue.global(qos: .userInitiated).async { [weak self, weak root] in
-                let components = Self.physicalPathComponents(location)
+                let components = (location.path.realPath.map { URL(fileURLWithPath: $0) } ?? location).pathComponents
                 DispatchQueue.main.async { [weak self, weak root] in
                     guard let self, let root, self.root === root, self.isActive, token == self.revealGeneration else { return }
                     // /private itself is hidden. Keep only this required
@@ -97,12 +91,6 @@ final class FolderTreeModel {
         } else {
             revealLocation(root, components: location.pathComponents, token: token, completion: completion)
         }
-    }
-
-    private static func physicalPathComponents(_ url: URL) -> [String] {
-        guard let bytes = realpath(url.path, nil) else { return url.pathComponents }
-        defer { free(bytes) }
-        return URL(fileURLWithPath: String(cString: bytes)).pathComponents
     }
 
     private func revealLocation(_ root: Node, components: [String], token: UUID, completion: (([Node]) -> Void)?) {
@@ -229,7 +217,7 @@ final class FolderTreeModel {
     private func directoriesChanged(_ directories: [URL]) {
         guard isActive else { return }
         let paths = Set(loadedNodes.filter { $0.children != nil || $0.isLoading }.map { $0.url.resolvingSymlinksInPath().path })
-        guard directories.contains(where: { paths.contains($0.standardizedFileURL.path) || paths.contains($0.deletingLastPathComponent().standardizedFileURL.path) }) else { return }
+        guard directories.contains(where: { paths.contains($0.itemPath) || paths.contains($0.deletingLastPathComponent().itemPath) }) else { return }
         refreshWork?.cancel()
         let work = DispatchWorkItem { [weak self] in self?.refresh() }
         refreshWork = work

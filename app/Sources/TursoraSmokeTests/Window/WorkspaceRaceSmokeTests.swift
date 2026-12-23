@@ -4,20 +4,18 @@ import AppKit
 /// Restored view state belongs to one navigation/query, not merely to a URL
 /// that a later search happens to reuse.
 enum WorkspaceRaceSmokeTests: SmokeSuite {
+    static let name = "Workspace restoration races"
     static let checkPrefix = "workspace races: "
 
-    static func run(completion: @escaping () -> Void) {
-        Task { @MainActor in
-            do {
-                try await searchRestoration()
-                try ancestorBoundaries()
-                try await descendantRestoration()
-                try await heldHistory()
-                for mode in ViewMode.allCases { try await heldRefresh(mode: mode) }
-                for mode in ViewMode.allCases { try await heldOperations(mode: mode) }
-                for mode in ViewMode.allCases { try await heldBrowsing(mode: mode) }
-            } catch { fail("fixture", String(describing: error)) }
-            completion()
+    @MainActor static func run() async throws {
+        try await searchRestoration()
+        try ancestorBoundaries()
+        try await descendantRestoration()
+        try await heldHistory()
+        for mode in ViewMode.allCases {
+            try await heldRefresh(mode: mode)
+            try await heldOperations(mode: mode)
+            try await heldBrowsing(mode: mode)
         }
     }
 
@@ -26,36 +24,19 @@ enum WorkspaceRaceSmokeTests: SmokeSuite {
     @MainActor private static func stateDescription(_ pane: BrowserViewController) -> String {
         "status=\(pane.searchSession.status) searching=\(pane.isSearching) mode=\(pane.viewMode) "
             + "location=\(pane.currentURL?.absoluteString ?? "nil") model=\(pane.model.url?.absoluteString ?? "nil") "
-            + "listingError=\(pane.hasListingError) pending=\(String(describing: pane.pendingWorkspaceView)) "
+            + "listingError=\(pane.hasListingError) pending=\(String(describing: pane.restorer.snapshot)) "
             + "rows=\(paths(pane.model.items.map(\.url))) selected=\(paths(pane.fileView.selectedItems.map(\.url))) "
             + "rawSelection=\(pane.fileView.selectedItems.map(\.url))"
     }
 
-    @MainActor private static func close(_ controller: MainWindowController, store: DirectoryViewPropertiesStore) {
-        controller.browser.searchSession.cancel()
-        for pane in controller.tabs.pages.flatMap(\.panes) {
-            pane.model.folderSizes.cancel()
-            pane.model.onChange = nil
-        }
-        controller.close()
-        try? store.flush()
-    }
-
     @MainActor private static func searchRestoration() async throws {
-        let fm = FileManager.default
-        let root = try SmokeFixtures.temporaryDirectory("workspace-races").resolvingSymlinksInPath()
-        defer { try? fm.removeItem(at: root) }
-        let folder = root.appendingPathComponent("Files")
-        try fm.createDirectory(at: folder, withIntermediateDirectories: false)
-        let a = folder.appendingPathComponent("a.md")
-        let b = folder.appendingPathComponent("b.md")
-        try Data("# A".utf8).write(to: a)
-        try Data("# B".utf8).write(to: b)
-        let store = DirectoryViewPropertiesStore(fileURL: root.appendingPathComponent("views.json"))
-        let wc = MainWindowController(provider: LocalFileProvider(), places: PlacesModel(), initialURL: folder, viewPropertiesStore: store)
-        defer { close(wc, store: store) }
-        wc.window?.setContentSize(NSSize(width: 1100, height: 700))
-        wc.window?.makeKeyAndOrderFront(nil)
+        let workspace = try SmokeWorkspace("workspace-races")
+        defer { workspace.remove() }
+        let root = workspace.root
+        let folder = try workspace.folder("Files")
+        let a = try workspace.file("Files/a.md", "# A")
+        let b = try workspace.file("Files/b.md", "# B")
+        let wc = workspace.openWindow(at: folder, key: true)
         let pane = wc.browser
         try await requireEventually("the ordinary folder is loaded") { pane.model.items.count == 2 }
         let snapshot = WorkspacePaneViewState(mode: .details, selectedURLs: [a], scrollOffset: 120)
@@ -64,9 +45,9 @@ enum WorkspaceRaceSmokeTests: SmokeSuite {
         // Search events are delivered on a later main-queue turn. Replacing
         // A with B here deterministically supersedes it before completion.
         restored.restoreWorkspacePane(in: pane)
-        try require("the original search has a pending view snapshot", pane.pendingWorkspaceView != nil)
+        try require("the original search has a pending view snapshot", pane.restorer.snapshot != nil)
         pane.startSearch(SearchRequest(rootURL: folder, name: ".md"))
-        try require("a new query discards the old selection immediately", pane.pendingWorkspaceView == nil)
+        try require("a new query discards the old selection immediately", pane.restorer.snapshot == nil)
         try await requireEventually("the replacement query finishes") { !pane.searchSession.status.isSearching }
         try require("overlapping replacement results do not select an old saved item",
                     pane.model.items.count == 2 && pane.fileView.selectedItems.isEmpty)
@@ -80,23 +61,22 @@ enum WorkspaceRaceSmokeTests: SmokeSuite {
             if case .failed = pane.searchSession.status { return true }
             return false
         }
-        try require("failure preserves its snapshot for Retry", paths(pane.pendingWorkspaceView?.state.selectedURLs ?? []) == paths([recovered]))
-        try fm.createDirectory(at: missing, withIntermediateDirectories: false)
-        try Data("# Back online".utf8).write(to: recovered)
+        try require("failure preserves its snapshot for Retry", paths(pane.restorer.snapshot?.state.selectedURLs ?? []) == paths([recovered]))
+        try workspace.file("Offline/return.md", "# Back online")
         pane.reload()
         try await requireEventually("a successful retry restores the selected result", detail: { stateDescription(pane) }) {
-            pane.pendingWorkspaceView == nil && paths(pane.fileView.selectedItems.map(\.url)) == paths([recovered])
+            pane.restorer.snapshot == nil && paths(pane.fileView.selectedItems.map(\.url)) == paths([recovered])
         }
 
         restored.restoreWorkspacePane(in: pane)
         pane.searchPanel.onCancel?()
         try require("intentional Cancel abandons the saved view state",
-                    pane.pendingWorkspaceView == nil && pane.searchSession.status == .cancelled)
+                    pane.restorer.snapshot == nil && pane.searchSession.status == .cancelled)
         restored.restoreWorkspacePane(in: pane)
         pane.navigate(to: root)
-        try require("a navigation abandons the pending query view immediately", pane.pendingWorkspaceView == nil)
+        try require("a navigation abandons the pending query view immediately", pane.restorer.snapshot == nil)
         try await requireEventually("navigation wins over queued search completions", detail: { stateDescription(pane) }) {
-            !pane.isSearching && pane.model.url?.standardizedFileURL.path == root.path
+            !pane.isSearching && samePath(pane.model.url, root)
                 && pane.model.items.contains { $0.url.standardizedFileURL.path == folder.path }
         }
 
@@ -107,21 +87,21 @@ enum WorkspaceRaceSmokeTests: SmokeSuite {
         }
         wc.togglePreviewPane(nil)
         pane.fileView.select(urls: [b])
-        try require("the selected search result has a Markdown preview", wc.previewPanel?.renderedTextForTesting.contains("B") == true)
+        try require("the selected search result has a Markdown preview", wc.preview.panel?.textView.string.contains("B") == true)
         let generation = pane.searchSession.generation
         try Data("# Changed externally in a search result".utf8).write(to: b, options: .atomic)
         try await requireEventually("external edits refresh an unchanged search result preview", timeout: 8, detail: {
-            stateDescription(pane) + " preview=\(wc.previewPanel?.renderedTextForTesting ?? "nil") "
+            stateDescription(pane) + " preview=\(wc.preview.panel?.textView.string ?? "nil") "
                 + "disk=\((try? String(contentsOf: b)) ?? "unreadable")"
         }) {
-            wc.previewPanel?.renderedTextForTesting.contains("Changed externally in a search result") == true
+            wc.preview.panel?.textView.string.contains("Changed externally in a search result") == true
         }
         try require("preview invalidation does not rerun the recursive search", pane.searchSession.generation == generation)
     }
 
     @MainActor private static func ancestorBoundaries() throws {
         func ancestors(_ selected: String, _ root: String) -> [String] {
-            BrowserViewController.workspaceSelectionAncestors(
+            ViewRestorer.ancestors(
                 of: URL(fileURLWithPath: selected), under: URL(fileURLWithPath: root)).map(\.path)
         }
         try require("filesystem root includes every selected descendant ancestor",
@@ -135,36 +115,29 @@ enum WorkspaceRaceSmokeTests: SmokeSuite {
     }
 
     @MainActor private static func descendantRestoration() async throws {
-        // The native outline expands ordinary directories. macOS's /var is a
-        // symlink and cannot stand in for an expandable root-level fixture.
-        let root = try SmokeFixtures.temporaryDirectory("workspace-descendant-selection").resolvingSymlinksInPath()
-        defer { try? FileManager.default.removeItem(at: root) }
-        let outer = root.appendingPathComponent("Outer", isDirectory: true)
-        let inner = outer.appendingPathComponent("Inner", isDirectory: true)
-        try FileManager.default.createDirectory(at: inner, withIntermediateDirectories: true)
-        let leaf = inner.appendingPathComponent("selected.txt")
-        try Data("selection".utf8).write(to: leaf)
+        let workspace = try SmokeWorkspace("workspace-descendant-selection")
+        defer { workspace.remove() }
+        let root = workspace.root
+        let leaf = try workspace.file("Outer/Inner/selected.txt", "selection")
+        let inner = leaf.deletingLastPathComponent(), outer = inner.deletingLastPathComponent()
         var defaults = DirectoryViewProperties()
         defaults.viewMode = .details
         defaults.showHidden = true
-        let store = DirectoryViewPropertiesStore(fileURL: root.appendingPathComponent("views.json"), initialDefaults: defaults)
-        let wc = MainWindowController(provider: LocalFileProvider(), places: PlacesModel(), initialURL: root, viewPropertiesStore: store)
-        defer { close(wc, store: store) }
-        wc.window?.makeKeyAndOrderFront(nil)
+        workspace.viewProperties.setDefault(defaults)
+        let wc = workspace.openWindow(key: true)
         WorkspacePaneState(url: root,
             viewState: WorkspacePaneViewState(mode: .details, selectedURLs: [leaf])).restoreWorkspacePane(in: wc.browser)
         try await requireEventually("restoration selects the exact nested descendant", detail: { stateDescription(wc.browser) }) {
-            wc.browser.pendingWorkspaceView == nil && paths(wc.browser.fileView.selectedItems.map(\.url)) == paths([leaf])
+            wc.browser.restorer.snapshot == nil && paths(wc.browser.fileView.selectedItems.map(\.url)) == paths([leaf])
         }
         try require("the native outline expands both selected descendant ancestors",
             Set(paths(wc.browser.fileList.expandedFolderURLs)) == Set(paths([outer, inner])))
-        try require("descendant restoration does not navigate away", wc.browser.currentURL?.standardizedFileURL.path == root.path)
+        try require("descendant restoration does not navigate away", samePath(wc.browser.currentURL, root))
     }
 
     private struct HeldFixture {
-        let root: URL
+        let workspace: SmokeWorkspace
         let folders: [URL]
-        let store: DirectoryViewPropertiesStore
         let provider: SmokeFixtures.HeldProvider
         let controller: MainWindowController
     }
@@ -172,35 +145,25 @@ enum WorkspaceRaceSmokeTests: SmokeSuite {
     /// `names` become folders of 200 files f000.txt…f199.txt; the window opens
     /// on the first one.
     @MainActor private static func heldFixture(_ suite: String, names: [String], mode: ViewMode = .details) async throws -> HeldFixture {
-        let root = try SmokeFixtures.temporaryDirectory(suite).resolvingSymlinksInPath()
-        let folders = names.map { root.appendingPathComponent($0) }
-        for folder in folders {
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
-            for index in 0..<200 {
-                try Data().write(to: folder.appendingPathComponent(String(format: "f%03d.txt", index)))
-            }
+        let workspace = try SmokeWorkspace(suite)
+        for name in names {
+            for index in 0..<200 { try workspace.file(String(format: "\(name)/f%03d.txt", index)) }
         }
         var defaults = DirectoryViewProperties()
         defaults.viewMode = mode
-        let store = DirectoryViewPropertiesStore(fileURL: root.appendingPathComponent("views.json"), initialDefaults: defaults)
-        let provider = SmokeFixtures.HeldProvider(root: root)
-        let controller = MainWindowController(provider: provider, places: PlacesModel(), initialURL: folders[0],
-                                              viewPropertiesStore: store)
-        controller.window?.setContentSize(NSSize(width: 1100, height: 700))
-        controller.window?.makeKeyAndOrderFront(nil)
+        workspace.viewProperties.setDefault(defaults)
+        let folders = names.map { workspace.root.appendingPathComponent($0) }
+        let provider = SmokeFixtures.HeldProvider(root: workspace.root)
+        let controller = workspace.openWindow(at: folders[0], provider: provider, key: true)
         try await shown(folders[0], in: controller.browser)
-        return HeldFixture(root: root, folders: folders, store: store, provider: provider, controller: controller)
+        return HeldFixture(workspace: workspace, folders: folders, provider: provider, controller: controller)
     }
 
-    @MainActor private static func rows(_ pane: BrowserViewController, belongTo folder: URL) -> Bool {
-        !pane.model.items.isEmpty && pane.model.items.allSatisfy {
-            $0.url.deletingLastPathComponent().standardizedFileURL.path == folder.standardizedFileURL.path
-        }
-    }
-
+    /// Unlike `listed`, a check of its own, and one that wants rows: every folder here has some.
     @MainActor private static func shown(_ folder: URL, in pane: BrowserViewController) async throws {
         try await requireEventually("\(folder.lastPathComponent) is listed", detail: { stateDescription(pane) }) {
-            pane.currentURL?.standardizedFileURL.path == folder.path && rows(pane, belongTo: folder)
+            samePath(pane.currentURL, folder) && !pane.model.items.isEmpty
+                && pane.model.items.allSatisfy { samePath($0.url.deletingLastPathComponent(), folder) }
         }
     }
 
@@ -209,7 +172,7 @@ enum WorkspaceRaceSmokeTests: SmokeSuite {
     /// come from them.
     @MainActor private static func heldHistory() async throws {
         let fixture = try await heldFixture("held-history", names: ["A", "B", "C"])
-        defer { close(fixture.controller, store: fixture.store); try? FileManager.default.removeItem(at: fixture.root) }
+        defer { fixture.workspace.remove() }
         let pane = fixture.controller.browser
         let (a, b, c) = (fixture.folders[0], fixture.folders[1], fixture.folders[2])
         let target = b.appendingPathComponent("f100.txt")
@@ -238,7 +201,7 @@ enum WorkspaceRaceSmokeTests: SmokeSuite {
 
         // Going up leaves a selection to make in the parent. Going back before
         // the parent is listed must not make it here instead.
-        let parent = fixture.provider.hold(fixture.root)
+        let parent = fixture.provider.hold(fixture.workspace.root)
         defer { parent.release() }
         pane.goUp()
         try await requireEventually("the listing of the parent is held") { parent.arrived }
@@ -254,7 +217,7 @@ enum WorkspaceRaceSmokeTests: SmokeSuite {
     /// 0.15 s. That refresh must not take the place of the listing's own completion.
     @MainActor private static func heldRefresh(mode: ViewMode) async throws {
         let fixture = try await heldFixture("held-refresh", names: ["A", "B"], mode: mode)
-        defer { close(fixture.controller, store: fixture.store); try? FileManager.default.removeItem(at: fixture.root) }
+        defer { fixture.workspace.remove() }
         let pane = fixture.controller.browser
         let b = fixture.folders[1]
         func selected() -> [String] { paths(pane.fileView.selectedItems.map(\.url)) }
@@ -293,12 +256,12 @@ enum WorkspaceRaceSmokeTests: SmokeSuite {
         try await Task.sleep(nanoseconds: 300_000_000)
         // Longer than the rename waits after a listing.
         await timersFired(within: 0.35)
-        try require("\(mode): the new folder's name waits for its listing", pane.hasPendingRename)
+        try require("\(mode): the new folder's name waits for its listing", pane.newItemRenamer.isPending)
         reload.release()
         try await requireEventually("\(mode): New Folder selects its folder although a refresh came first", timeout: 3,
                                     detail: { "\(selected())" }) { selected() == paths([created]) }
-        try require("\(mode): and its name opens after that listing", pane.hasPendingRename || pane.fileView.isRenaming)
-        pane.cancelPendingRename()
+        try require("\(mode): and its name opens after that listing", pane.newItemRenamer.isPending || pane.fileView.isRenaming)
+        pane.newItemRenamer.cancel()
         pane.fileView.endRename(commit: false)
 
         // Renames made while a refresh lists: that listing may show either set
@@ -311,8 +274,7 @@ enum WorkspaceRaceSmokeTests: SmokeSuite {
         defer { refresh.release() }
         pane.refreshPreservingSelection()
         try await requireEventually("\(mode): the refresh is held") { refresh.arrived }
-        let pairs = try FileOperations.renameBatch([.init(url: names[0], newName: "f004.txt"), .init(url: names[1], newName: "f500.txt")])
-        DirectoryChanges.postRenames(pairs)
+        try renameElsewhere([.init(url: names[0], newName: "f004.txt"), .init(url: names[1], newName: "f500.txt")])
         refresh.release()
         try await requireEventually("\(mode): the renamed files are listed") { pane.model.items.contains { $0.name == "f500.txt" } }
         try await Task.sleep(nanoseconds: 400_000_000)
@@ -337,6 +299,12 @@ enum WorkspaceRaceSmokeTests: SmokeSuite {
         try await requireEventually("\(name): the last listing arrives") { pane.model.generation > generation }
     }
 
+    /// Renames items and announces it, as another pane would.
+    @MainActor private static func renameElsewhere(_ requests: [FileOperations.RenameRequest]) throws {
+        let change = FileChange.renamed(try FileOperations.renameBatch(requests))
+        DirectoryChanges.post(change.directories, renames: change.renames)
+    }
+
     /// Late FSEvents of the step before would be counted among the listings held next.
     @MainActor private static func quiet(_ pane: BrowserViewController) async throws {
         var generation = pane.model.generation, since = Date()
@@ -350,11 +318,10 @@ enum WorkspaceRaceSmokeTests: SmokeSuite {
     /// takes the place of its own listing, unless the user selects something else.
     @MainActor private static func heldOperations(mode: ViewMode) async throws {
         let fixture = try await heldFixture("held-operations", names: ["A"], mode: mode)
-        TrashLocation.userTrashOverride = fixture.root.appendingPathComponent("Trash")
+        TrashLocation.userTrashOverride = fixture.workspace.root.appendingPathComponent("Trash")
         defer {
             TrashLocation.userTrashOverride = nil
-            close(fixture.controller, store: fixture.store)
-            try? FileManager.default.removeItem(at: fixture.root)
+            fixture.workspace.remove()
         }
         let pane = fixture.controller.browser, a = fixture.folders[0]
         guard let undo = fixture.controller.window?.undoManager else { throw SmokeFailure("\(checkPrefix)the window has an undo manager") }
@@ -379,8 +346,7 @@ enum WorkspaceRaceSmokeTests: SmokeSuite {
         try require("\(mode): Duplicate selects the copy although a refresh came first", selected() == [copy], "\(selected())")
 
         // From the far end of the folder, so the result has to be scrolled to.
-        let source = fixture.root.appendingPathComponent("a-first.txt")
-        try Data().write(to: source)
+        let source = try fixture.workspace.file("a-first.txt")
         try select("f199.txt")
         let far = pane.scrollPosition
         let pasted = try await made(by: "Paste") { pane.dropFiles([source], to: a, op: .copy) }
@@ -390,10 +356,10 @@ enum WorkspaceRaceSmokeTests: SmokeSuite {
                     "\(pane.scrollPosition), from \(far)")
 
         try select("f020.txt")
-        let archive = try await made(by: "Compress") { pane.compressSelection(nil) }
+        let archive = try await made(by: "Compress") { FileCommand.compress.run(in: pane) }
         try require("\(mode): Compress selects the archive although a refresh came first", selected() == [archive], "\(selected())")
         try select(archive)
-        let extracted = try await made(by: "Extract") { pane.extractSelection(nil) }
+        let extracted = try await made(by: "Extract") { FileCommand.extract.run(in: pane) }
         try require("\(mode): Extract selects the result although a refresh came first", selected() == [extracted], "\(selected())")
 
         try select("f010.txt")
@@ -420,20 +386,20 @@ enum WorkspaceRaceSmokeTests: SmokeSuite {
             pane.fileView.select(names: ["f003.txt"])
         }
         try require("\(mode): a selection made meanwhile replaces the new folder", selected() == ["f003.txt"], "\(selected())")
-        try await requireEventually("\(mode): and its name does not open", timeout: 5) { !pane.hasPendingRename }
+        try await requireEventually("\(mode): and its name does not open", timeout: 5) { !pane.newItemRenamer.isPending }
         try require("\(mode): nor is anything else renamed", !pane.fileView.isRenaming && selected() == ["f003.txt"], "\(selected())")
         var created: URL?
         try await held("\(mode): New Folder removed at once", listings: 2, of: a, in: fixture, start: { created = pane.newFolder() }) { _ in
             if let created { try FileManager.default.removeItem(at: created) }
         }
-        try require("\(mode): a listing without the new folder ends the wait for its name", !pane.hasPendingRename)
+        try require("\(mode): a listing without the new folder ends the wait for its name", !pane.newItemRenamer.isPending)
 
         // Another pane renames the selected file, and a second change follows
         // before the first refresh is through.
         guard let file = pane.model.items.first(where: { $0.name == "f030.txt" })?.url else { throw SmokeFailure("\(checkPrefix)f030.txt is listed") }
         pane.fileView.select(urls: [file])
         try await held("\(mode): a rename elsewhere", listings: 1, of: a, in: fixture, start: {
-            DirectoryChanges.postRenames(try FileOperations.renameBatch([.init(url: file, newName: "f530.txt")]))
+            try renameElsewhere([.init(url: file, newName: "f530.txt")])
         }) { gate in
             DirectoryChanges.post([a])
             try await requireEventually("\(mode): a second refresh takes the first one's place") { gate.arrivals >= 2 }
@@ -450,8 +416,7 @@ enum WorkspaceRaceSmokeTests: SmokeSuite {
         defer { stale.release() }
         pane.refreshPreservingSelection()
         try await requireEventually("\(mode): a stale listing is held") { stale.arrived }
-        DirectoryChanges.postRenames(try FileOperations.renameBatch([.init(url: chain[0], newName: "f061.txt"),
-                                                                      .init(url: chain[1], newName: "f561.txt")]))
+        try renameElsewhere([.init(url: chain[0], newName: "f061.txt"), .init(url: chain[1], newName: "f561.txt")])
         let generation = pane.model.generation
         stale.release()
         try await requireEventually("\(mode): a listing arrives after the renames") { pane.model.generation > generation }
@@ -462,7 +427,7 @@ enum WorkspaceRaceSmokeTests: SmokeSuite {
         }
 
         // A listing that failed has shown nothing.
-        let aside = fixture.root.appendingPathComponent("Aside")
+        let aside = fixture.workspace.root.appendingPathComponent("Aside")
         try await held("\(mode): a listing that fails", listings: 1, of: a, in: fixture,
                        start: { pane.reloadSelectingURLs([a.appendingPathComponent("f040.txt")]) }) { _ in
             try FileManager.default.moveItem(at: a, to: aside)
@@ -478,7 +443,7 @@ enum WorkspaceRaceSmokeTests: SmokeSuite {
     /// when it was asked for.
     @MainActor private static func heldBrowsing(mode: ViewMode) async throws {
         let fixture = try await heldFixture("held-browsing", names: ["A"], mode: mode)
-        defer { close(fixture.controller, store: fixture.store); try? FileManager.default.removeItem(at: fixture.root) }
+        defer { fixture.workspace.remove() }
         let pane = fixture.controller.browser, a = fixture.folders[0]
         func selected() -> [String] { pane.fileView.selectedItems.map(\.name) }
         func scroll(to y: Double) {
@@ -514,9 +479,8 @@ enum WorkspaceRaceSmokeTests: SmokeSuite {
         guard mode == .columns else { return }
         // A change in the chain leaves every open column where it is.
         pane.nameFilter = ""
-        let sub = a.appendingPathComponent("Sub")
-        try FileManager.default.createDirectory(at: sub, withIntermediateDirectories: false)
-        for index in 0..<200 { try Data().write(to: sub.appendingPathComponent("s\(index).txt")) }
+        let sub = try fixture.workspace.folder("A/Sub")
+        for index in 0..<200 { try fixture.workspace.file("A/Sub/s\(index).txt") }
         try await requireEventually("columns: the subfolder is listed") { pane.model.node(for: sub) != nil }
         try await quiet(pane)
         pane.fileView.select(urls: [sub])
@@ -524,7 +488,7 @@ enum WorkspaceRaceSmokeTests: SmokeSuite {
         scroll(to: 700)
         let chain = pane.scrollPosition
         try require("columns: two columns are scrolled", chain.columns.count == 2 && chain.columns.values.allSatisfy { $0 > 500 }, "\(chain)")
-        try Data().write(to: sub.appendingPathComponent("z.txt"))
+        try fixture.workspace.file("A/Sub/z.txt")
         try await requireEventually("columns: a file added to the open subfolder appears") {
             pane.model.node(for: sub)?.children.contains { $0.item.name == "z.txt" } == true
         }

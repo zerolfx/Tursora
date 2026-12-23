@@ -1,8 +1,8 @@
 import AppKit
 
-/// Owns the tabs of one window: a strip and one
-/// TabPage per tab (each with one or two panes). Closed tabs are kept whole
-/// so ⌘⇧T brings them back with their history and split intact.
+/// Owns the tabs of one window: a strip and one TabPage per tab (each with one
+/// or two panes). Closed tabs are kept whole so ⌘⇧T brings them back with their
+/// history and split intact.
 final class TabsController: NSViewController {
 
     let viewPropertiesStore: DirectoryViewPropertiesStore
@@ -58,7 +58,7 @@ final class TabsController: NSViewController {
             guard let self else { return [] }
             if let index, self.pages.indices.contains(index), let dest = self.pages[index].active.currentURL {
                 guard self.pages[index].active.canModifyCurrentLocation else { return [] }
-                return FileOperations.dropOperation(for: urls, into: dest, sourceMask: mask)
+                return DragAndDrop.dropOperation(for: urls, into: dest, sourceMask: mask)
             }
             // Empty strip space: folders open as new tabs.
             return urls.allSatisfy { self.directoryForTabDrop($0) != nil } ? .generic : []
@@ -77,19 +77,11 @@ final class TabsController: NSViewController {
 
     override func loadView() {
         view = NSView()
-        let stack = NSStackView(views: [tabBar, container])
-        stack.orientation = .vertical
-        stack.spacing = 0
-        stack.alignment = .leading
+        let stack = NSStackView.column([tabBar, container], spacing: 0)
         stack.distribution = .fill
+        stack.stretch([tabBar, container])
         view.pinToEdges(stack)
-        NSLayoutConstraint.activate([
-            tabBar.heightAnchor.constraint(equalToConstant: TabBarView.height),
-        ])
-        for row in [tabBar, container] {
-            row.leadingAnchor.constraint(equalTo: stack.leadingAnchor).isActive = true
-            row.trailingAnchor.constraint(equalTo: stack.trailingAnchor).isActive = true
-        }
+        tabBar.heightAnchor.constraint(equalToConstant: TabBarView.height).isActive = true
         container.setContentHuggingPriority(.defaultLow, for: .vertical)
         for p in pages { attach(p) }
         container.pinToEdges(splitDropOverlay)
@@ -106,9 +98,7 @@ final class TabsController: NSViewController {
         guard !restorable.isEmpty else { return }
         for page in pages + closedTabs {
             page.panes.forEach {
-                $0.addressBar.endEditing(returnFocus: false)
-                $0.suspendPendingNavigation()
-                $0.searchPanel.cancelPendingSearch()
+                $0.leaveWindow()
                 $0.searchSession.cancel()
             }
         }
@@ -139,18 +129,11 @@ final class TabsController: NSViewController {
     @discardableResult
     func closeTab(at index: Int) -> Bool {
         guard pages.count > 1, pages.indices.contains(index) else { return false }
-        // Detaching the page would commit a name being typed when the page is
-        // already out of `pages`. Commit it while indices and window are valid.
-        pages[index].panes.forEach { $0.fileView.endRename(commit: true) }
+        pages[index].panes.forEach { $0.leaveWindow() }
         let previous = currentPage
         let page = pages.remove(at: index)
-        page.panes.forEach { $0.addressBar.endEditing(returnFocus: false) }
         detach(page)
         closedTabs.append(page)
-        page.panes.forEach {
-            $0.suspendPendingNavigation()
-            $0.searchPanel.cancelPendingSearch()
-        }
         if closedTabs.count > maxClosedTabs { closedTabs.removeFirst() }
         // Closing a background page must not change the current page. When
         // closing the current one, prefer its right neighbour, then its left.
@@ -174,11 +157,6 @@ final class TabsController: NSViewController {
         return reopenClosedTab(page)
     }
 
-    @objc func reopenSelectedClosedTab(_ sender: NSMenuItem) {
-        guard let page = sender.representedObject as? TabPage else { return }
-        reopenClosedTab(page)
-    }
-
     @discardableResult
     func reopenClosedTab(_ page: TabPage) -> Bool {
         // Menus retain the identity they showed. Closing or reopening another
@@ -188,7 +166,7 @@ final class TabsController: NSViewController {
         pages.append(page)
         if isViewLoaded { attach(page) }
         selectTab(at: pages.count - 1)
-        page.panes.forEach { $0.resumePendingNavigation() }
+        page.panes.forEach { $0.resume() }
         for pane in page.panes where pane.searchPanel.isShowingOptions {
             if pane.searchPanel.currentRequest != pane.searchSession.request {
                 pane.searchPanel.scheduleSearch()
@@ -246,13 +224,15 @@ final class TabsController: NSViewController {
     }
 
     private func directoryForTabDrop(_ url: URL) -> URL? {
-        let logical = ArchiveWorkspace.shared.logicalURL(for: url)
-        return PathCompleter.resolveDirectory(logical.path, cwd: provider.homeURL, home: provider.homeURL)
+        PathCompleter.resolveDirectory(url.path, cwd: provider.homeURL, home: provider.homeURL)
     }
 
     // MARK: - Split view
 
     var isSplit: Bool { currentPage.isSplit }
+    var splitActionTitle: String {
+        isSplit ? (currentPage.activeSide == .left ? "Close Left Pane" : "Close Right Pane") : "Split View"
+    }
 
     /// Dolphin's toggle: open a second pane, or close the *active* one.
     func toggleSplit() {
@@ -364,36 +344,5 @@ final class TabsController: NSViewController {
         tabBar.reload(titles: titles, selected: currentIndex, toolTips: pages.map(\.tabToolTip))
         onTabsChanged?()
         onWorkspaceSessionChanged?()
-    }
-}
-
-/// Translucent accent block over the half of the content area a dragged tab
-/// would split into.
-final class SplitDropOverlay: NSView {
-    private(set) var side: PaneSide?
-
-    override init(frame: NSRect) {
-        super.init(frame: frame)
-        wantsLayer = true
-        isHidden = true
-    }
-    required init?(coder: NSCoder) { fatalError() }
-
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }    // never intercept the mouse
-
-    func show(_ side: PaneSide?) {
-        self.side = side
-        isHidden = side == nil
-        needsDisplay = true
-    }
-
-    override func draw(_ dirtyRect: NSRect) {
-        guard let side else { return }
-        let half = NSRect(x: side == .left ? 0 : bounds.midX, y: 0, width: bounds.width / 2, height: bounds.height)
-        NSColor.controlAccentColor.withAlphaComponent(0.18).setFill()
-        NSBezierPath(roundedRect: half.insetBy(dx: 6, dy: 6), xRadius: 8, yRadius: 8).fill()
-        NSColor.controlAccentColor.withAlphaComponent(0.6).setStroke()
-        let p = NSBezierPath(roundedRect: half.insetBy(dx: 6, dy: 6), xRadius: 8, yRadius: 8)
-        p.lineWidth = 2; p.stroke()
     }
 }

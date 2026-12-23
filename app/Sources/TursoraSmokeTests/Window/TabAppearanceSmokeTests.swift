@@ -3,9 +3,10 @@ import AppKit
 
 /// Checks readable geometry, overflow routing, and adaptive tab rendering.
 enum TabAppearanceSmokeTests: SmokeSuite {
+    static let name = "Tab appearance"
     static let checkPrefix = "tab appearance: "
-    static func run() {
-        print("== tab layout and appearance ==")
+
+    @MainActor static func run() async throws {
         geometry()
         softWidthCap()
         let bar = TabBarView(frame: NSRect(x: 0, y: 0, width: 720, height: TabBarView.height))
@@ -17,59 +18,67 @@ enum TabAppearanceSmokeTests: SmokeSuite {
         bar.reload(titles: titles, selected: 1, toolTips: ["/Design\n/Delivery", "/Long", "/Research"])
         bar.layoutSubtreeIfNeeded()
         for index in titles.indices {
-            let frame = bar.tabFrameForTesting(index)
-            let label = bar.titleFrameForTesting(index)
-            let close = bar.closeFrameForTesting(index)
+            let frame = bar.frame(of: bar.items[index])
+            let label = bar.frame(of: bar.items[index].label)
+            let close = bar.frame(of: bar.items[index].closeButton)
             check("title \(index) reserves symmetrical space", abs(label.midX - frame.midX) < 1)
             check("close \(index) has usable target", close.width >= 20 && close.height >= 20)
             check("hit test \(index)", bar.tabIndex(at: NSPoint(x: frame.midX, y: frame.midY)) == index)
         }
-        let titleBeforeHover = bar.titleFrameForTesting(0)
-        bar.setHoveredTabForTesting(0)
-        check("hover reveals close without moving title", bar.isCloseVisibleForTesting(0) && bar.titleFrameForTesting(0) == titleBeforeHover)
-        bar.setHoveredTabForTesting(nil)
-        check("leaving a background tab hides close", !bar.isCloseVisibleForTesting(0))
+        let titleBeforeHover = bar.frame(of: bar.items[0].label)
+        bar.items[0].hovered = true
+        check("hover reveals close without moving title", bar.items[0].closeButton.isHidden == false && bar.frame(of: bar.items[0].label) == titleBeforeHover)
+        bar.items[0].hovered = false
+        check("leaving a background tab hides close", bar.items[0].closeButton.isHidden == true)
         check("full split tooltip retained", bar.toolTips[0] == "/Design\n/Delivery")
 
         let many = (0..<20).map { "Folder \($0)" }
-        bar.frame.size.width = 400
-        bar.reload(titles: many, selected: 19)
-        bar.layoutSubtreeIfNeeded()
-        let layout = bar.layoutForTesting
-        let selected = bar.tabFrameForTesting(19)
-        check("overflow reveals last selected tab", layout.isOverflowing && layout.viewportFrame.contains(selected))
-        check("scrolled selection hit test uses viewport coordinates", bar.tabIndex(at: NSPoint(x: selected.midX, y: selected.midY)) == 19)
-        check("add button cannot resolve to an offscreen tab", bar.tabIndex(at: NSPoint(x: layout.addButtonFrame.midX, y: layout.addButtonFrame.midY)) == nil)
-        let menu = bar.overflowMenuForTesting()
-        check("overflow menu includes every title", menu.items.map(\.title) == many)
-        check("overflow menu marks current page", menu.items.enumerated().filter { $0.element.state == .on }.map(\.offset) == [19])
-        var chosen: Int?
-        bar.onSelect = { chosen = $0 }
-        let menuItem = menu.items[2]
-        if let action = menuItem.action { NSApp.sendAction(action, to: menuItem.target, from: menuItem) }
-        check("overflow menu routes clicked tab", chosen == 2)
-        bar.reload(titles: many, selected: 0)
-        bar.layoutSubtreeIfNeeded()
-        check("switching back reveals first page", bar.layoutForTesting.viewportFrame.contains(bar.tabFrameForTesting(0)))
-        bar.scrollForTesting(to: 500)
-        let offset = bar.scrollOffsetForTesting
-        bar.reload(titles: many, selected: 0)
-        bar.layoutSubtreeIfNeeded()
-        check("unrelated reload preserves user scroll", abs(bar.scrollOffsetForTesting - offset) < 1)
-        chosen = nil
-        if let action = menuItem.action { NSApp.sendAction(action, to: menuItem.target, from: menuItem) }
-        check("stale overflow menu never selects another page", chosen == nil)
-        let currentItem = bar.overflowMenuForTesting().items[0]
-        if let action = currentItem.action { NSApp.sendAction(action, to: currentItem.target, from: currentItem) }
-        bar.layoutSubtreeIfNeeded()
-        check("choosing current tab reveals it after manual scrolling", bar.layoutForTesting.viewportFrame.contains(bar.tabFrameForTesting(0)))
-        splitTitleDivider(bar, window: window)
+        overflow(bar, titles: many)
+        splitTitleDivider(bar)
         mouseInteractions(bar, window: window, titles: many)
         bar.reload(titles: titles, selected: 1)
         bar.frame.size.width = 720
         bar.layoutSubtreeIfNeeded()
-        check("closing overflow restores visible geometry", !bar.layoutForTesting.isOverflowing && abs(bar.scrollOffsetForTesting) < 1)
+        check("closing overflow restores visible geometry", !bar.geometry.isOverflowing && abs(bar.scrollOffset) < 1)
+        palettes(bar, window: window)
+    }
 
+    private static func overflow(_ bar: TabBarView, titles many: [String]) {
+        bar.frame.size.width = 400
+        bar.reload(titles: many, selected: 19)
+        bar.layoutSubtreeIfNeeded()
+        let layout = bar.geometry
+        let selected = bar.frame(of: bar.items[19])
+        check("overflow reveals last selected tab", layout.isOverflowing && layout.viewportFrame.contains(selected))
+        check("scrolled selection hit test uses viewport coordinates", bar.tabIndex(at: NSPoint(x: selected.midX, y: selected.midY)) == 19)
+        check("add button cannot resolve to an offscreen tab", bar.tabIndex(at: NSPoint(x: layout.addButtonFrame.midX, y: layout.addButtonFrame.midY)) == nil)
+        let menu = bar.overflowMenu()
+        check("overflow menu includes every title", menu.items.map(\.title) == many)
+        check("overflow menu marks current page", menu.items.indices.filter { menu.items[$0].state == .on } == [19])
+        var chosen: Int?
+        bar.onSelect = { chosen = $0 }
+        func choose(_ item: NSMenuItem) {
+            if let action = item.action { NSApp.sendAction(action, to: item.target, from: item) }
+        }
+        choose(menu.items[2])
+        check("overflow menu routes clicked tab", chosen == 2)
+        bar.reload(titles: many, selected: 0)
+        bar.layoutSubtreeIfNeeded()
+        check("switching back reveals first page", bar.geometry.viewportFrame.contains(bar.frame(of: bar.items[0])))
+        bar.scroll(to: 500)
+        let offset = bar.scrollOffset
+        bar.reload(titles: many, selected: 0)
+        bar.layoutSubtreeIfNeeded()
+        check("unrelated reload preserves user scroll", abs(bar.scrollOffset - offset) < 1)
+        chosen = nil
+        choose(menu.items[2])
+        check("stale overflow menu never selects another page", chosen == nil)
+        choose(bar.overflowMenu().items[0])
+        bar.layoutSubtreeIfNeeded()
+        check("choosing current tab reveals it after manual scrolling", bar.geometry.viewportFrame.contains(bar.frame(of: bar.items[0])))
+    }
+
+    private static func palettes(_ bar: TabBarView, window: NSWindow) {
         var fills: [CGFloat] = []
         for appearanceName: NSAppearance.Name in [.aqua, .darkAqua, .accessibilityHighContrastAqua, .accessibilityHighContrastDarkAqua, .aqua] {
             let appearance = NSAppearance(named: appearanceName)!
@@ -77,28 +86,29 @@ enum TabAppearanceSmokeTests: SmokeSuite {
             bar.needsDisplay = true
             bar.displayIfNeeded()
             for active in [true, false] {
-                let colors = bar.resolvedColorsForTesting(appearance: appearance, active: active)
-                check("\(appearanceName.rawValue) active=\(active) selected text is readable", contrast(colors.text, colors.selected) >= 4.5)
-                check("\(appearanceName.rawValue) active=\(active) inactive text is readable", contrast(colors.secondaryText, colors.rail) >= 3)
-                check("\(appearanceName.rawValue) active=\(active) selection has a distinct surface", abs(luminance(colors.selected) - luminance(colors.rail)) > 0.015)
+                let colors = TabStripColors(appearance: appearance, active: active)
+                check("\(appearanceName.rawValue) active=\(active) selected text is readable", contrast(colors.selectedText, colors.selectedFill) >= 4.5)
+                check("\(appearanceName.rawValue) active=\(active) inactive text is readable", contrast(colors.inactiveText, colors.rail) >= 3)
+                check("\(appearanceName.rawValue) active=\(active) selection has a distinct surface", abs(luminance(colors.selectedFill) - luminance(colors.rail)) > 0.015)
             }
-            let color = bar.resolvedColorsForTesting(appearance: appearance, active: true).background
+            let color = TabStripColors(appearance: appearance, active: true).background
             fills.append(luminance(color))
-            if let bitmap = bar.bitmapImageRepForCachingDisplay(in: bar.bounds) {
-                bar.cacheDisplay(in: bar.bounds, to: bitmap)
-                check("\(appearanceName.rawValue) produces rendered content", bitmap.pixelsWide > 0 && bitmap.pixelsHigh > 0)
-                let sampled = bitmap.colorAt(x: 1, y: bitmap.pixelsHigh / 2)!
-                // The cached bitmap can come back tagged NSCalibratedRGB (generic, gamma 1.8)
-                // rather than sRGB while its pixel values are still the sRGB components the
-                // view filled with: 236/255 for windowBackgroundColor on an M4 under macOS 26.
-                // Converting that tag through sRGB shifts the luminance by ~0.03, past the
-                // tolerance, so compare the components as drawn.
-                let edge = NSColor(srgbRed: sampled.redComponent, green: sampled.greenComponent, blue: sampled.blueComponent, alpha: 1)
-                check("\(appearanceName.rawValue) redraws the actual strip background", abs(luminance(edge) - luminance(color)) < 0.025,
-                      "edge=\(luminance(edge)) expected=\(luminance(color)) pixel=\(sampled)")
-            } else { check("\(appearanceName.rawValue) produces a bitmap", false) }
-            let actualLabel = bar.actualRenderedTitleColorForTesting(1)!
-            let expectedLabel = bar.resolvedColorsForTesting(appearance: appearance, active: window.isKeyWindow).text
+            guard let bitmap = bar.bitmapImageRepForCachingDisplay(in: bar.bounds) else {
+                fail("\(appearanceName.rawValue) produces a bitmap")
+            }
+            bar.cacheDisplay(in: bar.bounds, to: bitmap)
+            check("\(appearanceName.rawValue) produces rendered content", bitmap.pixelsWide > 0 && bitmap.pixelsHigh > 0)
+            let sampled = bitmap.colorAt(x: 1, y: bitmap.pixelsHigh / 2)!
+            // The cached bitmap can come back tagged NSCalibratedRGB (generic, gamma 1.8)
+            // rather than sRGB while its pixel values are still the sRGB components the
+            // view filled with: 236/255 for windowBackgroundColor on an M4 under macOS 26.
+            // Converting that tag through sRGB shifts the luminance by ~0.03, past the
+            // tolerance, so compare the components as drawn.
+            let edge = NSColor(srgbRed: sampled.redComponent, green: sampled.greenComponent, blue: sampled.blueComponent, alpha: 1)
+            check("\(appearanceName.rawValue) redraws the actual strip background", abs(luminance(edge) - luminance(color)) < 0.025,
+                  "edge=\(luminance(edge)) expected=\(luminance(color)) pixel=\(sampled)")
+            let actualLabel = bar.items[1].label.textColor!
+            let expectedLabel = TabStripColors(appearance: appearance, active: window.isKeyWindow).selectedText
             check("\(appearanceName.rawValue) refreshes the existing label", abs(luminance(actualLabel) - luminance(expectedLabel)) < 0.001)
         }
         check("light and dark produce different surfaces", fills[0] - fills[1] > 0.4)
@@ -108,11 +118,11 @@ enum TabAppearanceSmokeTests: SmokeSuite {
     private static func mouseInteractions(_ bar: TabBarView, window: NSWindow, titles: [String]) {
         bar.reload(titles: titles, selected: 19)
         bar.layoutSubtreeIfNeeded()
-        let frame = bar.tabFrameForTesting(18)
+        let frame = bar.frame(of: bar.items[18])
         let start = NSPoint(x: frame.midX, y: frame.midY)
         var target = bar.hitTest(start)
         while let view = target, view !== bar, view.accessibilityRole() != .radioButton { target = view.superview }
-        guard let target, target !== bar else { check("scrolled tab has an actionable hit target", false); return }
+        guard let target, target !== bar else { fail("scrolled tab has an actionable hit target") }
         func event(_ type: NSEvent.EventType, _ point: NSPoint) -> NSEvent {
             NSEvent.mouseEvent(with: type, location: bar.convert(point, to: nil), modifierFlags: [], timestamp: 0,
                                windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
@@ -132,7 +142,7 @@ enum TabAppearanceSmokeTests: SmokeSuite {
         check("ordinary tab click still selects on release", selected == 18)
         selected = nil
         target.mouseDown(with: event(.leftMouseDown, start))
-        let to = NSPoint(x: start.x - bar.tabWidth, y: start.y)
+        let to = NSPoint(x: start.x - bar.geometry.tabWidth, y: start.y)
         target.mouseDragged(with: event(.leftMouseDragged, to))
         target.mouseUp(with: event(.leftMouseUp, to))
         check("reorder after scroll reports model indices", moved?.0 == 18 && moved?.1 == 17 && selected == nil)
@@ -185,19 +195,19 @@ enum TabAppearanceSmokeTests: SmokeSuite {
 
     /// A split name is divided by a drawn rule that runs the height of the tab,
     /// not by a "|" character sitting on the text baseline (D78).
-    private static func splitTitleDivider(_ bar: TabBarView, window: NSWindow) {
+    private static func splitTitleDivider(_ bar: TabBarView) {
         bar.frame.size.width = 720
         let split = TabTitle(left: "Design", right: "Delivery")
         bar.reload(titles: [split, TabTitle("Research")], selected: 0)
         bar.layoutSubtreeIfNeeded()
-        check("a plain tab draws no rule", bar.titleDividerFrameForTesting(1) == nil)
-        check("a plain tab has no trailing name", bar.trailingTitleFrameForTesting(1) == nil)
-        guard let rule = bar.titleDividerFrameForTesting(0),
-              let trailing = bar.trailingTitleFrameForTesting(0) else {
-            check("a split tab draws a rule between its two names", false, "no rule or trailing label")
-            return
+        check("a plain tab draws no rule", bar.items[1].dividerFrame == nil)
+        check("a plain tab has no trailing name", bar.items[1].trailingLabel.isHidden)
+        let item = bar.items[0]
+        guard let divider = item.dividerFrame, !item.trailingLabel.isHidden else {
+            fail("a split tab draws a rule between its two names", "no rule or trailing label")
         }
-        let leading = bar.titleFrameForTesting(0), tab = bar.tabFrameForTesting(0)
+        let leading = bar.frame(of: item.label), rule = bar.convert(divider, from: item)
+        let trailing = bar.frame(of: item.trailingLabel), tab = bar.frame(of: item)
         check("a split tab draws a rule between its two names",
               leading.maxX <= rule.minX + 0.01 && rule.maxX <= trailing.minX + 0.01,
               "\(leading) \(rule) \(trailing)")
@@ -221,34 +231,27 @@ enum TabAppearanceSmokeTests: SmokeSuite {
         bar.reload(titles: [split, TabTitle(left: "Notes", right: "Drafts")], selected: 0)
         bar.layoutSubtreeIfNeeded()
         check("both halves of a split name render in the same colour",
-              bar.actualRenderedTitleColorForTesting(0) == bar.trailingRenderedTitleColorForTesting(0)
-                  && bar.actualRenderedTitleColorForTesting(1) == bar.trailingRenderedTitleColorForTesting(1))
+              bar.items[0].label.textColor == bar.items[0].trailingLabel.textColor
+                  && bar.items[1].label.textColor == bar.items[1].trailingLabel.textColor)
         check("a background split tab dims both halves together, not one of them",
-              bar.actualRenderedTitleColorForTesting(1) != bar.actualRenderedTitleColorForTesting(0))
-        check("a background split tab still draws its rule", bar.titleDividerFrameForTesting(1) != nil)
+              bar.items[1].label.textColor != bar.items[0].label.textColor)
+        check("a background split tab still draws its rule", bar.items[1].dividerFrame != nil)
+        let colors = TabStripColors(appearance: NSAppearance(named: .aqua)!, active: true)
         check("the divider is quieter on a background tab than on the selected one",
-              bar.titleDividerColorsForTesting(appearance: NSAppearance(named: .aqua)!, active: true)
-                  .selected.alphaComponent
-                  > bar.titleDividerColorsForTesting(appearance: NSAppearance(named: .aqua)!, active: true)
-                      .inactive.alphaComponent)
+              colors.titleDivider.alphaComponent > colors.inactiveTitleDivider.alphaComponent)
 
         // Two long names share the room; a short one keeps all it needs.
         let wide = String(repeating: "Wide ", count: 20), narrow = "Doc"
         bar.reload(titles: [TabTitle(left: wide, right: wide)], selected: 0)
         bar.layoutSubtreeIfNeeded()
-        if let both = bar.trailingTitleFrameForTesting(0) {
-            check("two long names are truncated to the same width",
-                  abs(bar.titleFrameForTesting(0).width - both.width) < 1,
-                  "\(bar.titleFrameForTesting(0).width) \(both.width)")
-        } else { check("two long names are truncated to the same width", false, "no trailing label") }
+        let halves = [item.label, item.trailingLabel].map(\.frame.width)
+        check("two long names are truncated to the same width", abs(halves[0] - halves[1]) < 1, "\(halves)")
         bar.reload(titles: [TabTitle(left: narrow, right: wide)], selected: 0)
         bar.layoutSubtreeIfNeeded()
-        let short = bar.titleFrameForTesting(0)
+        let short = item.label.frame
         check("a short name is not truncated beside a long one",
-              short.width < bar.tabFrameForTesting(0).width / 3 && short.width > 0, "\(short.width)")
-        if let rest = bar.trailingTitleFrameForTesting(0) {
-            check("the long name takes the room the short one leaves", rest.width > short.width * 2)
-        } else { check("the long name takes the room the short one leaves", false, "no trailing label") }
+              short.width < item.frame.width / 3 && short.width > 0, "\(short.width)")
+        check("the long name takes the room the short one leaves", item.trailingLabel.frame.width > short.width * 2)
         // A name must render whole when the tab has room for it. NSTextField
         // insets its text inside its cell, so a label framed at the raw glyph
         // width truncates with an ellipsis even in a half-empty tab — the exact
@@ -256,11 +259,11 @@ enum TabAppearanceSmokeTests: SmokeSuite {
         bar.reload(titles: [TabTitle(left: "Documents", right: "Downloads")], selected: 0)
         bar.layoutSubtreeIfNeeded()
         check("neither half of a split name is truncated when the tab has room",
-              bar.isTitleFullyShownForTesting(0) == true && bar.isTrailingTitleFullyShownForTesting(0) == true,
-              "tab=\(bar.tabWidth) leading=\(bar.titleFrameForTesting(0).width) trailing=\(String(describing: bar.trailingTitleFrameForTesting(0)?.width))")
+              isFullyShown(item.label) && isFullyShown(item.trailingLabel),
+              "tab=\(bar.geometry.tabWidth) leading=\(item.label.frame.width) trailing=\(item.trailingLabel.frame.width)")
         bar.reload(titles: [TabTitle("Documents")], selected: 0)
         bar.layoutSubtreeIfNeeded()
-        check("a plain name is not truncated either", bar.isTitleFullyShownForTesting(0) == true)
+        check("a plain name is not truncated either", isFullyShown(item.label))
 
         // The strip must do its own measuring. Every check above this point
         // survives `naturalTabWidth` returning 0, because a fair share binds
@@ -269,10 +272,10 @@ enum TabAppearanceSmokeTests: SmokeSuite {
         bar.reload(titles: [TabTitle("Doc")], selected: 0)
         bar.layoutSubtreeIfNeeded()
         check("a short title settles a lone tab at the preferred width",
-              bar.tabWidth == TabStripLayout.preferredTabWidth, "\(bar.tabWidth)")
+              bar.geometry.tabWidth == TabStripLayout.preferredTabWidth, "\(bar.geometry.tabWidth)")
         bar.reload(titles: [TabTitle(left: wide, right: wide)], selected: 0)
         bar.layoutSubtreeIfNeeded()
-        let measured = bar.tabWidth
+        let measured = bar.geometry.tabWidth
         check("the strip measures a long title and grows the tab past the preferred width",
               measured > TabStripLayout.preferredTabWidth && measured <= TabStripLayout.maximumTabWidth,
               "\(measured)")
@@ -280,12 +283,11 @@ enum TabAppearanceSmokeTests: SmokeSuite {
         let pair = ("Quarterly Planning", "Delivery Review")
         bar.reload(titles: [TabTitle(left: pair.0, right: pair.1)], selected: 0)
         bar.layoutSubtreeIfNeeded()
-        let splitWidth = bar.tabWidth
+        let splitWidth = bar.geometry.tabWidth
         bar.reload(titles: [TabTitle(pair.0)], selected: 0)
         bar.layoutSubtreeIfNeeded()
-        check("a split tab is wider than the same tab unsplit", splitWidth > bar.tabWidth,
-              "split=\(splitWidth) plain=\(bar.tabWidth)")
-        _ = window
+        check("a split tab is wider than the same tab unsplit", splitWidth > bar.geometry.tabWidth,
+              "split=\(splitWidth) plain=\(bar.geometry.tabWidth)")
     }
 
     private static func geometry() {
@@ -321,6 +323,13 @@ enum TabAppearanceSmokeTests: SmokeSuite {
         overflowChecks.finish()
     }
 
+    /// Whether the label renders its whole string. Asks the cell, which is the
+    /// only authority on where AppKit actually clips: it offers an expansion
+    /// frame exactly when it judges its own text clipped.
+    private static func isFullyShown(_ field: NSTextField) -> Bool {
+        field.cell!.expansionFrame(withFrame: field.bounds, in: field).isEmpty
+    }
+
     private static func luminance(_ color: NSColor) -> CGFloat {
         guard let c = color.usingColorSpace(.sRGB) else { return -1 }
         func linear(_ v: CGFloat) -> CGFloat { v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4) }
@@ -335,5 +344,18 @@ enum TabAppearanceSmokeTests: SmokeSuite {
                                blue: foreground.blueComponent * alpha + background.blueComponent * (1 - alpha), alpha: 1)
         let x = luminance(rendered), y = luminance(background)
         return (max(x, y) + 0.05) / (min(x, y) + 0.05)
+    }
+}
+
+extension TabBarView {
+    /// Where a tab, or a part of one, is in the strip's own coordinates.
+    func frame(of part: NSView) -> NSRect { convert(part.bounds, from: part) }
+}
+
+private extension TabBarView {
+    var scrollOffset: CGFloat { items[0].enclosingScrollView!.contentView.bounds.minX }
+    func reload(titles: [TabTitle], selected: Int) { reload(titles: titles, selected: selected, toolTips: titles.map(\.plain)) }
+    func reload(titles: [String], selected: Int, toolTips: [String]? = nil) {
+        reload(titles: titles.map { TabTitle($0) }, selected: selected, toolTips: toolTips ?? titles)
     }
 }

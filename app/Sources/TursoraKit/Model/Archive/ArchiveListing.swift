@@ -17,36 +17,6 @@ struct ArchiveEntrySummary: Equatable {
     var countsTowardBytes: Bool { kind == .file }
 }
 
-/// Why a listing could not be produced. Extraction progress treats any failure
-/// as "no total" and carries on; browsing has to tell the user, so the reasons
-/// are distinct rather than an empty array.
-enum ArchiveListingError: LocalizedError {
-    /// The tool refused the archive. Carries its own message where it gave one.
-    case damaged(String?)
-    /// More entries than a listing is allowed to hold in memory at once.
-    case tooManyEntries(Int)
-
-    var errorDescription: String? {
-        switch self {
-        case .damaged(let detail):
-            return detail.flatMap { $0.isEmpty ? nil : $0 } ?? "This ZIP archive could not be read."
-        case .tooManyEntries(let limit):
-            return "This ZIP contains more than \(limit) items, which is too many to browse."
-        }
-    }
-}
-
-/// Reads an archive's table of contents without extracting it.
-///
-/// Deliberately not a ZIP parser. Extraction progress is only meaningful if the
-/// listing agrees with what the extractor will actually write, and the only
-/// source guaranteed to agree with bsdtar is bsdtar's own listing — including
-/// its `__MACOSX` AppleDouble folding, which `unzip -Z1` reports differently
-/// (D90). A future native reader for lazy ZIP browsing can adopt this protocol.
-protocol ArchiveListing {
-    func entries(of archive: URL) throws -> [ArchiveEntrySummary]
-}
-
 /// Parses `tar -tvf`'s long listing. Pure, so the shapes that matter — a
 /// symbolic link's ` -> target` suffix, a name containing spaces, a name
 /// containing non-ASCII — are all covered without running a process.
@@ -90,11 +60,16 @@ enum BSDTarListingParser {
     }
 }
 
-/// `tar -tvf`, run with the same hardening as the extraction itself: a pinned
-/// environment (LANG also fixes the date column count the parser depends on),
-/// no inherited stdin, and a passphrase so an encrypted archive fails instead
-/// of opening /dev/tty. Output goes to a regular file, never a pipe.
-struct BSDTarArchiveListing: ArchiveListing {
+/// Reads an archive's table of contents without extracting it: `tar -tvf`, run
+/// with the same hardening as the extraction itself, and with a passphrase so
+/// an encrypted archive fails instead of opening /dev/tty.
+///
+/// Deliberately not a ZIP parser. Extraction progress is only meaningful if the
+/// listing agrees with what the extractor will actually write, and the only
+/// source guaranteed to agree with bsdtar is bsdtar's own listing — including
+/// its `__MACOSX` AppleDouble folding, which `unzip -Z1` reports differently
+/// (D90).
+enum BSDTarArchiveListing {
     /// A listing only has to bound memory, not the archive. Measured at 75.6
     /// bytes per entry, so this is the honest limit rather than a byte count
     /// the caller cannot reason about. Matches `FolderSizes`' own entry limit.
@@ -103,39 +78,16 @@ struct BSDTarArchiveListing: ArchiveListing {
     /// never one String and a half-written last line is never half-parsed.
     static let readChunkBytes = 1 << 20
 
-    func entries(of archive: URL) throws -> [ArchiveEntrySummary] {
-        let workspace = FileManager.default.temporaryDirectory
-            .appendingPathComponent("tursora-listing-" + UUID().uuidString, isDirectory: true)
-        try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: false,
-                                                attributes: [.posixPermissions: 0o700])
-        defer { try? FileManager.default.removeItem(at: workspace) }
-        let output = workspace.appendingPathComponent("listing.txt")
-        FileManager.default.createFile(atPath: output.path, contents: nil)
-        let handle = try FileHandle(forWritingTo: output)
-        defer { try? handle.close() }
-        // The tool's own complaint is the only useful message for a damaged
-        // archive, so stderr goes to a regular file rather than to nowhere.
-        // A regular file cannot fill and deadlock waitUntilExit(); a pipe can.
-        let log = workspace.appendingPathComponent("tool-errors.txt")
-        FileManager.default.createFile(atPath: log.path, contents: nil)
-        let errors = try FileHandle(forWritingTo: log)
-        defer { try? errors.close() }
-
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
-        // --mac-metadata is rejected in -t mode; --passphrase is accepted.
-        process.arguments = ["-tvf", archive.path, "--passphrase", UUID().uuidString]
-        process.standardInput = FileHandle.nullDevice
-        // A regular file cannot fill a pipe and deadlock waitUntilExit().
-        process.standardOutput = handle
-        process.standardError = errors
-        process.environment = ["PATH": "/usr/bin:/bin", "LANG": "en_US.UTF-8"]
-        try process.run()
-        process.waitUntilExit()
-        guard process.terminationReason == .exit && process.terminationStatus == 0 else {
-            throw ArchiveListingError.damaged(Self.toolMessage(in: log))
+    static func entries(of archive: URL) throws -> [ArchiveEntrySummary] {
+        try FileOperations.withStagingDirectory(in: FileManager.default.temporaryDirectory, named: "tursora-listing-") { scratch in
+            let listing = scratch.appendingPathComponent("listing.txt"), log = scratch.appendingPathComponent("tool-errors.txt")
+            // --mac-metadata is rejected in -t mode; --passphrase is accepted.
+            let status = try ArchiveTool.run(ArchiveTool.bsdtar, ["-tvf", archive.path, "--passphrase", UUID().uuidString],
+                                             output: listing, log: log)
+            // The tool's own complaint is the only useful message for a damaged archive.
+            guard status == 0 else { throw ArchiveError.damaged(ArchiveTool.complaint(in: log, upTo: 4096)) }
+            return try parse(listing)
         }
-        return try Self.parse(output)
     }
 
     /// Parse complete lines out of the listing file a chunk at a time. Holding
@@ -151,7 +103,7 @@ struct BSDTarArchiveListing: ArchiveListing {
         var pending = Data()
         func take(_ line: String) throws {
             guard let entry = BSDTarListingParser.entry(from: line) else { return }
-            guard entries.count < maximumEntries else { throw ArchiveListingError.tooManyEntries(maximumEntries) }
+            guard entries.count < maximumEntries else { throw ArchiveError.tooManyEntries(limit: maximumEntries) }
             entries.append(entry)
         }
         while let chunk = try reader.read(upToCount: readChunkBytes), !chunk.isEmpty {
@@ -165,13 +117,5 @@ struct BSDTarArchiveListing: ArchiveListing {
         }
         if !pending.isEmpty { try take(String(decoding: pending, as: UTF8.self)) }
         return entries
-    }
-
-    private static func toolMessage(in log: URL) -> String? {
-        guard let reader = try? FileHandle(forReadingFrom: log) else { return nil }
-        defer { try? reader.close() }
-        let data = (try? reader.read(upToCount: 4096)) ?? Data()
-        let text = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-        return text.isEmpty ? nil : text
     }
 }

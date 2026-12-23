@@ -16,136 +16,12 @@ import AppKit
 /// The browser is fed from `DirectoryModel`'s node tree, so filtering and
 /// sorting are the model's, and the root column is the same listing the list
 /// and icon views show.
-/// What a plain `NSBrowser` cannot do for us: the zoom gestures and the
-/// middle-click every file view supports arrive at the browser, not at its
-/// view controller.
-final class ColumnBrowser: NSBrowser {
-    var onCommandScroll: ((CGFloat) -> Void)?
-    var onMagnify: ((CGFloat) -> Void)?
-    var onMiddleClick: ((_ row: Int, _ column: Int) -> Void)?
-    /// Escape aborted an inline rename; the controller clears its flag.
-    var onRenameAborted: (() -> Void)?
-    override func scrollWheel(with event: NSEvent) {
-        if event.modifierFlags.contains(.command) { onCommandScroll?(event.scrollingDeltaY) }
-        else { super.scrollWheel(with: event) }
-    }
-    override func magnify(with event: NSEvent) { onMagnify?(event.magnification) }
-
-    override func otherMouseDown(with event: NSEvent) {
-        guard event.buttonNumber == 2 else { return super.otherMouseDown(with: event) }
-        var row = -1, column = -1
-        if getRow(&row, column: &column, for: convert(event.locationInWindow, from: nil)), row >= 0 {
-            onMiddleClick?(row, column)
-        }
-    }
-
-    /// Escape while renaming cancels the edit. The field editor forwards
-    /// `cancelOperation:` up its responder chain, which passes through here
-    /// before reaching the pane; `abortEditing` ends the session without
-    /// committing. When nothing is being edited the event continues up the
-    /// chain as before (the pane clears its filter on Escape).
-    override func cancelOperation(_ sender: Any?) {
-        // In item mode the editing session belongs to the column's inner
-        // table view, not to the browser itself, so ask whoever owns the
-        // field editor — that control's abortEditing ends it uncommitted.
-        let owner = (window?.fieldEditor(false, for: nil)?.delegate as? NSControl)
-        if owner?.abortEditing() == true || abortEditing() {
-            onRenameAborted?()
-            window?.makeFirstResponder(self)
-        } else {
-            // See BrowserViewController.cancelOperation: NSResponder has no
-            // implementation to call, so hand it on with tryToPerform.
-            nextResponder?.tryToPerform(#selector(NSResponder.cancelOperation(_:)), with: sender)
-        }
-    }
-}
-
-final class ColumnViewController: NSViewController, FileViewing, NSBrowserDelegate {
-
-    let model: DirectoryModel
+final class ColumnViewController: FileViewController, NSBrowserDelegate {
     let browser = ColumnBrowser()
-    private let preview = PreviewPanelController()
-
-    var isReadOnly = false {
-        didSet { updateDragMasks() }
-    }
-    /// Set while a drag carries archive entries, which can only ever be copied.
-    private var draggingReadOnlyItems = false { didSet { updateDragMasks() } }
-    private func updateDragMasks() {
-        let copyOnly = isReadOnly || draggingReadOnlyItems
-        browser.setDraggingSourceOperationMask(DragAndDrop.sourceMask(readOnly: copyOnly, local: true), forLocal: true)
-        browser.setDraggingSourceOperationMask(DragAndDrop.sourceMask(readOnly: copyOnly, local: false), forLocal: false)
-    }
-    var allowsRenaming = true
-    /// The item whose name is open for editing. `NSBrowser` offers no editing
-    /// state of its own, and `window.firstResponder is NSTextView` is true for
-    /// the breadcrumb, filter, search and tab-rename fields as well.
-    private var renamingURL: URL?
-    /// The field editor reports the end of that edit: an edit that leaves the
-    /// name as it was reaches no `browser(_:setObjectValue:forItem:)`.
-    private var editingEndObserver: NSObjectProtocol? {
-        didSet { if let oldValue { NotificationCenter.default.removeObserver(oldValue) } }
-    }
-
-    var viewController: NSViewController { self }
-    var focusView: NSView { browser }
-
-    var onOpen: ((FileItem) -> Void)?
-    var onOpenInNewTab: ((FileItem) -> Void)?
-    var onRenameCommitted: ((FileItem, String) -> Void)?
-    var onSelectionChanged: (() -> Void)?
-    var onFocus: (() -> Void)?
-    var onQuickLook: (() -> Void)?
-    var onDropFiles: (([URL], URL, NSDragOperation) -> Void)?
-    var onSpringLoad: ((URL) -> Void)?
-    var onZoomGesture: ((Int) -> Void)?
-    private(set) var columnWidths: [Double] = []
-    var onColumnWidthsChanged: (() -> Void)?
-    private var hasUserColumnResize = false
-
-    func setColumnWidths(_ widths: [Double]) {
-        columnWidths = DirectoryViewProperties.normalizedColumnViewWidths(widths)
-        hasUserColumnResize = false
-        guard isViewLoaded else { return }
-        for column in 0...max(0, browser.lastColumn) {
-            browser.setWidth(CGFloat(column < columnWidths.count ? columnWidths[column] : 245), ofColumn: column)
-        }
-    }
-
-    func browser(_ browser: NSBrowser, shouldSizeColumn columnIndex: Int,
-                 forUserResize: Bool, toWidth suggestedWidth: CGFloat) -> CGFloat {
-        if forUserResize {
-            hasUserColumnResize = true
-            return min(1200, max(100, suggestedWidth))
-        }
-        return columnIndex >= 0 && columnIndex < columnWidths.count ? CGFloat(columnWidths[columnIndex]) : 245
-    }
-
-    func browserColumnConfigurationDidChange(_ notification: Notification) {
-        guard hasUserColumnResize else { return }
-        hasUserColumnResize = false
-        var widths = columnWidths
-        for index in 0..<min(64, max(0, browser.lastColumn + 1)) {
-            if index >= widths.count { widths.append(245) }
-            widths[index] = Double(browser.width(ofColumn: index))
-        }
-        let updated = DirectoryViewProperties.normalizedColumnViewWidths(widths)
-        guard updated != columnWidths else { return }
-        columnWidths = updated
-        onColumnWidthsChanged?()
-    }
-
-    var contextMenu: NSMenu? {
-        get { browser.menu }
-        set { browser.menu = newValue }
-    }
-    var cutURLs: Set<URL> = [] {
-        didSet { if model.lists(anyOf: cutURLs.symmetricDifference(oldValue)) { reloadData() } }
-    }
-
-    private(set) var iconSize: CGFloat = 22
-    private(set) var showPreviews = true
-    private var zoomGesture = ZoomGestureAccumulator()
+    let preview = PreviewPanelController(inColumn: true)
+    override var focusView: NSView { browser }
+    private lazy var nameCell = ColumnRename(in: browser)
+    override var rename: InlineRename { nameCell }
 
     /// What each column is actually showing. NSBrowser's index paths were
     /// computed against the listing it loaded; resolving them against the live
@@ -160,10 +36,6 @@ final class ColumnViewController: NSViewController, FileViewing, NSBrowserDelega
     /// reachable by path — re-selecting into it would reopen a chain the user
     /// just left, with a folder selected they never clicked.
     private var shownRootURL: URL?
-    /// Set for the one `select` the pane performs after a navigation, whose
-    /// URLs belong to the folder just left; honouring it would reopen the old
-    /// chain the moved-root rule exists to drop.
-    private var rootJustMoved = false
     /// Nodes `reloadData` has just re-listed, so the column loads that follow
     /// it read the model's cache instead of hitting the disk again.
     private var refreshedThisPass: Set<ObjectIdentifier> = []
@@ -173,36 +45,20 @@ final class ColumnViewController: NSViewController, FileViewing, NSBrowserDelega
     private let root = NSObject()
 
     init(model: DirectoryModel) {
-        self.model = model
-        super.init(nibName: nil, bundle: nil)
+        super.init(model: model, mode: .columns)
         // NSBrowser picks item mode or the legacy matrix mode from its
         // delegate, and `setRowHeight:` throws in matrix mode. The pane wires
         // a view — including its icon size — before it mounts it, so the
         // delegate must be in place from construction, not from loadView.
         browser.delegate = self
-        browser.onRenameAborted = { [weak self] in self?.endRename(commit: false) }
-        browser.onCommandScroll = { [weak self] delta in
-            guard let self, let step = self.zoomGesture.step(scrollingDeltaY: delta) else { return }
-            self.onZoomGesture?(step)
-        }
-        browser.onMagnify = { [weak self] amount in
-            guard let self, let step = self.zoomGesture.step(magnification: amount) else { return }
-            self.onZoomGesture?(step)
-        }
-        browser.onMiddleClick = { [weak self] row, column in
-            guard let self, let node = self.browser.item(atRow: row, inColumn: column) as? FileNode else { return }
-            self.onOpenInNewTab?(node.item)
-        }
-        // The docked pane's close button has no meaning inside a column, and
-        // NSBrowser sizes a preview column through the autoresizing mask.
-        preview.showsCloseButton = false
-        preview.sizesItselfByAutoresizing = true
+        browser.fileView = self
     }
+
+    required init?(coder: NSCoder) { fatalError() }
 
     deinit {
         preview.shutdown()
         if let scrollMonitor { NSEvent.removeMonitor(scrollMonitor) }
-        if let editingEndObserver { NotificationCenter.default.removeObserver(editingEndObserver) }
     }
 
     /// ⌘-scroll zooms in every file view. A column that overflows consumes
@@ -216,10 +72,9 @@ final class ColumnViewController: NSViewController, FileViewing, NSBrowserDelega
             // A background tab's column view keeps its window and its geometry
             // (tabs are hidden, not removed), so it would otherwise zoom itself
             // and swallow the wheel meant for the visible pane.
-            guard let self, event.modifierFlags.contains(.command), event.window === self.view.window,
-                  !self.view.isHiddenOrHasHiddenAncestor,
-                  self.browser.bounds.contains(self.browser.convert(event.locationInWindow, from: nil)) else { return event }
-            if let step = self.zoomGesture.step(scrollingDeltaY: event.scrollingDeltaY) { self.onZoomGesture?(step) }
+            guard let self, event.window === self.view.window, !self.view.isHiddenOrHasHiddenAncestor,
+                  self.browser.bounds.contains(self.browser.convert(event.locationInWindow, from: nil)),
+                  self.handleScroll(event) else { return event }
             return nil
         }
     }
@@ -239,13 +94,11 @@ final class ColumnViewController: NSViewController, FileViewing, NSBrowserDelega
             preview.show(item: items[0], force: true)
         }
     }
-    required init?(coder: NSCoder) { fatalError() }
 
     // MARK: - View
 
     override func loadView() {
         view = NSView()
-        browser.translatesAutoresizingMaskIntoConstraints = false
         browser.target = self
         browser.action = #selector(browserClicked(_:))
         browser.doubleAction = #selector(browserDoubleClicked(_:))
@@ -254,41 +107,63 @@ final class ColumnViewController: NSViewController, FileViewing, NSBrowserDelega
         browser.hasHorizontalScroller = true
         browser.autohidesScroller = true
         browser.columnResizingType = .userColumnResizing
-        browser.minColumnWidth = 100                      // Finder's ColumnView.nib
-        browser.setDefaultColumnWidth(245)                // Finder's ColumnViewOptions.ColumnWidth
-        browser.maxVisibleColumns = 6                     // Finder's ColumnView.nib
+        browser.minColumnWidth = Self.columnWidth.range.lowerBound // Finder's ColumnView.nib
+        browser.setDefaultColumnWidth(Self.columnWidth.standard)  // Finder's ColumnViewOptions.ColumnWidth
+        browser.maxVisibleColumns = 6                              // Finder's ColumnView.nib
         browser.takesTitleFromPreviousColumn = false
         browser.isTitled = false
-        browser.setCellClass(NSBrowserCell.self)
-        browser.registerForDraggedTypes([.fileURL, ArchiveEntryPromiseProvider.internalType])
-        updateDragMasks()
-        view.addSubview(browser)
-        NSLayoutConstraint.activate([
-            browser.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            browser.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            browser.topAnchor.constraint(equalTo: view.topAnchor),
-            browser.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-        ])
-        applyRowHeight()
+        view.pinToEdges(browser)
+        sizeRows()
         browser.loadColumnZero()
     }
 
-    private func applyRowHeight() {
-        // Before the view exists there is nothing to size; loadView reapplies.
+    /// Finder's row is 2 pt taller than its icon.
+    private func sizeRows() { browser.rowHeight = max(18, iconSize + 2) }
+    /// Before the view exists there is nothing to size; loadView sizes the rows.
+    override func iconSizeDidChange() { if isViewLoaded { sizeRows() } }
+
+    // MARK: - Column widths
+
+    private static let columnWidth = DirectoryViewProperties.columnViewWidth
+    /// Those the user has given, by depth.
+    private(set) var columnWidths: [Double] = []
+    private var hasUserColumnResize = false
+
+    override func arrangeColumns(as settings: DirectoryViewProperties) {
+        guard settings.columnViewWidths != columnWidths else { return }
+        columnWidths = settings.columnViewWidths
+        hasUserColumnResize = false
         guard isViewLoaded else { return }
-        browser.rowHeight = max(18, iconSize + 2)
+        for column in 0...max(0, browser.lastColumn) { browser.setWidth(width(ofColumn: column), ofColumn: column) }
     }
 
-    // MARK: - FileViewing
+    private func width(ofColumn column: Int) -> CGFloat {
+        columnWidths.indices.contains(column) ? columnWidths[column] : Self.columnWidth.standard
+    }
 
-    func reloadData() {
-        guard isViewLoaded else { return }        // loadView loads column zero itself
-        let interrupted = captureRename()
-        defer {
-            if let interrupted {
-                DispatchQueue.main.async { [weak self] in self?.restoreRename(interrupted) }
-            }
+    func browser(_ browser: NSBrowser, shouldSizeColumn columnIndex: Int,
+                 forUserResize: Bool, toWidth suggestedWidth: CGFloat) -> CGFloat {
+        if forUserResize {
+            hasUserColumnResize = true
+            return Self.columnWidth.clamped(suggestedWidth)
         }
+        return width(ofColumn: columnIndex)
+    }
+
+    func browserColumnConfigurationDidChange(_ notification: Notification) {
+        guard hasUserColumnResize else { return }
+        hasUserColumnResize = false
+        let open = (0..<browser.lastColumn + 1).map { Double(browser.width(ofColumn: $0)) }
+        let updated = DirectoryViewProperties.normalizedColumnViewWidths(open + columnWidths.dropFirst(open.count))
+        guard updated != columnWidths else { return }
+        columnWidths = updated          // The browser has them already.
+        onColumnsResized?({ $0.columnViewWidths = updated })
+    }
+
+    // MARK: - Rows
+
+    override func reloadRows() {
+        guard isViewLoaded else { return }        // loadView loads column zero itself
         // Read the selection against the snapshot the browser was built from,
         // BEFORE anything is re-listed; that is the only moment the index paths
         // still mean what NSBrowser thinks they mean.
@@ -323,7 +198,6 @@ final class ColumnViewController: NSViewController, FileViewing, NSBrowserDelega
         shownRootURL = model.url
         shown = [:]
         browser.loadColumnZero()
-        rootJustMoved = movedRoot
         if movedRoot { syncPreviewToSelection(); onSelectionChanged?() } else { select(urls: selected) }
         // A deleted selection must not collapse the chain to the root: drill
         // back to the deepest open folder that still exists.
@@ -337,18 +211,18 @@ final class ColumnViewController: NSViewController, FileViewing, NSBrowserDelega
         refreshedThisPass = []
     }
 
-    var selectedItems: [FileItem] {
+    // MARK: - Selection
+
+    override var selectedItems: [FileItem] {
         browser.selectionIndexPaths.compactMap { node(at: $0)?.item }
     }
 
-    var selectionScopeItems: [FileItem] {
+    override var selectionScopeItems: [FileItem] {
         let column = max(0, browser.selectedColumn)
-        return (0..<rowCount(inColumn: column)).compactMap {
-            (browser.item(atRow: $0, inColumn: column) as? FileNode)?.item
-        }
+        return (0..<rowCount(inColumn: column)).compactMap { item(atRow: $0, inColumn: column) }
     }
 
-    func deselectAllItems() {
+    override func deselectAllItems() {
         // Unlike navigation's selection restore, explicit Deselect All clears
         // folder rows too, so their dependent columns consequently close.
         browser.selectRowIndexes(IndexSet(), inColumn: 0)
@@ -356,13 +230,14 @@ final class ColumnViewController: NSViewController, FileViewing, NSBrowserDelega
         onSelectionChanged?()
     }
 
-    var clickedItems: [FileItem] {
+    override var clickedItems: [FileItem] {
         guard browser.clickedRow >= 0, browser.clickedColumn >= 0,
-              let clicked = browser.item(atRow: browser.clickedRow, inColumn: browser.clickedColumn) as? FileNode
-        else { return [] }
+              let clicked = item(atRow: browser.clickedRow, inColumn: browser.clickedColumn) else { return [] }
         let selected = selectedItems
-        return selected.contains { $0.url == clicked.url } ? selected : [clicked.item]
+        return selected.contains { $0.url == clicked.url } ? selected : [clicked]
     }
+
+    // MARK: - Scrolling
 
     /// User-resizable NSBrowser columns live in one horizontal scroll view.
     /// Its clip position is authoritative: firstVisibleColumn can remain zero
@@ -372,36 +247,30 @@ final class ColumnViewController: NSViewController, FileViewing, NSBrowserDelega
     }
 
     /// Column view saves horizontal pixels; vertical offsets are per directory.
-    var scrollOffset: CGFloat {
+    override var scrollOffset: CGFloat {
         get { max(0, horizontalScrollView?.contentView.bounds.minX ?? 0) }
         set {
             guard let scroll = horizontalScrollView else { return }
             browser.layoutSubtreeIfNeeded()
-            let clip = scroll.contentView
-            var bounds = clip.bounds
-            let maximum = max(0, (scroll.documentView?.frame.width ?? 0) - bounds.width)
-            bounds.origin.x = newValue.isFinite ? min(maximum, max(0, newValue)) : 0
-            clip.scroll(to: clip.constrainBoundsRect(bounds).origin)
-            scroll.reflectScrolledClipView(clip)
+            let bounds = scroll.contentView.bounds, maximum = max(0, (scroll.documentView?.frame.width ?? 0) - bounds.width)
+            scroll.scrollContent(to: NSPoint(x: newValue.isFinite ? min(maximum, max(0, newValue)) : 0, y: bounds.minY))
         }
     }
 
-    func select(name: String?) {
-        guard let name else { select(urls: []); return }
-        if let node = model.nodes.first(where: { $0.item.name == name }) { select(urls: [node.url]) }
+    override func scrollToSelection() {
+        guard let path = browser.selectionIndexPaths.first, let row = path.last else { return }
+        browser.scrollRowToVisible(row, inColumn: path.count - 1)
     }
 
-    func select(names: [String]) {
-        let wanted = Set(names)
-        select(urls: model.nodes.filter { wanted.contains($0.item.name) }.map(\.url))
-    }
-
-    func select(urls: [URL]) {
-        if rootJustMoved {
-            rootJustMoved = false
-            guard urls.contains(where: { $0.deletingLastPathComponent().itemPath == model.url?.itemPath })
-            else { return }
+    override var scrollPosition: ScrollPosition {
+        get { ScrollPosition(offset: scrollOffset, columns: columnScrollOffsets) }
+        set {
+            scrollOffset = newValue.offset
+            columnScrollOffsets = newValue.columns
         }
+    }
+
+    override func select(urls: [URL]) {
         var paths = urls.compactMap { indexPath(for: $0) }
         // NSBrowser selects within one column. A list selection spanning an
         // expanded folder arrives at mixed depths; keep the first item's column.
@@ -452,119 +321,51 @@ final class ColumnViewController: NSViewController, FileViewing, NSBrowserDelega
         if !(items.count == 1 && !items[0].isNavigable) { preview.show(item: nil) }
     }
 
-    func openSelection() {
-        for item in selectedItems { onOpen?(item) }
+    // MARK: - Rename
+
+    override func openNameEditor(for item: FileItem) {
+        if let path = indexPath(for: item.url) { nameCell.begin(item, at: path) }
     }
 
-    var isRenaming: Bool { renamingURL != nil }
-
-    /// Capture an open edit so a reload can re-open it, and end it without
-    /// committing. Re-listing a column discards the row that owns the field
-    /// editor, which would otherwise send a half-typed name to
-    /// `browser(_:setObjectValue:forItem:)`.
-    func captureRename() -> InlineRenameState? {
-        guard let url = renamingURL else { return nil }
-        let editor = view.window?.fieldEditor(false, for: nil)
-        let state = InlineRenameState(url: url, text: editor?.string ?? url.lastPathComponent,
-                                      selection: editor?.selectedRange ?? NSRange(location: 0, length: 0))
-        endRename(commit: false)
-        return state
-    }
-
-    /// Re-open a captured edit, deferred by the caller to the next run-loop pass.
-    func restoreRename(_ state: InlineRenameState) {
-        guard !isReadOnly, allowsRenaming,
-              let item = model.node(for: state.url)?.item else { return }
-        beginRename(item: item)
-        guard isRenaming, let editor = view.window?.firstResponder as? NSTextView else { return }
-        editor.string = state.text
-        editor.setSelectedRange(state.selection.clamped(toLength: (state.text as NSString).length))
-    }
-
-    /// Ends an open inline rename, applying the typed name or discarding it.
-    func endRename(commit: Bool) {
-        guard renamingURL != nil else { return }
-        renamingURL = nil
-        editingEndObserver = nil
-        guard let editor = view.window?.fieldEditor(false, for: nil),
-              let owner = editor.delegate as? NSControl else { return }
-        if commit { owner.window?.endEditing(for: owner) } else { _ = owner.abortEditing() }
-    }
-
-    func beginRename(item: FileItem) {
-        guard allowsRenaming, !isReadOnly, item.canAccess, !item.isArchiveEntry,
-              let path = indexPath(for: item.url), let last = path.last else { return }
-        // The drawn title may hide the extension, and it carries the icon as a
-        // leading attachment; the editor must show neither. Seeding the cell
-        // first is not enough on its own — `editItem` redraws the row, and
-        // `willDisplayCell` puts the drawn title straight back — so the field
-        // editor is seeded again afterwards, which is the text the user edits.
-        if let cell = browser.loadedCell(atRow: last, column: path.count - 1) as? NSCell {
-            cell.stringValue = item.name
-        }
-        browser.editItem(at: path, with: nil, select: true)
-        if let editor = view.window?.firstResponder as? NSTextView {
-            renamingURL = item.url.standardizedFileURL
-            editingEndObserver = NotificationCenter.default.addObserver(
-                forName: NSText.didEndEditingNotification, object: editor, queue: nil
-            ) { [weak self] _ in
-                self?.renamingURL = nil
-                self?.editingEndObserver = nil
-            }
-            if editor.string != item.name { editor.string = item.name }
-            // Finder, and both other views, preselect the base name so typing
-            // replaces it and keeps the extension. Selecting the whole string
-            // here would turn "photo.jpg" plus a typed word into a file with no
-            // extension at all. Same rule as `FileListViewController`.
-            let base = item.isNavigable ? item.name : (item.name as NSString).deletingPathExtension
-            if !base.isEmpty, base.count < item.name.count || item.isNavigable {
-                editor.setSelectedRange(NSRange(location: 0, length: (base as NSString).length))
-            }
-        }
-    }
-
-    func itemAfterSelection() -> FileItem? {
+    override func itemAfterSelection() -> FileItem? {
         guard let path = browser.selectionIndexPaths.last, let last = path.last else { return nil }
         let column = path.count - 1
         // `item(atRow:inColumn:)` hands the row straight to the delegate
         // without a bounds check, so the next row must be known to exist.
         guard last + 1 < rowCount(inColumn: column) else { return nil }
-        return (browser.item(atRow: last + 1, inColumn: column) as? FileNode)?.item
+        return item(atRow: last + 1, inColumn: column)
     }
 
-    func setIconSize(_ size: CGFloat, showPreviews: Bool) {
-        iconSize = size
-        self.showPreviews = showPreviews
-        applyRowHeight()
-        if isViewLoaded { reloadData() }
-    }
-
-    func frameOnScreen(for url: URL) -> NSRect {
+    override func frameOnScreen(for url: URL) -> NSRect {
         guard let path = indexPath(for: url), let row = path.last, let window = view.window else { return .zero }
         let column = path.count - 1
         let frame = browser.frame(ofRow: row, inColumn: column)
         return window.convertToScreen(browser.convert(frame, to: nil))
     }
 
-    func forwardKey(_ event: NSEvent) { browser.keyDown(with: event) }
-
     /// Every open column's folder, so directory-change broadcasts for deeper
     /// columns are not filtered out by the pane.
-    var displayedDirectoryURLs: [URL] {
-        (0..<browser.lastColumn + 1).compactMap { column -> URL? in
-            guard column > 0, let node = browser.parentForItems(inColumn: column) as? FileNode,
-                  node.item.isNavigable else { return nil }   // the preview column's parent is a file
-            return node.url
-        }
+    override var displayedDirectoryURLs: [URL] {
+        (0..<browser.lastColumn + 1).compactMap(openFolder(inColumn:))
+    }
+
+    /// The folder a column lists. Nil for the first, which lists the pane's own,
+    /// and for the preview: its parent is a file, or a package, which is a
+    /// directory on disk that nothing may be dropped into.
+    func openFolder(inColumn column: Int) -> URL? {
+        guard let node = browser.parentForItems(inColumn: column) as? FileNode, node.item.isNavigable else { return nil }
+        return node.url
     }
 
     /// An item-based browser has no row-count API; a column's rows are its
     /// parent item's children, which is what the delegate reported.
-    private func rowCount(inColumn column: Int) -> Int {
+    func rowCount(inColumn column: Int) -> Int {
         children(of: browser.parentForItems(inColumn: column) ?? root).count
     }
 
     // MARK: - Node lookup
+
+    func item(atRow row: Int, inColumn column: Int) -> FileItem? { (browser.item(atRow: row, inColumn: column) as? FileNode)?.item }
 
     private func node(at path: IndexPath) -> FileNode? {
         var parent: Any = root
@@ -618,7 +419,7 @@ final class ColumnViewController: NSViewController, FileViewing, NSBrowserDelega
                 return path
             }
             guard let ancestor = level.enumerated().first(where: {
-                target.hasPrefix($0.element.url.itemPath + "/") && $0.element.item.isNavigable
+                target.isPath(inside: $0.element.url.itemPath) && $0.element.item.isNavigable
             }) else { return nil }
             path.append(ancestor.offset)
             level = children(of: ancestor.element)
@@ -652,52 +453,9 @@ final class ColumnViewController: NSViewController, FileViewing, NSBrowserDelega
         (item as? FileNode)?.item.name
     }
 
-    /// An item-based `NSBrowser` draws its rows with `NSTextFieldCell`, not
-    /// `NSBrowserCell` — `setCellClass` and `cellPrototype` are both ignored in
-    /// this mode, measured. A text cell has no `image`, so the icon is an
-    /// attachment at the head of the title, which is also how the row picks up
-    /// `displayName` (the show-extensions preference) and the dimming a cut
-    /// item needs. Casting to `NSBrowserCell` here silently disabled all three.
     func browser(_ sender: NSBrowser, willDisplayCell cell: Any, atRow row: Int, column: Int) {
-        guard let cell = cell as? NSCell,
-              let node = sender.item(atRow: row, inColumn: column) as? FileNode else { return }
-        let cut = cutURLs.contains(node.url.standardizedFileURL)
-        let title = NSMutableAttributedString(attachment: iconAttachment(for: node.item, cut: cut))
-        title.append(NSAttributedString(string: "  " + node.item.displayName, attributes: [
-            .font: NSFont.systemFont(ofSize: max(11, min(13, iconSize * 0.55))),
-            .foregroundColor: cut ? NSColor.secondaryLabelColor : NSColor.labelColor,
-        ]))
-        // A column narrower than the name must truncate it, not drop it. The
-        // cell's default is to wrap, and a filename is one unbreakable word, so
-        // the line breaks after the icon and the cell then draws only that
-        // first line: icon, no name at all.
-        //
-        // `usesSingleLineMode` is the line that fixes it, and the only one the
-        // check covers. Measured at a 70 pt column: `lineBreakMode` alone and
-        // `wraps = false` both still lose the name, and a paragraph style
-        // inside the attributed string does nothing at all. `lineBreakMode`
-        // here only chooses *where* the truncation falls — the middle, as the
-        // list view and Finder do — which a pixel count cannot tell apart from
-        // tail truncation, so nothing asserts it.
-        cell.usesSingleLineMode = true
-        cell.lineBreakMode = .byTruncatingMiddle
-        cell.attributedStringValue = title
-        // The attributed title is where an NSCell's accessibility text comes
-        // from, and it now opens with the attachment's object-replacement
-        // character, so a screen reader is given the plain name as the cell's
-        // **label**.
-        //
-        // The value is deliberately left alone. `setAccessibilityValue` on a
-        // cell owned by an NSBrowser writes through to the cell's own value and
-        // replaces the attributed string with a plain one — which silently
-        // deletes the icon. Measured on a real item-mode browser: with neither
-        // call, or with the label alone, the attachment survives; with the
-        // value set, `attributedStringValue` comes back as "dir-00" and no row
-        // draws an icon. That is exactly how the icon fix reached users broken
-        // in 0.4.1. The cost of leaving it is that the AX *value* still carries
-        // U+FFFC ahead of the name; the label is what assistive clients prefer,
-        // and a stray character there is worth far less than every icon.
-        cell.setAccessibilityLabel(node.item.displayName)
+        guard let cell = cell as? NSCell, let item = item(atRow: row, inColumn: column) else { return }
+        ColumnRow(item: item, iconSize: iconSize, isCut: isCut(item)).show(in: cell)
     }
 
     /// Type-select — typing a letter to jump to a row — defaults to the cell's
@@ -706,37 +464,7 @@ final class ColumnViewController: NSViewController, FileViewing, NSBrowserDelega
     /// the list view does through `outlineView(_:typeSelectStringFor:item:)`.
     /// The extension is included whether or not it is drawn, matching the list.
     func browser(_ browser: NSBrowser, typeSelectStringForRow row: Int, inColumn column: Int) -> String? {
-        (browser.item(atRow: row, inColumn: column) as? FileNode)?.item.name
-    }
-
-    /// A cut row's icon at the same 0.45 the list view gives the whole row.
-    /// Drawn into a new image rather than by setting an alpha on the original,
-    /// because an `NSTextAttachment` draws its image with no opacity of its own.
-    private static func faded(_ icon: NSImage) -> NSImage {
-        NSImage(size: icon.size, flipped: false) { rect in
-            icon.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 0.45)
-            return true
-        }
-    }
-
-    /// The row's icon, drawn as the first character of the title.
-    private func iconAttachment(for item: FileItem, cut: Bool) -> NSTextAttachment {
-        let attachment = NSTextAttachment()
-        // FileItem's own rule, so a published package shows its real icon
-        // here as it does in the other views.
-        let icon = item.iconImage
-        // A cut row fades as a whole in the list and icon views, so the icon
-        // fades here too rather than leaving a full-strength icon beside dimmed
-        // text.
-        attachment.image = cut ? Self.faded(icon) : icon
-        // An attachment sits on the text baseline, so a square the height of a
-        // row would hang below it; the negative y drops it back to the row's
-        // vertical centre. The bounds do the sizing; `NSWorkspace` hands back a
-        // fresh image per call (measured), so resizing it would be safe but
-        // pointless work on every redraw.
-        let side = max(12, iconSize - 4)
-        attachment.bounds = NSRect(x: 0, y: (side - iconSize) / 2 - 3, width: side, height: side)
-        return attachment
+        item(atRow: row, inColumn: column)?.name
     }
 
     /// The last column previews a selected file, reusing the docked pane's
@@ -750,26 +478,29 @@ final class ColumnViewController: NSViewController, FileViewing, NSBrowserDelega
     }
 
     func browser(_ browser: NSBrowser, shouldEditItem item: Any?) -> Bool {
-        allowsRenaming && !isReadOnly && (item as? FileNode) != nil
+        (item as? FileNode).map { canRename($0.item) } ?? false
     }
 
     func browser(_ browser: NSBrowser, setObjectValue object: Any?, forItem item: Any?) {
-        renamingURL = nil
-        guard let node = item as? FileNode, let name = object as? String,
-              !name.isEmpty, name != node.item.name else { return }
-        onRenameCommitted?(node.item, name)
+        nameCell.didEnd()
+        guard let item = (item as? FileNode)?.item, let typed = object as? String, let name = item.newName(typed: typed) else { return }
+        onRenameCommitted?(item, name)
     }
 
     // Drag out
+    override func setDragSourceMask(_ mask: NSDragOperation, forLocal isLocal: Bool) {
+        browser.setDraggingSourceOperationMask(mask, forLocal: isLocal)
+    }
+
     func browser(_ browser: NSBrowser, writeRowsWith rowIndexes: IndexSet, inColumn column: Int,
                  to pasteboard: NSPasteboard) -> Bool {
-        let items = rowIndexes.compactMap { (browser.item(atRow: $0, inColumn: column) as? FileNode)?.item }
+        let items = rowIndexes.compactMap { item(atRow: $0, inColumn: column) }
         // Other apps get real paths: an archive entry's logical URL exists
         // nowhere on disk, so it is written as its file, or as a promise when
         // not yet extracted (D101), and such a drag can only ever copy.
-        let writers = items.compactMap { $0.isArchiveEntry ? ArchiveDragExport.writer(for: $0) : $0.url as NSURL }
+        let writers = items.compactMap(ArchiveDragExport.writer(for:))
         guard !writers.isEmpty else { return false }
-        draggingReadOnlyItems = items.contains(where: \.isArchiveEntry)
+        dragWillBegin(with: items)
         pasteboard.clearContents()
         pasteboard.writeObjects(writers)
         return true
@@ -779,54 +510,31 @@ final class ColumnViewController: NSViewController, FileViewing, NSBrowserDelega
     func browser(_ browser: NSBrowser, validateDrop info: NSDraggingInfo, proposedRow row: UnsafeMutablePointer<Int>,
                  column: UnsafeMutablePointer<Int>, dropOperation: UnsafeMutablePointer<NSBrowser.DropOperation>)
         -> NSDragOperation {
-        guard !isReadOnly,
-              let destination = dropTarget(row: row.pointee, column: column.pointee, operation: dropOperation.pointee)
-        else { return [] }
-        // Through the shared reader, so a promised ZIP entry counts too.
-        let urls = info.fileURLs
-        guard !urls.isEmpty else { return [] }
-        // A ⌘ drag reaches a destination with its mask narrowed to .generic, so
-        // the answer must be given within that mask or AppKit refuses the drop
-        // (D70). This layer is what every other destination answers through;
-        // acceptDrop below recomputes with the raw rule and hands .move on.
-        // The highlight must also point where the drop will actually land:
-        // anywhere but a folder row means the column's own folder.
+        guard let destination = dropTarget(row: row.pointee, column: column.pointee, operation: dropOperation.pointee) else { return [] }
+        // The highlight points where the drop will actually land: anywhere but
+        // a folder row means the column's own folder.
         if !(dropOperation.pointee == .on && row.pointee >= 0
-             && (browser.item(atRow: row.pointee, inColumn: column.pointee) as? FileNode)?.item.isNavigable == true) {
+             && item(atRow: row.pointee, inColumn: column.pointee)?.isNavigable == true) {
             row.pointee = -1
             dropOperation.pointee = .on
         }
-        return DragAndDrop.validationOperation(for: urls, into: destination, sourceMask: info.draggingSourceOperationMask)
+        return FileDrop.validate(info, into: destination)
     }
 
     func browser(_ browser: NSBrowser, acceptDrop info: NSDraggingInfo, atRow row: Int, column: Int,
                  dropOperation: NSBrowser.DropOperation) -> Bool {
-        let urls = info.fileURLs
-        guard let destination = dropTarget(row: row, column: column, operation: dropOperation), !urls.isEmpty
-        else { return false }
-        let operation = FileOperations.dropOperation(for: urls, into: destination, sourceMask: info.draggingSourceOperationMask)
-        guard !operation.isEmpty else { return false }
-        onDropFiles?(urls, destination, operation)
-        return true
+        FileDrop.accept(info, into: dropTarget(row: row, column: column, operation: dropOperation), perform: onDropFiles)
     }
 
     private func dropTarget(row: Int, column: Int, operation: NSBrowser.DropOperation) -> URL? {
-        if operation == .on, row >= 0, let node = browser.item(atRow: row, inColumn: column) as? FileNode,
-           node.item.isNavigable { return node.url }
-        if column == 0 { return model.url }
-        // The preview column's parent is a leaf. A package is a directory on
-        // disk, so without this guard a drop over the preview of a selected
-        // .app would move files inside the bundle and break its signature;
-        // over a plain file it would be accepted and then fail. The sibling
-        // views and `displayedDirectoryURLs` already apply the same guard.
-        guard let parent = browser.parentForItems(inColumn: column) as? FileNode,
-              parent.item.isNavigable else { return nil }
-        return parent.url
+        guard !isReadOnly else { return nil }
+        if operation == .on, row >= 0, let item = item(atRow: row, inColumn: column), item.isNavigable { return item.url }
+        return column == 0 ? model.url : openFolder(inColumn: column)
     }
 
     // MARK: - Actions
 
-    @objc private func browserClicked(_ sender: Any?) {
+    @objc func browserClicked(_ sender: Any?) {
         onFocus?()
         syncPreviewToSelection()
         onSelectionChanged?()
@@ -839,26 +547,7 @@ final class ColumnViewController: NSViewController, FileViewing, NSBrowserDelega
         if NSApp.currentEvent?.modifierFlags.contains(.command) == true {
             // ⌘ toggles the row's selection on the first click; the target is
             // the row under the cursor, as in the list view.
-            guard let node = browser.item(atRow: browser.clickedRow, inColumn: browser.clickedColumn) as? FileNode
-            else { return }
-            if node.item.isNavigable { onOpenInNewTab?(node.item) } else { onOpen?(node.item) }
-            return
-        }
-        for item in selectedItems { onOpen?(item) }
+            if let item = item(atRow: browser.clickedRow, inColumn: browser.clickedColumn) { openInNewTab(item) }
+        } else { openSelection() }
     }
-
-    // Testing hooks
-    var openColumnCountForTesting: Int { browser.lastColumn + 1 }
-    func selectedIndexPathsForTesting() -> [IndexPath] { browser.selectionIndexPaths }
-    var isPreviewColumnShowingMarkdownForTesting: Bool { preview.isShowingMarkdown }
-    var isPreviewColumnEmptyForTesting: Bool { preview.shownURL == nil }
-    func rowCountForTesting(_ column: Int) -> Int { rowCount(inColumn: column) }
-    var previewedURLForTesting: URL? { preview.shownURL }
-    var previewStateForTesting: PreviewPanelController.State { preview.state }
-    var isPreviewShowAnywayVisibleForTesting: Bool { preview.isShowAnywayVisibleForTesting }
-    func pressPreviewShowAnywayForTesting() { preview.pressShowAnywayForTesting() }
-    var previewAutoresizesForTesting: Bool { _ = preview.view; return preview.autoresizesForTesting }
-    var previewStartFrameForTesting: NSRect { _ = preview.view; return preview.startFrameForTesting }
-    func simulateClickForTesting() { browserClicked(nil) }
-    var isPreviewCloseButtonHiddenForTesting: Bool { _ = preview.view; return preview.isCloseButtonHiddenForTesting }
 }

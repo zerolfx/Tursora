@@ -5,54 +5,30 @@ import AppKit
 /// the pure comparator and wording first, then the stored column set, then the
 /// real list — header menu, Size column text, Size sorting and cancellation.
 enum SortColumnSizesSmokeTests: SmokeSuite {
+    static let name = "Sort columns and sizes"
     static let checkPrefix = "sort/columns/sizes: "
 
-    static func run(completion: @escaping () -> Void) {
-        Task { @MainActor in
-            print("== sort keys, list columns and folder sizes ==")
-            comparatorDates()
-            sortKeyCatalog()
-            itemCountWording()
-            menus()
-            do {
-                let fixture = try SmokeFixtures.temporaryDirectory("sort-columns-sizes")
-                    .resolvingSymlinksInPath()
-                defer { try? FileManager.default.removeItem(at: fixture) }
-                try columnPersistence(fixture: fixture)
-                let dates = try makeDateFixture(fixture)
-                let sizes = try makeSizeFixture(fixture)
-                try await folderMetrics(sizes)
-                try await cancellation(sizes)
-                try await longListing(fixture)
-                try await changeDuringWalk(fixture)
-                try await nestedFolderCounts(fixture)
-                try await expandedTree(fixture)
-                try await sorting(dates)
-                try await foldersInterleave(fixture)
-                try await listColumns(dates)
-                try await sizeColumn(sizes, other: dates)
-                try await movedNameColumn(fixture)
-                groupBuckets()
-                try await metricsKeepScroll(fixture)
-                completion()
-            } catch let failure as SmokeFailure {
-                fail(failure.description)
-            } catch {
-                fail("fixtures complete", error.localizedDescription)
-            }
-        }
+    @MainActor static func run() async throws {
+        comparatorDates()
+        sortKeyCatalog()
+        itemCountWording()
+        menus()
+        groupBuckets()
+        try await inOwnWorkspaces("sort-columns-sizes", arrangements, columnPersistence, folderMetrics, cancellation, longListing, changeDuringWalk,
+                                  nestedFolderCounts, expandedTree, sorting, foldersInterleave, listColumns, sizeColumn,
+                                  movedNameColumn, metricsKeepScroll)
     }
 
     // MARK: - Pure comparator
 
-    /// `DirectoryModel.compareDates` is the whole rule for the three keys
+    /// `Arrangement.compareDates` is the whole rule for the three keys
     /// Finder added after Date Modified: equal dates fall back to the name,
     /// and an item with no date stays at the bottom in *both* directions.
     private static func comparatorDates() {
         let early = Date(timeIntervalSince1970: 1_000)
         let late = Date(timeIntervalSince1970: 2_000)
         func order(_ a: Date?, _ b: Date?, nameAscending: Bool = true, ascending: Bool = true) -> Bool {
-            DirectoryModel.compareDates(a, b, nameAscending: nameAscending, ascending: ascending)
+            Arrangement.compareDates(a, b, nameAscending: nameAscending, ascending: ascending)
         }
         check("an earlier date leads when ascending", order(early, late))
         check("an earlier date follows when descending", !order(early, late, ascending: false))
@@ -91,13 +67,64 @@ enum SortColumnSizesSmokeTests: SmokeSuite {
               == ByteCountFormatter.string(fromByteCount: 5_000, countStyle: .file))
     }
 
+    /// What a listing shows and in what order, without a pane around it.
+    @MainActor private static func arrangements(_ workspace: SmokeWorkspace) async throws {
+        for (name, bytes) in [("a.txt", 9), ("m.txt", 1), (".hidden.txt", 5)] {
+            try workspace.file(name, String(repeating: "x", count: bytes))
+        }
+        try workspace.folder("folder")
+        let items = try LocalFileProvider().listDirectory(workspace.root)
+        func names(_ arrangement: Arrangement, folderSize: Int64? = nil) -> [String] {
+            items.filter(arrangement.includes)
+                .sorted { arrangement.areInOrder($0, $1) { $0.isNavigable ? folderSize : $0.size } }.map(\.name)
+        }
+        check("folders lead under Name in either direction, without hidden items",
+              names(.init()) == ["folder", "a.txt", "m.txt"] && names(.init(ascending: false)) == ["folder", "m.txt", "a.txt"])
+        check("showing hidden items adds them to the same order",
+              names(.init(showHidden: true)) == ["folder", ".hidden.txt", "a.txt", "m.txt"])
+        check("a measured folder takes its place under Size, one nothing is known about stays below everything",
+              names(.init(sortKey: .size), folderSize: 5) == ["m.txt", "folder", "a.txt"]
+              && names(.init(sortKey: .size)) == ["folder", "m.txt", "a.txt"]
+              && names(.init(sortKey: .size, ascending: false)) == ["a.txt", "m.txt", "folder"])
+
+        let model = DirectoryModel(provider: LocalFileProvider())
+        model.load(workspace.root)
+        await waitUntil("the arranged folder is listed") { model.items.count == 3 }
+        var changes = 0
+        model.onChange = { changes += 1 }
+        model.folderSizes.onUpdate = nil
+        defer { model.onChange = nil; model.folderSizes.cancel() }
+        model.arrangement = Arrangement()
+        model.setSort(key: .name, ascending: true)
+        check("setting the arrangement a listing already has does not redraw it", changes == 0)
+        model.setSort(key: .size, ascending: false)
+        check("a new key and direction arrive in one redraw", changes == 1 && model.items.first?.name == "a.txt")
+        model.arrangement = .init(showHidden: true, groupKey: .kind)
+        check("so does a whole new arrangement",
+              changes == 2 && model.isGrouped && model.items.map(\.name) == ["folder", ".hidden.txt", "a.txt", "m.txt"])
+        model.nameFilter = "m.txt"
+        check("the filter hides items without changing the arrangement or the number it hides them from",
+              model.items.map(\.name) == ["m.txt"] && model.unfilteredCount == 4 && model.arrangement == .init(showHidden: true, groupKey: .kind))
+    }
+
     // MARK: - Menus
 
-    @MainActor private static func menus() {
-        guard let view = NSApp.mainMenu?.items.first(where: { $0.title == "View" })?.submenu,
-              let sort = view.items.first(where: { $0.title == "Sort By" })?.submenu else {
-            fail("the View menu carries Sort By")
+    @MainActor private static func viewSubmenu(_ title: String) -> NSMenu {
+        guard let menu = NSApp.mainMenu?.item(withTitle: "View")?.submenu?.item(withTitle: title)?.submenu else {
+            fail("the View menu carries \(title)")
         }
+        return menu
+    }
+
+    /// Runs a menu item's own action, as choosing it does.
+    @MainActor private static func choose(_ title: String, in menu: NSMenu) {
+        let index = menu.indexOfItem(withTitle: title)
+        guard index >= 0 else { fail("the menu offers \(title)", menu.items.map(\.title).joined(separator: " | ")) }
+        menu.performActionForItem(at: index)
+    }
+
+    @MainActor private static func menus() {
+        let sort = viewSubmenu("Sort By")
         let titles = sort.items.filter { $0.action == #selector(MainWindowController.sortBy(_:)) }.map(\.title)
         check("View ▸ Sort By offers Finder's seven keys",
               titles == ["Name", "Date Modified", "Date Created", "Date Last Opened", "Date Added", "Size", "Kind"],
@@ -105,16 +132,14 @@ enum SortColumnSizesSmokeTests: SmokeSuite {
         for (title, raw) in [("Date Created", "dateCreated"), ("Date Last Opened", "dateLastOpened"),
                              ("Date Added", "dateAdded")] {
             check("Sort By ▸ \(title) carries \(raw)",
-                  sort.items.first { $0.title == title }?.representedObject as? String == raw)
+                  sort.item(withTitle: title)?.representedObject as? String == raw)
         }
-        guard let settings = view.items.first(where: { $0.title == "Folder View Settings" })?.submenu else {
-            fail("View ▸ Folder View Settings exists")
-        }
+        let settings = viewSubmenu("Folder View Settings")
         check("Folder View Settings carries Finder's \"Calculate all sizes\"",
               settings.items.contains { $0.title == "Calculate all sizes"
                   && $0.action == #selector(MainWindowController.toggleCalculateAllSizes(_:)) },
               settings.items.map(\.title).joined(separator: ", "))
-        let columns = FileListViewController.optionalColumns.map(\.title)
+        let columns = ListColumn.optional.map(\.title)
         check("the optional columns are Finder's, in Finder's Show Columns order",
               columns == ["Date Modified", "Date Created", "Date Last Opened", "Date Added", "Size", "Kind"],
               columns.joined(separator: ", "))
@@ -122,15 +147,13 @@ enum SortColumnSizesSmokeTests: SmokeSuite {
 
     // MARK: - Stored columns
 
-    private static func columnPersistence(fixture: URL) throws {
+    @MainActor private static func columnPersistence(_ workspace: SmokeWorkspace) throws {
         var properties = DirectoryViewProperties()
         check("a folder starts with Finder's three default columns beside Name",
               properties.listColumns == ["dateModified", "kind", "size"], properties.listColumns.joined(separator: ", "))
         check("\"Calculate all sizes\" is off by default", !properties.calculateAllSizes)
 
-        let file = fixture.appendingPathComponent("columns.json")
-        let store = DirectoryViewPropertiesStore(fileURL: file)
-        defer { try? store.flush() }
+        let store = workspace.viewProperties
         properties.listColumns = ["size", "dateAdded", "dateCreated"]
         properties.calculateAllSizes = true
         properties.sortKey = .dateLastOpened
@@ -138,8 +161,7 @@ enum SortColumnSizesSmokeTests: SmokeSuite {
         store.save(properties, forKey: "/fixture")
         try store.flush()
 
-        let reopened = DirectoryViewPropertiesStore(fileURL: file)
-        let read = reopened.properties(forKey: "/fixture")
+        let read = DirectoryViewPropertiesStore(fileURL: store.fileURL).properties(forKey: "/fixture")
         check("the visible column set survives a store round-trip",
               read.listColumns == ["dateAdded", "dateCreated", "size"], read.listColumns.joined(separator: ", "))
         check("\"Calculate all sizes\" survives a store round-trip", read.calculateAllSizes)
@@ -176,20 +198,27 @@ enum SortColumnSizesSmokeTests: SmokeSuite {
 
     // MARK: - Fixtures
 
-    private struct DateFixture {
+    @MainActor private struct SizeFixture {
         let root: URL
-        let store: URL
-    }
-
-    private struct SizeFixture {
-        let root: URL
-        let store: URL
         let empty: URL
         let wide: URL
         let deep: URL
         /// Bytes the recursive walk must report for `wide` and `deep`.
-        let wideBytes: Int64
-        let deepBytes: Int64
+        let wideBytes: Int64 = 6
+        let deepBytes: Int64 = 5_000
+
+        init(in workspace: SmokeWorkspace) throws {
+            empty = try workspace.folder("sizes/Empty")
+            wide = try workspace.folder("sizes/Wide")
+            deep = try workspace.folder("sizes/Deep")
+            root = try workspace.folder("sizes")
+            for index in 1...4 { try workspace.file("sizes/Wide/a\(index).txt", "b") }
+            try workspace.file("sizes/Wide/.hidden", "cc")
+            let big = try workspace.file("sizes/Deep/inner/big.bin", String(repeating: "d", count: 5_000))
+            // A symlink is counted as an entry but contributes no bytes.
+            try FileManager.default.createSymbolicLink(at: wide.appendingPathComponent("link"), withDestinationURL: big)
+            try workspace.file("sizes/zfile.bin", String(repeating: "e", count: 9_000))
+        }
     }
 
     /// Access and creation times are set explicitly; `addedToDirectoryDate` is
@@ -202,10 +231,7 @@ enum SortColumnSizesSmokeTests: SmokeSuite {
         try FileManager.default.setAttributes([.creationDate: created], ofItemAtPath: url.path)
     }
 
-    private static func makeDateFixture(_ fixture: URL) throws -> DateFixture {
-        let manager = FileManager.default
-        let root = fixture.appendingPathComponent("dates", isDirectory: true)
-        try manager.createDirectory(at: root, withIntermediateDirectories: true)
+    @MainActor private static func makeDateFolder(_ workspace: SmokeWorkspace) throws -> URL {
         let base = Date(timeIntervalSince1970: 1_700_000_000)
         // Creation and access order deliberately disagree with the name order.
         let plan: [(String, Bool, TimeInterval, TimeInterval)] = [
@@ -216,44 +242,17 @@ enum SortColumnSizesSmokeTests: SmokeSuite {
             ("gamma.txt", false, 2_000, 4_000),
         ]
         for (name, isDirectory, created, accessed) in plan {
-            let url = root.appendingPathComponent(name, isDirectory: isDirectory)
-            if isDirectory {
-                try manager.createDirectory(at: url, withIntermediateDirectories: true)
-            } else {
-                try Data(repeating: 0x61, count: 8).write(to: url)
-            }
+            let url = try isDirectory ? workspace.folder("dates/" + name) : workspace.file("dates/" + name, "contents")
             try setTimes(url, created: base.addingTimeInterval(created),
                          accessed: base.addingTimeInterval(accessed))
         }
-        return DateFixture(root: root, store: fixture.appendingPathComponent("dates-views.json"))
-    }
-
-    private static func makeSizeFixture(_ fixture: URL) throws -> SizeFixture {
-        let manager = FileManager.default
-        let root = fixture.appendingPathComponent("sizes", isDirectory: true)
-        let empty = root.appendingPathComponent("Empty", isDirectory: true)
-        let wide = root.appendingPathComponent("Wide", isDirectory: true)
-        let deep = root.appendingPathComponent("Deep", isDirectory: true)
-        let inner = deep.appendingPathComponent("inner", isDirectory: true)
-        for url in [empty, wide, inner] {
-            try manager.createDirectory(at: url, withIntermediateDirectories: true)
-        }
-        for index in 1...4 {
-            try Data(repeating: 0x62, count: 1).write(to: wide.appendingPathComponent("a\(index).txt"))
-        }
-        try Data(repeating: 0x63, count: 2).write(to: wide.appendingPathComponent(".hidden"))
-        try Data(repeating: 0x64, count: 5_000).write(to: inner.appendingPathComponent("big.bin"))
-        // A symlink is counted as an entry but contributes no bytes.
-        try manager.createSymbolicLink(at: wide.appendingPathComponent("link"),
-                                       withDestinationURL: inner.appendingPathComponent("big.bin"))
-        try Data(repeating: 0x65, count: 9_000).write(to: root.appendingPathComponent("zfile.bin"))
-        return SizeFixture(root: root, store: fixture.appendingPathComponent("sizes-views.json"),
-                           empty: empty, wide: wide, deep: deep, wideBytes: 6, deepBytes: 5_000)
+        return try workspace.folder("dates")
     }
 
     // MARK: - The calculator on its own
 
-    @MainActor private static func folderMetrics(_ fixture: SizeFixture) async throws {
+    @MainActor private static func folderMetrics(_ workspace: SmokeWorkspace) async throws {
+        let fixture = try SizeFixture(in: workspace)
         guard let empty = FileItem(url: fixture.empty), let wide = FileItem(url: fixture.wide),
               let deep = FileItem(url: fixture.deep) else { fail("the size fixture lists") }
 
@@ -333,7 +332,8 @@ enum SortColumnSizesSmokeTests: SmokeSuite {
 
     /// Navigating away must stop the walk, and the result it was about to
     /// deliver must never land in the directory the user moved to.
-    @MainActor private static func cancellation(_ fixture: SizeFixture) async throws {
+    @MainActor private static func cancellation(_ workspace: SmokeWorkspace) async throws {
+        let fixture = try SizeFixture(in: workspace)
         guard let deep = FileItem(url: fixture.deep), let wide = FileItem(url: fixture.wide) else {
             fail("the size fixture lists for cancellation")
         }
@@ -358,23 +358,16 @@ enum SortColumnSizesSmokeTests: SmokeSuite {
             sizes.metrics(for: wide)?.byteSize == fixture.wideBytes
         }
         check("the cancelled folder never arrives late in the new listing", sizes.metrics(for: deep) == nil)
-
-        sizes.reset()
-        check("a reset forgets every measured folder",
-              sizes.metrics(for: wide) == nil && sizes.displaySize(for: wide) == "--")
     }
 
     /// The cache limit is about folders left behind. Dropping the ones on
     /// screen left them at "--", and under a Size sort asked for them again
     /// without end.
-    @MainActor private static func longListing(_ fixture: URL) async throws {
-        let manager = FileManager.default
+    @MainActor private static func longListing(_ workspace: SmokeWorkspace) async throws {
         let count = 45
-        let roots = ["long-a", "long-b"].map { fixture.appendingPathComponent($0, isDirectory: true) }
-        for root in roots {
-            for index in 0..<count {
-                try manager.createDirectory(at: root.appendingPathComponent("folder-\(index)"), withIntermediateDirectories: true)
-            }
+        let roots = try ["long-a", "long-b"].map { name in
+            for index in 0..<count { try workspace.folder("\(name)/folder-\(index)") }
+            return try workspace.folder(name)
         }
         for key: DirectoryModel.SortKey in [.name, .size] {
             let model = DirectoryModel(provider: LocalFileProvider())
@@ -409,11 +402,9 @@ enum SortColumnSizesSmokeTests: SmokeSuite {
     /// A change reported while a folder is being walked must not be lost: the
     /// walk may already have passed the place that changed, and nothing else
     /// alters the folder's cache key.
-    @MainActor private static func changeDuringWalk(_ fixture: URL) async throws {
-        let outer = fixture.appendingPathComponent("walked", isDirectory: true)
-        let nested = outer.appendingPathComponent("a/b", isDirectory: true)
-        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
-        try Data(repeating: 0x66, count: 100).write(to: nested.appendingPathComponent("first.bin"))
+    @MainActor private static func changeDuringWalk(_ workspace: SmokeWorkspace) async throws {
+        let outer = try workspace.folder("walked"), nested = try workspace.folder("walked/a/b")
+        try workspace.file("walked/a/b/first.bin", String(repeating: "f", count: 100))
         guard let item = FileItem(url: outer) else { fail("the walked fixture lists") }
         let sizes = FolderSizes()
         sizes.calculatesAllSizes = true
@@ -422,7 +413,7 @@ enum SortColumnSizesSmokeTests: SmokeSuite {
         sizes.request([item], allowsRecursiveSizes: true)
         // The walk is over, and its result is queued behind this block.
         sizes.queue.sync {}
-        try Data(repeating: 0x67, count: 900).write(to: nested.appendingPathComponent("second.bin"))
+        try workspace.file("walked/a/b/second.bin", String(repeating: "g", count: 900))
         sizes.invalidate([nested])
         await expectEventually("a change during the walk is measured again", timeout: 5, detail: {
             "\(sizes.metrics(for: item)?.byteSize ?? -1) bytes"
@@ -434,30 +425,25 @@ enum SortColumnSizesSmokeTests: SmokeSuite {
     /// Folders inside an expanded folder are listed after the root's folders
     /// were counted, and need asking for by themselves. The list is driven
     /// without a pane, whose watcher would refresh it a second time.
-    @MainActor private static func nestedFolderCounts(_ fixture: URL) async throws {
-        let manager = FileManager.default
-        let root = fixture.appendingPathComponent("nested-counts", isDirectory: true)
-        let outer = root.appendingPathComponent("outer", isDirectory: true)
-        let inner = outer.appendingPathComponent("inner", isDirectory: true)
-        try manager.createDirectory(at: inner, withIntermediateDirectories: true)
-        for name in ["one", "two"] { try Data().write(to: inner.appendingPathComponent(name)) }
+    @MainActor private static func nestedFolderCounts(_ workspace: SmokeWorkspace) async throws {
+        let inner = try workspace.folder("outer/inner")
+        for name in ["one", "two"] { try workspace.file("outer/inner/" + name) }
         let model = DirectoryModel(provider: LocalFileProvider())
         let list = FileListViewController(model: model)
         _ = list.view
         model.onChange = { [weak list] in list?.reloadData() }
         defer { model.onChange = nil; model.folderSizes.cancel() }
         func text(_ url: URL) -> String { model.node(for: url).map { model.folderSizes.displaySize(for: $0.item) } ?? "not listed" }
-        model.load(root)
+        model.load(workspace.root)
         await waitUntil("nested count fixture listed") { model.items.count == 1 }
         list.expand(model.nodes[0])
         await expectEventually("a folder inside an expanded folder shows its item count", timeout: 5,
                                detail: { text(inner) }) { text(inner) == "2 items" }
 
         // Both changes give the folder a new row or a new date: a new key.
-        let later = outer.appendingPathComponent("later", isDirectory: true)
-        try manager.createDirectory(at: later, withIntermediateDirectories: false)
-        try Data().write(to: inner.appendingPathComponent("three"))
-        try manager.setAttributes([.modificationDate: Date(timeIntervalSinceNow: 60)], ofItemAtPath: inner.path)
+        let later = try workspace.folder("outer/later")
+        try workspace.file("outer/inner/three")
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: 60)], ofItemAtPath: inner.path)
         model.reload()
         await expectEventually("one refresh counts a nested folder that appeared and one that changed", timeout: 5,
                                detail: { "later \(text(later)), inner \(text(inner))" }) {
@@ -468,17 +454,10 @@ enum SortColumnSizesSmokeTests: SmokeSuite {
     /// Option-click opens a whole tree inside one event, and opening its top
     /// folder again reopens all of it. The work has to grow with the tree, not
     /// with its square, so this counts requests and comparisons.
-    @MainActor private static func expandedTree(_ fixture: URL) async throws {
-        let manager = FileManager.default
-        let root = fixture.appendingPathComponent("tree", isDirectory: true)
-        let top = root.appendingPathComponent("top", isDirectory: true)
+    @MainActor private static func expandedTree(_ workspace: SmokeWorkspace) async throws {
         let groups = 20, leaves = 14, folders = 1 + groups * (1 + leaves)
         for group in 0..<groups {
-            for leaf in 0..<leaves {
-                let url = top.appendingPathComponent("group-\(group)/leaf-\(leaf)", isDirectory: true)
-                try manager.createDirectory(at: url, withIntermediateDirectories: true)
-                try Data().write(to: url.appendingPathComponent("file"))
-            }
+            for leaf in 0..<leaves { try workspace.file("top/group-\(group)/leaf-\(leaf)/file") }
         }
         let model = DirectoryModel(provider: LocalFileProvider())
         let list = FileListViewController(model: model)
@@ -493,7 +472,7 @@ enum SortColumnSizesSmokeTests: SmokeSuite {
             }
         }
         func uncounted() -> Int { counts(model.nodes).values.filter { $0 == nil }.count }
-        model.load(root)
+        model.load(workspace.root)
         await waitUntil("the tree fixture is listed and counted") { model.nodes.count == 1 && uncounted() == 0 }
 
         var before = model.folderSizes.requestCount
@@ -515,9 +494,7 @@ enum SortColumnSizesSmokeTests: SmokeSuite {
 
         list.collapse(model.nodes[0])
         check("closing the top folder closes the tree", list.tableView.numberOfRows == 1)
-        let late = top.appendingPathComponent("group-\(groups - 1)/late", isDirectory: true)
-        try manager.createDirectory(at: late, withIntermediateDirectories: false)
-        for name in ["one", "two"] { try Data().write(to: late.appendingPathComponent(name)) }
+        for name in ["one", "two"] { try workspace.file("top/group-\(groups - 1)/late/\(name)") }
         before = model.folderSizes.requestCount
         list.expand(model.nodes[0])
         check("opening it again opens what was open inside", list.isExpanded(model.nodes[0].children[0]))
@@ -536,10 +513,7 @@ enum SortColumnSizesSmokeTests: SmokeSuite {
     /// top only "In windows when sorting by name" (PreferencesWindow.nib), so a
     /// folder modified between two files must land between them. The fixture is
     /// built so that a folders-first comparator cannot produce the right answer.
-    @MainActor private static func foldersInterleave(_ fixture: URL) async throws {
-        let manager = FileManager.default
-        let root = fixture.appendingPathComponent("interleave", isDirectory: true)
-        try manager.createDirectory(at: root, withIntermediateDirectories: true)
+    @MainActor private static func foldersInterleave(_ workspace: SmokeWorkspace) async throws {
         let base = Date(timeIntervalSince1970: 1_700_000_000)
         // Names deliberately disagree with the dates, so a name sort cannot pass by luck.
         let plan: [(String, Bool, TimeInterval)] = [
@@ -548,32 +522,24 @@ enum SortColumnSizesSmokeTests: SmokeSuite {
             ("alpha.txt", false, 200),       // newest
         ]
         for (name, isDirectory, offset) in plan {
-            let url = root.appendingPathComponent(name, isDirectory: isDirectory)
-            if isDirectory { try manager.createDirectory(at: url, withIntermediateDirectories: true) }
-            else { try Data(repeating: 0x61, count: 4).write(to: url) }
-            try manager.setAttributes([.modificationDate: base.addingTimeInterval(offset)], ofItemAtPath: url.path)
+            let url = try isDirectory ? workspace.folder(name) : workspace.file(name, "text")
+            try FileManager.default.setAttributes([.modificationDate: base.addingTimeInterval(offset)], ofItemAtPath: url.path)
         }
-        let store = DirectoryViewPropertiesStore(fileURL: root.appendingPathComponent("views.json"))
-        let wc = MainWindowController(provider: LocalFileProvider(), places: PlacesModel(),
-                                      initialURL: root, viewPropertiesStore: store)
-        defer { closeFixtureWindow(wc, store: store) }
-        wc.window?.setContentSize(NSSize(width: 1100, height: 640))
-        wc.window?.makeKeyAndOrderFront(nil)
-        await listed(wc.browser, at: root)
-        let browser = wc.browser
+        let browser = workspace.openWindow(key: true).browser
+        await listed(browser, at: workspace.root)
         for mode: ViewMode in [.details, .icons] {
             browser.setViewMode(mode)
-            browser.fileList.setSort(key: .dateModified, ascending: true)
+            browser.setSort(key: .dateModified, ascending: true)
             await drainMainQueue()
             check("\(mode): a folder modified between two files sorts between them",
                   browser.model.items.map(\.name) == ["zulu.txt", "middle", "alpha.txt"],
                   browser.model.items.map(\.name).joined(separator: ", "))
-            browser.fileList.setSort(key: .dateModified, ascending: false)
+            browser.setSort(key: .dateModified, ascending: false)
             await drainMainQueue()
             check("\(mode): reversing the date order reverses the folder with it",
                   browser.model.items.map(\.name) == ["alpha.txt", "middle", "zulu.txt"],
                   browser.model.items.map(\.name).joined(separator: ", "))
-            browser.fileList.setSort(key: .name, ascending: true)
+            browser.setSort(key: .name, ascending: true)
             await drainMainQueue()
             check("\(mode): the folder still leads when sorting by name",
                   browser.model.items.map(\.name) == ["middle", "alpha.txt", "zulu.txt"],
@@ -581,22 +547,18 @@ enum SortColumnSizesSmokeTests: SmokeSuite {
         }
     }
 
-    @MainActor private static func sorting(_ fixture: DateFixture) async throws {
-        let store = DirectoryViewPropertiesStore(fileURL: fixture.store)
-        let wc = MainWindowController(provider: LocalFileProvider(), places: PlacesModel(),
-                                      initialURL: fixture.root, viewPropertiesStore: store)
-        defer { closeFixtureWindow(wc, store: store) }
-        wc.window?.setContentSize(NSSize(width: 1100, height: 640))
-        wc.window?.makeKeyAndOrderFront(nil)
-        await listed(wc.browser, at: fixture.root)
+    @MainActor private static func sorting(_ workspace: SmokeWorkspace) async throws {
+        let root = try makeDateFolder(workspace)
+        let wc = workspace.openWindow(at: root, key: true)
         let browser = wc.browser
+        await listed(browser, at: root)
         check("the date fixture listed every entry", browser.model.items.count == 5,
               browser.model.items.map(\.name).joined(separator: ", "))
 
         // Every view shares this model comparator; cover its permutations once.
-        for (key, date) in Self.dateKeys {
+        for (key, date) in dateKeys {
             for ascending in [true, false] {
-                browser.fileList.setSort(key: key, ascending: ascending)
+                browser.setSort(key: key, ascending: ascending)
                 let shown = browser.model.items
                 let expected = expectedOrder(browser.model.allNodes.map(\.item), date: date, ascending: ascending)
                 check("\(key.rawValue)/\(ascending ? "ascending" : "descending"): the listing follows the key",
@@ -611,9 +573,9 @@ enum SortColumnSizesSmokeTests: SmokeSuite {
                                           ascending: true).map(\.displayName)
         for mode in ViewMode.allCases {
             browser.setViewMode(mode)
-            browser.fileList.setSort(key: .dateCreated, ascending: false)
+            browser.setSort(key: .dateCreated, ascending: false)
             await drainMainQueue()
-            browser.fileList.setSort(key: .dateCreated, ascending: true)
+            browser.setSort(key: .dateCreated, ascending: true)
             await expectEventually("\(mode): native file rows follow the changed date order", detail: {
                 "got \(displayedNames(in: browser)) want \(expectedNames)"
             }) {
@@ -623,7 +585,7 @@ enum SortColumnSizesSmokeTests: SmokeSuite {
         }
 
         browser.setViewMode(.details)
-        browser.fileList.setSort(key: .dateCreated, ascending: true)
+        browser.setSort(key: .dateCreated, ascending: true)
         await drainMainQueue()
         check("the fixture's creation dates really were set apart",
               Set(browser.model.items.map { $0.creationDate?.timeIntervalSince1970 ?? 0 }).count >= 3,
@@ -636,7 +598,7 @@ enum SortColumnSizesSmokeTests: SmokeSuite {
 
         // The header itself drives the same change, as a real click would.
         guard let column = browser.fileList.tableView.tableColumn(
-            withIdentifier: FileListViewController.Column.dateAdded.id) else {
+            withIdentifier: ListColumn.dateAdded.id) else {
             fail("the Date Added column exists")
         }
         browser.fileList.tableView.sortDescriptors = [NSSortDescriptor(key: column.identifier.rawValue, ascending: false)]
@@ -647,32 +609,27 @@ enum SortColumnSizesSmokeTests: SmokeSuite {
 
         // The context menu offers the same keys and dispatches through the pane.
         let menu = browser.buildContextMenu(for: [])
-        guard let sort = menu.items.first(where: { $0.title == "Sort By" })?.submenu else {
-            fail("the context menu carries Sort By")
-        }
+        guard let sort = menu.item(withTitle: "Sort By")?.submenu else { fail("the context menu carries Sort By") }
         let titles = sort.items.filter { $0.action != nil && $0.title != "Ascending" }.map(\.title)
         check("the context menu offers the same seven keys",
               titles == ["Name", "Date Modified", "Date Created", "Date Last Opened", "Date Added", "Size", "Kind"],
               titles.joined(separator: ", "))
-        guard let index = sort.items.firstIndex(where: { $0.title == "Date Last Opened" }) else {
-            fail("the context menu carries Date Last Opened")
-        }
-        sort.performActionForItem(at: index)
+        choose("Date Last Opened", in: sort)
         await drainMainQueue()
         check("the context menu's Date Last Opened reaches the model",
               browser.model.sortKey == .dateLastOpened, browser.model.sortKey.rawValue)
 
         // The window menu's own Sort By command, through its real validation.
-        guard let view = NSApp.mainMenu?.items.first(where: { $0.title == "View" })?.submenu,
-              let windowSort = view.items.first(where: { $0.title == "Sort By" })?.submenu,
-              let created = windowSort.items.first(where: { $0.title == "Date Created" }),
-              let action = created.action else { fail("View ▸ Sort By ▸ Date Created exists") }
+        let windowSort = viewSubmenu("Sort By")
+        guard let created = windowSort.item(withTitle: "Date Created"), let action = created.action else {
+            fail("View ▸ Sort By ▸ Date Created exists")
+        }
         let validated = windowSort.items
             .filter { $0.action == #selector(MainWindowController.sortBy(_:)) }
             .allSatisfy { wc.validateMenuItem($0) }
         check("View ▸ Sort By checks the model's current key and nothing else",
-              validated && windowSort.items.first { $0.title == "Date Last Opened" }?.state == .on
-              && windowSort.items.first { $0.title == "Name" }?.state == .off,
+              validated && windowSort.item(withTitle: "Date Last Opened")?.state == .on
+              && windowSort.item(withTitle: "Name")?.state == .off,
               windowSort.items.filter { $0.state == .on }.map(\.title).joined(separator: ", "))
         check("View ▸ Sort By ▸ Date Created dispatches to the window",
               NSApp.sendAction(action, to: wc, from: created))
@@ -695,40 +652,33 @@ enum SortColumnSizesSmokeTests: SmokeSuite {
             let nameOrder = a.name.localizedStandardCompare(b.name)
             let nameAscending = nameOrder == .orderedSame
                 ? a.url.path.compare(b.url.path) == .orderedAscending : nameOrder == .orderedAscending
-            return DirectoryModel.compareDates(a[keyPath: date], b[keyPath: date],
-                                               nameAscending: nameAscending, ascending: ascending)
+            return Arrangement.compareDates(a[keyPath: date], b[keyPath: date],
+                                            nameAscending: nameAscending, ascending: ascending)
         }
     }
 
     // MARK: - The header menu and the stored column set
 
-    @MainActor private static func listColumns(_ fixture: DateFixture) async throws {
-        let store = DirectoryViewPropertiesStore(fileURL: fixture.store.deletingLastPathComponent()
-            .appendingPathComponent("columns-views.json"))
-        let wc = MainWindowController(provider: LocalFileProvider(), places: PlacesModel(),
-                                      initialURL: fixture.root, viewPropertiesStore: store)
-        defer { closeFixtureWindow(wc, store: store) }
-        wc.window?.setContentSize(NSSize(width: 1100, height: 640))
-        wc.window?.makeKeyAndOrderFront(nil)
-        await listed(wc.browser, at: fixture.root)
-        let list = wc.browser.fileList
-        _ = list.view
+    @MainActor private static func listColumns(_ workspace: SmokeWorkspace) async throws {
+        let root = try makeDateFolder(workspace), store = workspace.viewProperties
+        let browser = workspace.openWindow(at: root, key: true).browser
+        await listed(browser, at: root)
+        let list = browser.fileList
 
-        func isHidden(_ column: FileListViewController.Column) -> Bool {
+        func isHidden(_ column: ListColumn) -> Bool {
             list.tableView.tableColumn(withIdentifier: column.id)?.isHidden ?? true
         }
         check("the list still has a header to right-click", list.tableView.headerView != nil)
         check("the header's menu is its own, not the file context menu",
-              list.tableView.headerView?.menu === list.headerMenu.menu
-              && list.tableView.headerView?.menu !== list.tableView.menu)
+              list.tableView.headerView?.menu is ListHeaderMenu && list.tableView.headerView?.menu !== list.tableView.menu)
         check("Name, Date Modified, Size and Kind start visible",
               !isHidden(.name) && !isHidden(.dateModified) && !isHidden(.size) && !isHidden(.kind))
         check("the three new date columns start hidden",
               isHidden(.dateCreated) && isHidden(.dateAdded) && isHidden(.dateLastOpened))
         check("Location stays hidden outside search results", isHidden(.location))
 
-        let menu = list.headerMenu.menu
-        list.headerMenu.rebuild()
+        let menu = list.headerView.menu as! ListHeaderMenu
+        menu.menuNeedsUpdate(menu)
         check("the header menu lists every optional column plus the size option",
               menu.items.map(\.title) == ["Date Modified", "Date Created", "Date Last Opened", "Date Added",
                                           "Size", "Kind", "", "Calculate all sizes"],
@@ -736,84 +686,71 @@ enum SortColumnSizesSmokeTests: SmokeSuite {
         check("Name and Location are never offered",
               !menu.items.contains { $0.title == "Name" || $0.title == "Location" })
         check("a shown column is checked and a hidden one is not",
-              menu.items.first { $0.title == "Size" }?.state == .on
-              && menu.items.first { $0.title == "Date Created" }?.state == .off)
+              menu.item(withTitle: "Size")?.state == .on && menu.item(withTitle: "Date Created")?.state == .off)
 
-        guard let createdIndex = menu.items.firstIndex(where: { $0.title == "Date Created" }) else {
-            fail("the header menu offers Date Created")
-        }
-        menu.performActionForItem(at: createdIndex)
+        choose("Date Created", in: menu)
         check("choosing Date Created shows the column",
-              !isHidden(.dateCreated) && list.visibleColumns.contains("dateCreated"))
-        list.headerMenu.menuNeedsUpdate(menu)
+              !isHidden(.dateCreated) && list.visibleColumns.contains(.dateCreated))
+        menu.menuNeedsUpdate(menu)
         check("reopening the menu shows its checkmark",
-              menu.items.first { $0.title == "Date Created" }?.state == .on)
+              menu.item(withTitle: "Date Created")?.state == .on)
 
-        guard let kindIndex = menu.items.firstIndex(where: { $0.title == "Kind" }) else {
-            fail("the header menu offers Kind")
-        }
-        menu.performActionForItem(at: kindIndex)
+        choose("Kind", in: menu)
         check("choosing a shown column hides it",
-              isHidden(.kind) && !list.visibleColumns.contains("kind"))
-        list.headerMenu.menuNeedsUpdate(menu)
-        check("its checkmark clears", menu.items.first { $0.title == "Kind" }?.state == .off)
+              isHidden(.kind) && !list.visibleColumns.contains(.kind))
+        menu.menuNeedsUpdate(menu)
+        check("its checkmark clears", menu.item(withTitle: "Kind")?.state == .off)
 
-        await expectEventually("the column set is remembered for this folder", detail: {
-            store.properties(forKey: DirectoryViewPropertiesStore.directoryKey(for: fixture.root) ?? "")
-                .listColumns.joined(separator: ", ")
-        }) {
-            store.properties(forKey: DirectoryViewPropertiesStore.directoryKey(for: fixture.root) ?? "")
-                .listColumns == ["dateCreated", "dateModified", "size"]
+        func remembered() -> [String] { store.properties(forKey: DirectoryViewPropertiesStore.directoryKey(for: root)).listColumns }
+        await expectEventually("the column set is remembered for this folder", detail: { remembered().joined(separator: ", ") }) {
+            remembered() == ["dateCreated", "dateModified", "size"]
         }
 
         // Navigating away and back restores it; a sibling keeps the default.
-        let sibling = fixture.root.deletingLastPathComponent()
-        wc.browser.navigate(to: sibling)
-        await listed(wc.browser, at: sibling)
+        browser.navigate(to: workspace.root)
+        await listed(browser, at: workspace.root)
         check("a folder with no record keeps the default columns",
               isHidden(.dateCreated) && !isHidden(.kind),
-              list.visibleColumns.sorted().joined(separator: ", "))
-        wc.browser.navigate(to: fixture.root)
-        await listed(wc.browser, at: fixture.root)
+              list.visibleColumns.map(\.rawValue).sorted().joined(separator: ", "))
+        browser.navigate(to: root)
+        await listed(browser, at: root)
         check("returning restores the remembered columns",
               !isHidden(.dateCreated) && isHidden(.kind),
-              list.visibleColumns.sorted().joined(separator: ", "))
+              list.visibleColumns.map(\.rawValue).sorted().joined(separator: ", "))
 
+        browser.viewSettings.change { $0.listColumns = ["size", "tags"] }
         check("a stored set with an unknown identifier is ignored, not obeyed",
-              { list.setVisibleColumns(["size", "tags"])
-                return list.visibleColumns == ["size"] }(), list.visibleColumns.sorted().joined(separator: ", "))
-        check("the Name column can never be hidden",
-              { list.setColumn(.name, visible: false); return !isHidden(.name) }())
+              list.visibleColumns == [.size], list.visibleColumns.map(\.rawValue).sorted().joined(separator: ", "))
+        check("and kept for the version that knows it", remembered() == ["size", "tags"], "\(remembered())")
+        browser.viewSettings.setColumn(.name, visible: false)
+        check("the Name column can never be hidden", !isHidden(.name))
 
         // "Use Current Settings as Default" carries the columns to new folders.
-        list.setVisibleColumns(["dateAdded", "size"])
-        wc.browser.useCurrentViewAsDefault()
+        browser.viewSettings.change { $0.listColumns = ["dateAdded", "size"] }
+        browser.viewSettings.useAsDefault()
         check("the default view now carries the column set",
               store.defaultProperties.listColumns == ["dateAdded", "size"],
               store.defaultProperties.listColumns.joined(separator: ", "))
-        wc.browser.restoreDirectoryViewDefaults()
+        browser.viewSettings.resetToDefault()
         await drainMainQueue()
         check("restoring this folder to the default applies them",
               !isHidden(.dateAdded) && isHidden(.dateCreated) && isHidden(.kind),
-              list.visibleColumns.sorted().joined(separator: ", "))
+              list.visibleColumns.map(\.rawValue).sorted().joined(separator: ", "))
     }
 
     // MARK: - The Size column in the real list
 
-    @MainActor private static func sizeColumn(_ fixture: SizeFixture, other: DateFixture) async throws {
-        let store = DirectoryViewPropertiesStore(fileURL: fixture.store)
-        let wc = MainWindowController(provider: LocalFileProvider(), places: PlacesModel(),
-                                      initialURL: fixture.root, viewPropertiesStore: store)
-        defer { closeFixtureWindow(wc, store: store) }
-        wc.window?.setContentSize(NSSize(width: 1100, height: 640))
-        wc.window?.makeKeyAndOrderFront(nil)
-        await listed(wc.browser, at: fixture.root)
-        let browser = wc.browser
-        let list = browser.fileList
-        _ = list.view
+    @MainActor private static func sizeColumn(_ workspace: SmokeWorkspace) async throws {
+        let sizes = try SizeFixture(in: workspace), dates = try makeDateFolder(workspace), store = workspace.viewProperties
+        let wc = workspace.openWindow(at: sizes.root, key: true)
+        let browser = wc.browser, list = browser.fileList
+        await listed(browser, at: sizes.root)
 
+        func remembered() -> DirectoryViewProperties {
+            store.properties(forKey: DirectoryViewPropertiesStore.directoryKey(for: sizes.root))
+        }
         func sizeText(_ name: String) -> String? {
-            let column = list.tableView.column(withIdentifier: FileListViewController.Column.size.id)
+            let column = list.tableView.column(withIdentifier: ListColumn.size.id)
             guard column >= 0 else { return nil }
             for row in 0..<list.tableView.numberOfRows
             where (list.tableView.item(atRow: row) as? FileNode)?.item.name == name {
@@ -832,31 +769,29 @@ enum SortColumnSizesSmokeTests: SmokeSuite {
               sizeText("zfile.bin") == ByteCountFormatter.string(fromByteCount: 9_000, countStyle: .file),
               sizeText("zfile.bin") ?? "nil")
 
-        browser.fileList.setSort(key: .size, ascending: true)
+        browser.setSort(key: .size, ascending: true)
         await drainMainQueue()
         check("sorting by Size orders folders by their item count",
               browser.model.items.map(\.name) == ["Empty", "Deep", "Wide", "zfile.bin"],
               browser.model.items.map(\.name).joined(separator: ", "))
 
         // "Calculate all sizes" from the header menu, the way a user reaches it.
-        let menu = list.headerMenu.menu
-        list.headerMenu.rebuild()
-        guard let index = menu.items.firstIndex(where: { $0.title == "Calculate all sizes" }) else {
-            fail("the header menu offers Calculate all sizes")
-        }
+        let menu = list.headerView.menu as! ListHeaderMenu
+        menu.menuNeedsUpdate(menu)
+        let option = menu.item(withTitle: "Calculate all sizes")
         check("it is off and available in an ordinary folder",
-              menu.items[index].state == .off && menu.items[index].isEnabled && browser.canCalculateFolderSizes)
-        menu.performActionForItem(at: index)
-        list.headerMenu.menuNeedsUpdate(menu)
+              option?.state == .off && option?.isEnabled == true && browser.viewSettings.canCalculateAllSizes)
+        choose("Calculate all sizes", in: menu)
+        menu.menuNeedsUpdate(menu)
         check("choosing it turns the option on",
               browser.model.folderSizes.calculatesAllSizes
-              && menu.items.first { $0.title == "Calculate all sizes" }?.state == .on)
+              && menu.item(withTitle: "Calculate all sizes")?.state == .on)
 
         await expectEventually("recursive sizes replace the counts as they arrive", detail: {
             "Wide=\(sizeText("Wide") ?? "nil") Deep=\(sizeText("Deep") ?? "nil")"
         }) {
-            sizeText("Wide") == FolderSizes.byteSizeText(fixture.wideBytes)
-                && sizeText("Deep") == FolderSizes.byteSizeText(fixture.deepBytes)
+            sizeText("Wide") == FolderSizes.byteSizeText(sizes.wideBytes)
+                && sizeText("Deep") == FolderSizes.byteSizeText(sizes.deepBytes)
                 && sizeText("Empty") == FolderSizes.byteSizeText(0)
         }
         await expectEventually("the Size sort reorders itself once the sizes are known", detail: {
@@ -865,14 +800,12 @@ enum SortColumnSizesSmokeTests: SmokeSuite {
             browser.model.items.map(\.name) == ["Empty", "Wide", "Deep", "zfile.bin"]
         }
         check("the option is remembered for this folder",
-              store.properties(forKey: DirectoryViewPropertiesStore.directoryKey(for: fixture.root) ?? "")
-                  .calculateAllSizes)
+              remembered().calculateAllSizes)
 
         // The View menu shows and toggles the same state.
-        guard let view = NSApp.mainMenu?.items.first(where: { $0.title == "View" })?.submenu,
-              let settings = view.items.first(where: { $0.title == "Folder View Settings" })?.submenu,
-              let item = settings.items.first(where: { $0.title == "Calculate all sizes" }),
-              let action = item.action else { fail("View ▸ Folder View Settings ▸ Calculate all sizes exists") }
+        guard let item = viewSubmenu("Folder View Settings").item(withTitle: "Calculate all sizes"), let action = item.action else {
+            fail("View ▸ Folder View Settings ▸ Calculate all sizes exists")
+        }
         check("the menu item reports the folder's current state",
               wc.validateMenuItem(item) && item.state == .on)
         check("the menu item dispatches to the window", NSApp.sendAction(action, to: wc, from: item))
@@ -887,17 +820,15 @@ enum SortColumnSizesSmokeTests: SmokeSuite {
         }
 
         // Navigating away mid-calculation must not deliver into the new folder.
-        list.headerMenu.menuNeedsUpdate(menu)
-        if let on = menu.items.firstIndex(where: { $0.title == "Calculate all sizes" }) {
-            menu.performActionForItem(at: on)
-        }
+        menu.menuNeedsUpdate(menu)
+        choose("Calculate all sizes", in: menu)
         check("the option is on again before navigating away",
               browser.model.folderSizes.calculatesAllSizes)
-        browser.navigate(to: other.root)
-        await listed(browser, at: other.root)
+        browser.navigate(to: dates)
+        await listed(browser, at: dates)
         await drainMainQueue()
         check("the new listing survives the cancelled walk",
-              browser.model.items.count == 5 && browser.currentURL?.standardizedFileURL == other.root.standardizedFileURL,
+              browser.model.items.count == 5 && browser.currentURL?.standardizedFileURL == dates.standardizedFileURL,
               browser.model.items.map(\.name).joined(separator: ", "))
         check("the new folder starts from its own settings, not the previous one's",
               !browser.model.folderSizes.calculatesAllSizes)
@@ -910,44 +841,32 @@ enum SortColumnSizesSmokeTests: SmokeSuite {
               sizeText("Wide") == nil && sizeText("Deep") == nil)
 
         // A split pane and a second tab keep their own column and size state.
-        let page = wc.tabs.currentPage
-        let right = page.split(with: fixture.root)
-        await listed(right, at: fixture.root)
+        let right = wc.tabs.currentPage.split(with: sizes.root)
+        await listed(right, at: sizes.root)
         check("the other pane restored its own remembered size option",
               right.model.folderSizes.calculatesAllSizes
               && right !== browser, "\(right.model.folderSizes.calculatesAllSizes)")
-        right.fileList.setVisibleColumns(["dateLastOpened", "size"])
+        right.viewSettings.change { $0.listColumns = ["dateLastOpened", "size"] }
         check("each pane keeps its own column set",
-              right.fileList.visibleColumns == ["dateLastOpened", "size"]
-              && !browser.fileList.visibleColumns.contains("dateLastOpened"),
-              browser.fileList.visibleColumns.sorted().joined(separator: ", "))
-        // setVisibleColumns restores a set without invoking the user-change callback.
-        right.persistViewProperties()
+              right.fileList.visibleColumns == [.dateLastOpened, .size]
+              && !browser.fileList.visibleColumns.contains(.dateLastOpened),
+              browser.fileList.visibleColumns.map(\.rawValue).sorted().joined(separator: ", "))
         check("the split pane's final column set is saved before teardown",
-              store.properties(forKey: DirectoryViewPropertiesStore.directoryKey(for: fixture.root) ?? "")
-                  .listColumns == ["dateLastOpened", "size"])
+              remembered().listColumns == ["dateLastOpened", "size"])
     }
 
     // MARK: - Columns the user has reordered
 
     /// Dragging a header moves Name away from the first place; renaming must
     /// follow the column, not the place.
-    @MainActor private static func movedNameColumn(_ fixture: URL) async throws {
+    @MainActor private static func movedNameColumn(_ workspace: SmokeWorkspace) async throws {
         let manager = FileManager.default
-        let root = fixture.appendingPathComponent("moved-name", isDirectory: true)
-        try manager.createDirectory(at: root, withIntermediateDirectories: true)
-        let file = root.appendingPathComponent("a.txt"), renamed = root.appendingPathComponent("renamed.txt")
-        try Data("a".utf8).write(to: file)
-        let store = DirectoryViewPropertiesStore(fileURL: fixture.appendingPathComponent("moved-name-views.json"))
-        let wc = MainWindowController(provider: LocalFileProvider(), places: PlacesModel(),
-                                      initialURL: root, viewPropertiesStore: store)
-        defer { closeFixtureWindow(wc, store: store) }
-        wc.window?.setContentSize(NSSize(width: 1300, height: 640))
-        wc.window?.makeKeyAndOrderFront(nil)
-        await listed(wc.browser, at: root)
+        let file = try workspace.file("a.txt", "a"), renamed = workspace.root.appendingPathComponent("renamed.txt")
+        let wc = workspace.openWindow(size: NSSize(width: 1300, height: 640), key: true)
+        await listed(wc.browser, at: workspace.root)
         let list = wc.browser.fileList, table = list.tableView
         table.moveColumn(0, toColumn: 2)
-        let name = table.column(withIdentifier: FileListViewController.Column.name.id)
+        let name = table.column(withIdentifier: ListColumn.name.id)
         check("the Name column has moved", name == 2, "\(name)")
         guard let window = wc.window, table.numberOfRows == 1,
               let cell = table.view(atColumn: name, row: 0, makeIfNecessary: true) as? NSTableCellView,
@@ -972,7 +891,7 @@ enum SortColumnSizesSmokeTests: SmokeSuite {
               list.frameOnScreen(for: file) == window.convertToScreen(table.convert(table.frameOfCell(atColumn: name, row: 0), to: nil)),
               "\(list.frameOnScreen(for: file))")
 
-        list.beginRename(row: 0)
+        list.beginRename(item: wc.browser.model.items[0])
         check("the editor opens in the moved Name cell",
               list.isRenaming && field.currentEditor() != nil && firstField.currentEditor() == nil,
               "renaming \(list.isRenaming), first column edited \(firstField.currentEditor() != nil)")
@@ -1018,18 +937,11 @@ enum SortColumnSizesSmokeTests: SmokeSuite {
 
     /// Folder counts and sizes keep arriving while the user reads: showing them
     /// must not scroll back to the selection, or to the top.
-    @MainActor private static func metricsKeepScroll(_ fixture: URL) async throws {
-        let root = fixture.appendingPathComponent("metrics-scroll")
-        let folders = (0..<120).map { root.appendingPathComponent(String(format: "folder%03d", $0)) }
-        for folder in folders { try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true) }
-        let store = DirectoryViewPropertiesStore(fileURL: fixture.appendingPathComponent("metrics-scroll-views.json"))
-        let window = MainWindowController(provider: LocalFileProvider(), places: PlacesModel(), initialURL: root,
-                                          viewPropertiesStore: store)
-        defer { closeFixtureWindow(window, store: store) }
-        window.window?.setContentSize(NSSize(width: 700, height: 500))
-        window.window?.makeKeyAndOrderFront(nil)
+    @MainActor private static func metricsKeepScroll(_ workspace: SmokeWorkspace) async throws {
+        let folders = try (0..<120).map { try workspace.folder(String(format: "folder%03d", $0)) }
+        let window = workspace.openWindow(size: NSSize(width: 700, height: 500), key: true)
         let pane = window.browser
-        await listed(pane, at: root)
+        await listed(pane, at: workspace.root)
         for key: DirectoryModel.SortKey in [.name, .size] {
             pane.model.setSort(key: key, ascending: true)
             for mode in ViewMode.allCases {
@@ -1043,9 +955,9 @@ enum SortColumnSizesSmokeTests: SmokeSuite {
                 // A column scrolls vertically by itself; the view's own offset
                 // is the horizontal one there.
                 func offset() -> CGFloat {
-                    mode == .columns ? CGFloat(pane.columnView.workspaceColumnOffsets.values.max() ?? -1) : pane.fileView.scrollOffset
+                    mode == .columns ? CGFloat(pane.columnView.columnScrollOffsets.values.max() ?? -1) : pane.fileView.scrollOffset
                 }
-                if mode == .columns { pane.columnView.restoreWorkspaceColumnOffsets([root.path: 400]) }
+                if mode == .columns { pane.columnView.columnScrollOffsets = [workspace.root.path: 400] }
                 else { pane.fileView.scrollOffset = 400 }
                 let before = offset()
                 check("\(label): the listing scrolls", before > 300, "\(before)")
@@ -1070,7 +982,7 @@ enum SortColumnSizesSmokeTests: SmokeSuite {
         switch pane.viewMode {
         case .details:
             let table = pane.fileList.tableView
-            let nameColumn = table.column(withIdentifier: FileListViewController.Column.name.id)
+            let nameColumn = table.column(withIdentifier: ListColumn.name.id)
             guard nameColumn >= 0 else { return [] }
             return (0..<table.numberOfRows).compactMap {
                 (table.view(atColumn: nameColumn, row: $0, makeIfNecessary: true) as? NSTableCellView)?
@@ -1087,32 +999,10 @@ enum SortColumnSizesSmokeTests: SmokeSuite {
             }
         case .columns:
             let columns = pane.columnView
-            return (0..<columns.rowCountForTesting(0)).compactMap {
+            return (0..<columns.rowCount(inColumn: 0)).compactMap {
                 (columns.browser.loadedCell(atRow: $0, column: 0) as? NSCell)?
                     .attributedStringValue.string.trimmingCharacters(in: CharacterSet(charactersIn: "\u{FFFC} "))
             }
-        }
-    }
-
-    @MainActor private static func closeFixtureWindow(
-        _ window: MainWindowController, store: DirectoryViewPropertiesStore
-    ) {
-        // Closing a window need not release panes immediately. Stop their work
-        // and detach callbacks before flushing, including a metrics notification
-        // already queued on main, so nothing saves into the removed fixture.
-        for pane in window.tabs.pages.flatMap(\.panes) {
-            pane.model.folderSizes.cancel()
-            pane.model.onChange = nil
-        }
-        window.close()
-        try? store.flush()
-    }
-
-    @MainActor private static func listed(_ pane: BrowserViewController, at url: URL) async {
-        await waitUntil("directory listing", detail: { "\(pane.currentURL?.path ?? "nil") vs \(url.path)" }) {
-            pane.currentURL?.standardizedFileURL == url.standardizedFileURL
-                && pane.model.url?.standardizedFileURL == url.standardizedFileURL
-                && pane.model.generation > 0 && !pane.isPreparingArchive && !pane.model.isSearchResults
         }
     }
 }

@@ -1,109 +1,7 @@
 import Foundation
-import Darwin
 
-/// One bsdtar run's raw result. Nothing is interpreted here: success is
-/// decided per member from the log (`ArchiveToolVerdict`), never from the exit
-/// status alone, which is archive-wide, and never from `fileExists`.
-struct ArchiveToolRun {
-    let status: Int32
-    let log: String
-}
-
-/// Runs bsdtar. A protocol so the suite can count invocations — "eight
-/// concurrent requests cause one run" is a claim about this seam.
-protocol ArchiveToolRunning: AnyObject {
-    func run(_ arguments: [String], scratch: URL, cancellation: ArchivePreparationCancellation?) throws -> ArchiveToolRun
-}
-
-final class SystemArchiveToolRunner: ArchiveToolRunning {
-    static let shared = SystemArchiveToolRunner()
-    /// A log larger than this is truncated: a batch over a very large folder
-    /// names every entry once, and the verdict needs every line it can get.
-    static let maximumLogBytes = 16 * 1024 * 1024
-
-    private let lock = NSLock()
-    private var count = 0
-    private var mainThreadCount = 0
-    /// Every run started, and those started on the main thread — which must
-    /// stay zero once listing no longer extracts.
-    var invocations: Int { lock.lock(); defer { lock.unlock() }; return count }
-    var mainThreadInvocations: Int { lock.lock(); defer { lock.unlock() }; return mainThreadCount }
-    private var gate: (() -> Void)?
-    /// The members the most recent runs asked for, numbered from 1 like
-    /// `invocations`: the names after `--`, the lines of a `-T` list (read
-    /// now, since the list is deleted after the run) and `--exclude` patterns.
-    private var history: [(number: Int, members: [String])] = []
-    private var recording = false
-    /// Off outside the suite: reading every member list back would cost a
-    /// production run I/O and memory for nothing.
-    var recordsMembersForTesting: Bool {
-        get { lock.lock(); defer { lock.unlock() }; return recording }
-        set { lock.lock(); recording = newValue; if !newValue { history.removeAll() }; lock.unlock() }
-    }
-    /// What every remembered run after the first `invocations` asked for, so
-    /// a failing check can say which members something requested.
-    func membersForTesting(after invocations: Int) -> [[String]] {
-        lock.lock(); defer { lock.unlock() }
-        return history.filter { $0.number > invocations }.map(\.members)
-    }
-
-    private static func members(of arguments: [String]) -> [String] {
-        var members: [String] = []
-        for (index, argument) in arguments.enumerated() where index + 1 < arguments.count {
-            if argument == "-T", let list = try? String(contentsOfFile: arguments[index + 1], encoding: .utf8) {
-                members += list.split(separator: "\n").map(String.init)
-            } else if argument == "--exclude" {
-                members.append("exclude " + arguments[index + 1])
-            }
-        }
-        if let end = arguments.firstIndex(of: "--") { members += arguments[(end + 1)...] }
-        return members
-    }
-    /// Runs on the worker before each run starts, so the suite can hold a real
-    /// pane's request mid-flight. Never set outside the smoke test.
-    var beforeRunForTesting: (() -> Void)? {
-        get { lock.lock(); defer { lock.unlock() }; return gate }
-        set { lock.lock(); gate = newValue; lock.unlock() }
-    }
-
-    func run(_ arguments: [String], scratch: URL, cancellation: ArchivePreparationCancellation?) throws -> ArchiveToolRun {
-        lock.lock()
-        count += 1
-        if Thread.isMainThread { mainThreadCount += 1 }
-        if recording {
-            history.append((count, Self.members(of: arguments)))
-            if history.count > 200 { history.removeFirst(history.count - 200) }
-        }
-        let gate = self.gate
-        lock.unlock()
-        gate?()
-        try cancellation?.checkCancellation()
-        let log = scratch.appendingPathComponent("tool-\(UUID().uuidString).log")
-        FileManager.default.createFile(atPath: log.path, contents: nil)
-        defer { try? FileManager.default.removeItem(at: log) }
-        let errors = try FileHandle(forWritingTo: log)
-        defer { try? errors.close() }
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
-        process.arguments = arguments
-        process.standardInput = FileHandle.nullDevice
-        process.standardOutput = FileHandle.nullDevice
-        // `-v` writes to stderr. A regular file cannot fill and deadlock
-        // waitUntilExit(); a pipe can.
-        process.standardError = errors
-        process.environment = ["PATH": "/usr/bin:/bin", "LANG": "en_US.UTF-8"]
-        if let cancellation { try cancellation.runProcess(process) } else { try process.run() }
-        defer { cancellation?.finishProcess(process) }
-        process.waitUntilExit()
-        let reader = try FileHandle(forReadingFrom: log)
-        defer { try? reader.close() }
-        let data = (try? reader.read(upToCount: Self.maximumLogBytes)) ?? Data()
-        let status = process.terminationReason == .exit ? process.terminationStatus : -1
-        return ArchiveToolRun(status: status, log: String(decoding: data, as: UTF8.self))
-    }
-}
-
-/// Every byte of a lazily mounted archive arrives through here (D95).
+/// The worker of one `ArchiveBrowsingSession`: every byte of its lazily mounted
+/// archive arrives through here (D95).
 ///
 /// bsdtar writes into a private staging directory beside the root, never into
 /// the tree being browsed. Its log is attributed per member, and only a member
@@ -121,19 +19,6 @@ final class ArchiveMaterializer: @unchecked Sendable {
         /// ever set from an attributed member error: a refusal for space, a
         /// cancellation or a source that could not be read go back to absent.
         case failed(String)
-    }
-
-    enum MaterializeError: LocalizedError {
-        case sourceUnreadable(String)
-        /// The archive on disk is no longer the one that was mounted. Never
-        /// sticky: the session is replaced, and the entry is read again.
-        case sourceChanged
-        var errorDescription: String? {
-            switch self {
-            case .sourceUnreadable(let detail): return "The ZIP could not be read. \(detail)"
-            case .sourceChanged: return "This ZIP has changed since it was opened. Open it again to see its current contents."
-            }
-        }
     }
 
     /// What identifies the archive when it could not be cloned at mount — it is
@@ -160,91 +45,80 @@ final class ArchiveMaterializer: @unchecked Sendable {
 
     let tree: ArchiveTree
     private let source: URL
-    private let rootURL: URL
+    let rootURL: URL
     /// `realpath(3)` of the root. `$TMPDIR` lives under `/var`, which is itself
     /// a symbolic link, so a no-follow rename on the `/var` spelling would
     /// refuse every publication.
     private let rootRealPath: String
     private let storageURL: URL
-    private let runner: ArchiveToolRunning
+    private let runner: ArchiveTool.Runner
     /// Read once at mount and stamped on every staged item before it is
     /// published, so an app from a downloaded archive keeps its quarantine.
     private let quarantine: Data?
-    var spaceCheck: (Int64, URL) -> ArchiveBrowsingSession.SessionError?
+    /// Decides whether a batch of this many bytes fits. Injectable so the suite
+    /// can refuse one batch and then allow the retry, which a real disk cannot
+    /// be made to do on demand.
+    var spaceCheck: (Int64, URL) -> ArchiveError?
 
     private let condition = NSCondition()
     private var states: [String: State] = [:] { didSet { stateGeneration &+= 1 } }
     private var stateGeneration = 0
     /// Set by `shutDown`: no new batch starts.
     private var closed = false
-    /// Every run in flight, so `shutDown` can stop each child.
-    private var activeRuns: [UUID: ArchivePreparationCancellation] = [:]
-    var activeRequestCountForTesting: Int {
-        condition.lock(); defer { condition.unlock() }
-        return activeRuns.count
-    }
+    /// Every batch in flight, so `shutDown` can stop its child.
+    private var activeRuns: [UUID: ArchiveCancellation] = [:]
+    var activeRequestCountForTesting: Int { condition.withLock { activeRuns.count } }
     private let drain = DispatchGroup()
     private let sourceIdentity: SourceIdentity?
     private var changedSource = false
     /// The archive was replaced after mount. The session is discarded and the
     /// archive mounted again, rather than read from a file it no longer is.
-    var sourceChanged: Bool { condition.lock(); defer { condition.unlock() }; return changedSource }
+    var sourceChanged: Bool { condition.withLock { changedSource } }
 
     init(tree: ArchiveTree, source: URL, rootURL: URL, storageURL: URL,
-         runner: ArchiveToolRunning = SystemArchiveToolRunner.shared,
+         runner: @escaping ArchiveTool.Runner = ArchiveTool.runner,
          sourceIdentity: SourceIdentity? = nil,
-         spaceCheck: @escaping (Int64, URL) -> ArchiveBrowsingSession.SessionError?) {
+         spaceCheck: @escaping (Int64, URL) -> ArchiveError? = { ArchiveMaterializer.spaceRefusal(forExtracting: $0, into: $1) }) {
         self.tree = tree
         self.source = source
         self.sourceIdentity = sourceIdentity
         self.rootURL = rootURL
-        self.rootRealPath = Self.realPath(rootURL.path)
+        self.rootRealPath = rootURL.path.realPath ?? rootURL.path
         self.storageURL = storageURL
         self.runner = runner
-        self.quarantine = Self.readQuarantine(source)
+        self.quarantine = try? FileOperations.downloadQuarantine(of: source)
         self.spaceCheck = spaceCheck
     }
 
     func state(of path: String) -> State {
-        condition.lock(); defer { condition.unlock() }
-        return states[path] ?? .absent
+        condition.withLock { states[path] ?? .absent }
     }
 
     /// Changes whenever any entry's state does, so an answer computed from
     /// many states — whether a folder is complete — can be kept until then.
     var generation: Int {
-        condition.lock(); defer { condition.unlock() }
-        return stateGeneration
-    }
-
-    var publishedPaths: Set<String> {
-        condition.lock(); defer { condition.unlock() }
-        return Set(states.compactMap { $0.value == .published ? $0.key : nil })
+        condition.withLock { stateGeneration }
     }
 
     /// Published or failed: nothing a new batch should ask for again.
     var settledPaths: Set<String> {
-        condition.lock(); defer { condition.unlock() }
-        return Set(states.compactMap { entry -> String? in
-            switch entry.value {
-            case .published, .failed: return entry.key
-            case .absent, .inFlight: return nil
-            }
-        })
-    }
-
-    /// Where a published entry's bytes are, or nil. Judged from state, never
-    /// from the disk: an existing file is not evidence that it is sound.
-    func publishedURL(for path: String) -> URL? {
-        state(of: path) == .published ? rootURL.appendingPathComponent(path) : nil
+        condition.withLock {
+            Set(states.compactMap { path, state in
+                switch state {
+                case .published, .failed: return path
+                case .absent, .inFlight: return nil
+                }
+            })
+        }
     }
 
     /// Forget sticky failures under a folder, for Reload.
     func forgetFailures(under directory: String) {
-        condition.lock(); defer { condition.unlock() }
         let prefix = directory.isEmpty ? "" : directory + "/"
-        for (path, state) in states where path.hasPrefix(prefix) {
-            if case .failed = state { states[path] = nil }
+        condition.withLock {
+            for (path, state) in states where path.hasPrefix(prefix) {
+                if case .failed = state { states[path] = nil }
+            }
         }
     }
 
@@ -254,54 +128,58 @@ final class ArchiveMaterializer: @unchecked Sendable {
     /// A member already published or failed is left alone; one another batch
     /// is already writing is waited for rather than written twice — libarchive
     /// writes in place, so two writers on one path is a torn read.
-    func materialize(_ plan: ArchiveTree.BatchPlan, cancellation: ArchivePreparationCancellation? = nil) throws {
+    func materialize(_ plan: ArchiveTree.BatchPlan, cancellation: ArchiveCancellation = ArchiveCancellation()) throws {
         try materialize(plan, cancellation: cancellation, retryingOthers: true)
     }
 
-    private func materialize(_ plan: ArchiveTree.BatchPlan, cancellation provided: ArchivePreparationCancellation?,
-                             retryingOthers: Bool) throws {
-        try provided?.checkCancellation()
+    private func materialize(_ plan: ArchiveTree.BatchPlan, cancellation: ArchiveCancellation, retryingOthers: Bool) throws {
+        try cancellation.checkCancellation()
         guard !plan.isEmpty else { return }
-        // Every batch is cancellable, so closing can stop its child, and every
-        // batch is counted, so closing can wait for it before storage goes.
-        let cancellation = provided ?? ArchivePreparationCancellation()
+        try registered(cancellation) { try claimAndRun(plan, cancellation: cancellation, retryingOthers: retryingOthers) }
+    }
+
+    /// Counts `work` for as long as it runs, so closing can stop its child and
+    /// wait for it before storage goes.
+    private func registered<T>(_ cancellation: ArchiveCancellation, _ work: () throws -> T) throws -> T {
         let token = UUID()
-        condition.lock()
-        guard !closed else { condition.unlock(); throw ArchiveBrowsingSession.SessionError.closed }
-        activeRuns[token] = cancellation
-        drain.enter()
-        condition.unlock()
+        try condition.withLock {
+            guard !closed else { throw ArchiveError.closed }
+            activeRuns[token] = cancellation
+            drain.enter()
+        }
         defer {
-            condition.lock()
-            activeRuns[token] = nil
-            condition.unlock()
+            condition.withLock { activeRuns[token] = nil }
             drain.leave()
         }
+        return try work()
+    }
+
+    private func claimAndRun(_ plan: ArchiveTree.BatchPlan, cancellation: ArchiveCancellation, retryingOthers: Bool) throws {
         // Claim what nobody else is doing; note what someone else is.
         var mine = Set<String>()
         var others = Set<String>()
-        condition.lock()
-        for path in plan.publishes {
-            switch states[path] ?? .absent {
-            case .published, .failed: continue
-            case .inFlight: others.insert(path)
-            case .absent: states[path] = .inFlight; mine.insert(path)
+        condition.withLock {
+            for path in plan.publishes {
+                switch states[path] ?? .absent {
+                case .published, .failed: continue
+                case .inFlight: others.insert(path)
+                case .absent: states[path] = .inFlight; mine.insert(path)
+                }
             }
         }
-        condition.unlock()
 
         var outcome: [String: State] = [:]
         defer {
             // Anything claimed and not settled goes back to absent, so an
             // error or a cancellation never strands an entry in flight.
-            condition.lock()
-            for path in mine { states[path] = outcome[path] ?? .absent }
-            condition.broadcast()
-            condition.unlock()
+            condition.withLock {
+                for path in mine { states[path] = outcome[path] ?? .absent }
+                condition.broadcast()
+            }
         }
 
         if !mine.isEmpty {
-            let owned = Self.restricted(plan, to: mine)
+            let owned = plan.restricted(to: mine)
             if let refusal = spaceCheck(owned.bytes, storageURL) { throw refusal }
             outcome = try run(owned, cancellation: cancellation)
         }
@@ -312,7 +190,7 @@ final class ArchiveMaterializer: @unchecked Sendable {
         while others.contains(where: { states[$0] == .inFlight }) {
             if cancellation.isCancelled {
                 condition.unlock()
-                throw ArchiveBrowsingSession.SessionError.cancelled
+                throw ArchiveError.cancelled
             }
             // This subscriber must be able to leave without stopping the
             // owner of the shared bytes or waiting for that owner's tool.
@@ -325,24 +203,26 @@ final class ArchiveMaterializer: @unchecked Sendable {
         // so this caller tries once itself and sees the real outcome, rather
         // than listing a folder that was never filled.
         if retryingOthers, !leftover.isEmpty {
-            try materialize(Self.restricted(plan, to: Set(leftover)), cancellation: cancellation, retryingOthers: false)
+            try materialize(plan.restricted(to: Set(leftover)), cancellation: cancellation, retryingOthers: false)
         }
     }
 
     private func run(_ plan: ArchiveTree.BatchPlan,
-                     cancellation: ArchivePreparationCancellation?) throws -> [String: State] {
+                     cancellation: ArchiveCancellation) throws -> [String: State] {
         try checkSource()
-        let staging = storageURL.appendingPathComponent(".tursora-stage-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: false,
-                                                attributes: [.posixPermissions: 0o700])
-        defer { FileOperations.discardArchiveStorage(staging) }
+        return try FileOperations.withStagingDirectory(in: storageURL, named: ".tursora-stage-") {
+            try run(plan, in: $0, cancellation: cancellation)
+        }
+    }
 
+    private func run(_ plan: ArchiveTree.BatchPlan, in staging: URL,
+                     cancellation: ArchiveCancellation) throws -> [String: State] {
         var outcome: [String: State] = [:]
         var confirmed = Set<String>()
-        func absorb(_ verdict: ArchiveToolVerdict, members: Set<String>) throws {
-            if let failure = verdict.sourceFailure { throw MaterializeError.sourceUnreadable(failure) }
-            for path in verdict.extracted where members.contains(path) { confirmed.insert(path) }
-            for (path, reason) in verdict.failed where members.contains(path) {
+        for request in tree.toolRequests(for: plan) {
+            let verdict = try perform(request, into: staging, cancellation: cancellation)
+            confirmed.formUnion(verdict.extracted.intersection(request.brings))
+            for (path, reason) in verdict.failed where request.brings.contains(path) {
                 outcome[path] = .failed(reason)
                 confirmed.remove(path)
             }
@@ -351,62 +231,35 @@ final class ArchiveMaterializer: @unchecked Sendable {
             }
         }
 
-        // Leaves, one by one with -n.
-        if !plan.leaves.isEmpty {
-            let list = staging.appendingPathComponent(".members-leaves")
-            try Data((plan.leaves.map(\.escaped).joined(separator: "\n") + "\n").utf8).write(to: list)
-            let result = try runner.run(ArchiveTool.extractionArguments(source: source, output: staging, noRecursion: true,
-                                                                          memberList: list), scratch: storageURL,
-                                        cancellation: cancellation)
-            try cancellation?.checkCancellation()
-            try absorb(ArchiveToolVerdict.attribute(log: result.log, members: plan.leaves),
-                       members: Set(plan.leaves.map(\.path)))
-        }
-        // Packages whole, less their inert members.
-        if !plan.packages.isEmpty {
-            let list = staging.appendingPathComponent(".members-packages")
-            // A member spelled differently from its package is named too:
-            // matching is case-sensitive, the volume is not.
-            let members = plan.packages.flatMap { tree.packageMembers($0.path) }
-            try Data((members.joined(separator: "\n") + "\n").utf8).write(to: list)
-            let result = try runner.run(ArchiveTool.extractionArguments(source: source, output: staging, noRecursion: false,
-                                                                          memberList: list, excludes: plan.packageExcludes),
-                                        scratch: storageURL, cancellation: cancellation)
-            try cancellation?.checkCancellation()
-            let spellings = plan.packages.flatMap { tree.packageSpellings($0.path) }
-            try absorb(ArchiveToolVerdict.attribute(log: result.log, members: spellings,
-                                                    packages: plan.packages.map(\.path)),
-                       members: Set(plan.packages.map(\.path)))
-        }
-        // One directory selection.
-        if let selection = plan.selection, !plan.selected.isEmpty {
-            let includes = selection.include.map { [$0] } ?? []
-            let result = try runner.run(ArchiveTool.extractionArguments(source: source, output: staging, noRecursion: false,
-                                                                          excludes: selection.excludes, includes: includes),
-                                        scratch: storageURL, cancellation: cancellation)
-            try cancellation?.checkCancellation()
-            // Anything the selection may announce is a known name, directory
-            // records included, so none of it reads as an unplaced line.
-            let scope = selection.include.map { ArchiveTree.unescape($0) } ?? ""
-            let recursive = !selection.excludes.contains((scope.isEmpty ? "" : ArchiveTree.escapeMember(scope) + "/") + "*/*")
-            // The selected folder announces its own record too (`x F/`).
-            let own = tree.node(at: scope).map { [tree.spelling(of: $0)] } ?? []
-            try absorb(ArchiveToolVerdict.attribute(log: result.log,
-                                                    members: own + tree.spellings(within: scope, recursive: recursive)),
-                       members: Set(plan.selected.map(\.path)))
-        }
-
         // Publish only what the log confirmed, one exclusive rename each.
         // Both spellings go through realpath: no-follow refuses a link in
         // *either* path, and staging sits under `$TMPDIR`, which is under
         // `/var` — itself a symbolic link.
-        let stagingRealPath = Self.realPath(staging.path)
+        let stagingRealPath = staging.path.realPath ?? staging.path
         var openedFolders = Set<String>()
         for path in confirmed.sorted() {
-            try cancellation?.checkCancellation()
+            try cancellation.checkCancellation()
             outcome[path] = publish(path, fromStaging: stagingRealPath, openedFolders: &openedFolders)
         }
         return outcome
+    }
+
+    /// One run of bsdtar, and what its log says about each member.
+    private func perform(_ request: ArchiveToolRequest, into output: URL, cancellation: ArchiveCancellation) throws -> ArchiveToolVerdict {
+        var list: URL?
+        defer { if let list { try? FileManager.default.removeItem(at: list) } }
+        if !request.members.isEmpty {
+            let file = storageURL.appendingPathComponent(".tursora-members-\(UUID().uuidString)")
+            list = file
+            try ArchiveTool.writeMemberList(request.members, to: file)
+        }
+        let result = try runner(ArchiveTool.extractionArguments(source: source, output: output, noRecursion: request.noRecursion,
+                                                                memberList: list, excludes: request.excludes,
+                                                                includes: request.includes), storageURL, cancellation)
+        try cancellation.checkCancellation()
+        let verdict = ArchiveToolVerdict.attribute(log: result.log, members: request.announces, packages: request.packages)
+        if let failure = verdict.sourceFailure { throw ArchiveError.sourceUnreadable(failure) }
+        return verdict
     }
 
     /// Quarantine, then one `renamex_np(RENAME_EXCL | RENAME_NOFOLLOW_ANY)` on
@@ -424,20 +277,21 @@ final class ArchiveMaterializer: @unchecked Sendable {
             // quarantine is not published at all.
             return .failed("Its download quarantine could not be applied.")
         } catch {}
+        // Not through a URL, which would respell an accented name.
         let destination = rootRealPath + "/" + path
-        let lockedMode = FileOperations.unlockStagedFolder(staged.path)
-        let rc = staged.withUnsafeFileSystemRepresentation { from in
-            destination.withCString { to in renamex_np(from!, to, UInt32(RENAME_EXCL | RENAME_NOFOLLOW_ANY)) }
-        }
-        if rc == 0 {
-            if let lockedMode { chmod(destination, lockedMode) }
+        do {
+            try FileOperations.movingStagedItem(staged) {
+                guard renamex_np(staged.path, destination, UInt32(RENAME_EXCL | RENAME_NOFOLLOW_ANY)) == 0 else {
+                    throw posixError(staged)
+                }
+                return URL(fileURLWithPath: destination)
+            }
             return .published
-        }
-        switch errno {
-        case EEXIST: return .published      // another batch got there first
-        case ELOOP: return .failed("It would be written through a symbolic link.")
-        default: return .absent
-        }
+        } catch POSIXError.EEXIST {
+            return .published       // another batch got there first
+        } catch POSIXError.ELOOP {
+            return .failed("It would be written through a symbolic link.")
+        } catch { return .absent }
     }
 
     /// A folder selection leaves staged folders with the modes and access
@@ -474,40 +328,22 @@ final class ArchiveMaterializer: @unchecked Sendable {
     /// what the log confirms counts as extracted. Registered like any batch,
     /// so closing the session stops it and waits for it.
     func extractTransient(_ members: [ArchiveMemberSpelling]) throws -> TransientExtraction {
-        let cancellation = ArchivePreparationCancellation()
-        let token = UUID()
-        condition.lock()
-        guard !closed else { condition.unlock(); throw ArchiveBrowsingSession.SessionError.closed }
-        activeRuns[token] = cancellation
-        drain.enter()
-        condition.unlock()
-        defer {
-            condition.lock()
-            activeRuns[token] = nil
-            condition.unlock()
-            drain.leave()
-        }
-        try checkSource()
-        let bytes = members.reduce(Int64(0)) { $0 + (tree.node(at: $1.path)?.uncompressedSize ?? 0) }
-        if let refusal = spaceCheck(bytes, storageURL) { throw refusal }
-        let directory = storageURL.appendingPathComponent(".tursora-thumbs-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
-                                                attributes: [.posixPermissions: 0o700])
-        do {
-            let list = storageURL.appendingPathComponent(".tursora-thumbs-members-\(token.uuidString)")
-            defer { try? FileManager.default.removeItem(at: list) }
-            try Data((members.map(\.escaped).joined(separator: "\n") + "\n").utf8).write(to: list)
-            let result = try runner.run(ArchiveTool.extractionArguments(source: source, output: directory, noRecursion: true,
-                                                                          memberList: list),
-                                        scratch: storageURL, cancellation: cancellation)
-            try cancellation.checkCancellation()
-            let verdict = ArchiveToolVerdict.attribute(log: result.log, members: members)
-            if let failure = verdict.sourceFailure { throw MaterializeError.sourceUnreadable(failure) }
-            return TransientExtraction(directory: directory, extracted: verdict.extracted.subtracting(verdict.failed.keys),
-                                       failed: verdict.failed)
-        } catch {
-            try? FileManager.default.removeItem(at: directory)
-            throw error
+        let cancellation = ArchiveCancellation()
+        return try registered(cancellation) {
+            try checkSource()
+            let bytes = members.reduce(Int64(0)) { $0 + (tree.node(at: $1.path)?.uncompressedSize ?? 0) }
+            if let refusal = spaceCheck(bytes, storageURL) { throw refusal }
+            let directory = storageURL.appendingPathComponent(".tursora-thumbs-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
+                                                    attributes: [.posixPermissions: 0o700])
+            do {
+                let verdict = try perform(.naming(members), into: directory, cancellation: cancellation)
+                return TransientExtraction(directory: directory, extracted: verdict.extracted.subtracting(verdict.failed.keys),
+                                           failed: verdict.failed)
+            } catch {
+                try? FileManager.default.removeItem(at: directory)
+                throw error
+            }
         }
     }
 
@@ -517,10 +353,10 @@ final class ArchiveMaterializer: @unchecked Sendable {
     /// whether anything was in flight, so the caller knows whether to wait.
     @discardableResult
     func shutDown() -> Bool {
-        condition.lock()
-        closed = true
-        let running = Array(activeRuns.values)
-        condition.unlock()
+        let running = condition.withLock {
+            closed = true
+            return Array(activeRuns.values)
+        }
         running.forEach { $0.cancel() }
         return !running.isEmpty
     }
@@ -531,42 +367,34 @@ final class ArchiveMaterializer: @unchecked Sendable {
 
     /// The last resort before storage a child may be writing into is removed.
     func killActiveRuns() {
-        condition.lock()
-        let running = Array(activeRuns.values)
-        condition.unlock()
-        running.forEach { $0.kill() }
+        condition.withLock { Array(activeRuns.values) }.forEach { $0.kill() }
     }
 
     private func checkSource() throws {
         guard let sourceIdentity else { return }
         guard SourceIdentity(of: source) == sourceIdentity else {
-            condition.lock(); changedSource = true; condition.unlock()
-            throw MaterializeError.sourceChanged
+            condition.withLock { changedSource = true }
+            throw ArchiveError.sourceChanged
         }
     }
 
     // MARK: - Helpers
 
-    static func restricted(_ plan: ArchiveTree.BatchPlan, to paths: Set<String>) -> ArchiveTree.BatchPlan {
-        var owned = plan
-        owned.leaves = plan.leaves.filter { paths.contains($0.path) }
-        owned.packages = plan.packages.filter { paths.contains($0.path) }
-        owned.selected = plan.selected.filter { paths.contains($0.path) }
-        if owned.selected.isEmpty { owned.selection = nil }
-        return owned
-    }
-
-    static func realPath(_ path: String) -> String {
-        var buffer = [CChar](repeating: 0, count: Int(PATH_MAX))
-        return realpath(path, &buffer) != nil ? String(cString: buffer) : path
-    }
-
-    private static func readQuarantine(_ archive: URL) -> Data? {
-        let attribute = "com.apple.quarantine"
-        let length = getxattr(archive.path, attribute, nil, 0, 0, 0)
-        guard length > 0 else { return nil }
-        var data = Data(count: length)
-        let read = data.withUnsafeMutableBytes { getxattr(archive.path, attribute, $0.baseAddress, length, 0, 0) }
-        return read == length ? data : nil
+    /// Staging happens in the user's own temporary directory, so a large
+    /// archive can fill the volume the whole system is running from. The
+    /// listing gives the uncompressed total for the price of one central
+    /// directory read (measured at 0.05 s for 4 000 entries, against 0.57 s to
+    /// extract the same archive), so the cost of asking is small enough to
+    /// always ask.
+    static func spaceRefusal(forExtracting bytes: Int64, into directory: URL) -> ArchiveError? {
+        guard bytes > 0 else { return nil }
+        // Capacity goes through FileManager rather than URL.resourceValues,
+        // which caches for the run-loop pass (AGENTS.md rule 5).
+        guard let attributes = try? FileManager.default.attributesOfFileSystem(forPath: directory.path),
+              let free = (attributes[.systemFreeSize] as? NSNumber)?.int64Value else { return nil }
+        // `Double(Int64.max)` is 2^63, one past the largest Int64.
+        let wanted = Double(bytes) * 1.15
+        let needed = wanted < Double(Int64.max) ? Int64(wanted) : .max
+        return needed > free ? .insufficientSpace(needed: needed, available: free) : nil
     }
 }

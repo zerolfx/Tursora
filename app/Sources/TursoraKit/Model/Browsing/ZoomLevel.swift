@@ -1,30 +1,16 @@
 import Foundation
 
-/// `CaseIterable` so a check can walk every mode instead of listing two by
-/// hand and silently skipping a third.
-enum ViewMode: String, CaseIterable, Codable {
-    case details, icons, columns
-}
-
 /// Dolphin-style zoom steps. Each view mode has its own ladder of icon sizes;
-/// each directory property record keeps a separate step for both modes.
+/// each directory property record keeps a separate step for each.
 enum ZoomLevel {
     static let iconSizes: [CGFloat] = [32, 48, 64, 80, 96, 128, 160, 192, 256, 320, 384, 512]
+    /// Columns are rows too, so they share the list ladder.
     static let detailsSizes: [CGFloat] = [16, 22, 32, 48, 64]
-    /// Columns are rows too, so they share the list ladder; Finder's column
-    /// view defaults to a 24 pt row, which is the 22 pt icon step here.
-    static let columnsSizes: [CGFloat] = detailsSizes
 
-    /// Every accessor here is a `switch` on purpose. Two of them used to be
-    /// ternaries that disagreed on the fall-through case — `== .icons` in one,
-    /// `== .details` in the other — so a third mode read one ladder's index
-    /// against the other ladder's length. The compiler now refuses a mode
-    /// that any of them forgets.
     static func sizes(for mode: ViewMode) -> [CGFloat] {
         switch mode {
         case .icons: return iconSizes
-        case .details: return detailsSizes
-        case .columns: return columnsSizes
+        case .details, .columns: return detailsSizes
         }
     }
 

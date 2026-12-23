@@ -6,31 +6,21 @@ import UniformTypeIdentifiers
 /// another application a partial folder. Listing names must also survive a
 /// read boundary inside a UTF-8 character.
 enum ArchiveExportSmokeTests: SmokeSuite {
+    static let name = "Archive export"
     static let checkPrefix = "archive export: "
 
-    static func run(completion: @escaping () -> Void) {
-        Task { @MainActor in
-            var root: URL?
-            var mounted: [URL] = []
-            defer {
-                mounted.forEach { ArchiveWorkspace.shared.discard(archive: $0) }
-                if let root { try? FileManager.default.removeItem(at: root) }
-                completion()
-            }
-            do {
-                let fixture = try SmokeFixtures.temporaryDirectory("archive-export")
-                root = fixture
-                print("== complete archive exports and Unicode listing boundaries ==")
-                try completenessChecks(root: fixture)
-                try listingChecks(root: fixture)
-                try await readOnlyPackageChecks(root: fixture)
-                try await unconfirmedMemberChecks(root: fixture)
-                try await promiseChecks(root: fixture, mounted: &mounted)
-                try await sharingChecks(root: fixture, mounted: &mounted)
-            } catch {
-                check("unexpected error", false, "\(error)")
-            }
+    @MainActor static func run() async throws {
+        let root = try SmokeFixtures.temporaryDirectory("archive-export")
+        defer {
+            try? FileManager.default.removeItem(at: root)
+            ArchiveWorkspace.shared.runEvictionsForTesting()
         }
+        try completenessChecks(root: root)
+        try listingChecks(root: root)
+        try await readOnlyPackageChecks(root: root)
+        try await unconfirmedMemberChecks(root: root)
+        try await promiseChecks(root: root)
+        try await sharingChecks(root: root)
     }
 
     private static func completenessChecks(root: URL) throws {
@@ -38,7 +28,7 @@ enum ArchiveExportSmokeTests: SmokeSuite {
         let clean = ArchiveMaterializationResult(urls: [folder])
         try require("a complete single result keeps its URL", try ArchiveExport.completeURL(in: clean) == folder)
         let missing: [FileOperations.Failure] = ["one.txt", "two.txt"].map {
-            .init(url: folder.appendingPathComponent($0), error: ArchiveBrowsingSession.SessionError.unavailableItem)
+            .init(url: folder.appendingPathComponent($0), error: ArchiveError.unavailableItem)
         }
         do {
             _ = try ArchiveExport.completeURL(in: .init(urls: [folder], failures: missing))
@@ -51,7 +41,7 @@ enum ArchiveExportSmokeTests: SmokeSuite {
         do {
             _ = try ArchiveExport.completeURL(in: .init())
             throw SmokeFailure("an empty result was accepted")
-        } catch ArchiveBrowsingSession.SessionError.unavailableItem {
+        } catch ArchiveError.unavailableItem {
             try require("an empty result cannot be exported", true)
         }
 
@@ -61,18 +51,13 @@ enum ArchiveExportSmokeTests: SmokeSuite {
         let output = root.appendingPathComponent("Published", isDirectory: true)
         try FileOperations.copyArchiveExport(folder, to: output)
         try require("a complete folder is published with its member",
-                    try String(contentsOf: output.appendingPathComponent("member.txt"), encoding: .utf8) == "whole")
+                    output.appendingPathComponent("member.txt").fileText == "whole")
         try Data("existing".utf8).write(to: output.appendingPathComponent("member.txt"))
-        do {
-            try FileOperations.copyArchiveExport(folder, to: output)
-            throw SmokeFailure("an existing promise destination was replaced")
-        } catch is SmokeFailure {
-            throw SmokeFailure("an existing promise destination was replaced")
-        } catch {
-            try require("a failed destination publish preserves the existing folder and removes staging",
-                        try String(contentsOf: output.appendingPathComponent("member.txt"), encoding: .utf8) == "existing"
-                        && !fm.contentsOfDirectory(atPath: root.path).contains { $0.hasPrefix(".tursora-export-") })
-        }
+        var refusal: Error?
+        do { try FileOperations.copyArchiveExport(folder, to: output) } catch { refusal = error }
+        try require("a failed destination publish preserves the existing folder and removes staging",
+                    refusal != nil && output.appendingPathComponent("member.txt").fileText == "existing"
+                    && root.childNames?.contains { $0.hasPrefix(".tursora-export-") } == false, "\(String(describing: refusal))")
     }
 
     private static func listingChecks(root: URL) throws {
@@ -106,79 +91,63 @@ enum ArchiveExportSmokeTests: SmokeSuite {
         let fm = FileManager.default
         let area = root.appendingPathComponent("read-only", isDirectory: true)
         try fm.createDirectory(at: area, withIntermediateDirectories: false)
-        defer { ArchiveSmokeTests.unlock(area) }
-        let archive = area.appendingPathComponent("locked.zip")
-        try ArchiveSmokeTests.zip([.init("Ro.app/", "", mode: 0o40555), .init("Ro.app/c/", "", mode: 0o40555),
-                                   .init("Ro.app/c/x", "whole")]).write(to: archive)
-        let workspace = ArchiveWorkspace(materializationPolicy: .never)
+        defer { SmokeFixtures.unlock(area) }
+        let archive = try SmokeFixtures.writeZip("locked.zip", in: area, [
+            ZIPEntry("Ro.app/", mode: 0o40555), ZIPEntry("Ro.app/c/", mode: 0o40555), ZIPEntry("Ro.app/c/x", "whole"),
+        ])
+        let workspace = ArchiveWorkspace(prefetchesFolders: false)
         defer { workspace.shutdownAll() }
-        let _: ArchiveBrowsingSession = try await withCheckedThrowingContinuation { continuation in
-            workspace.prepare(archive: archive) { continuation.resume(with: $0) }
-        }
+        _ = try await workspace.prepared(archive)
         // On disk already, so this covers the copy alone.
         let source = area.appendingPathComponent("Source.app", isDirectory: true)
         try fm.createDirectory(at: source.appendingPathComponent("c"), withIntermediateDirectories: true)
         try Data("whole".utf8).write(to: source.appendingPathComponent("c/x"))
         for folder in ["c", ""] { try fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: source.appendingPathComponent(folder).path) }
         let copy = area.appendingPathComponent("Copy.app"), promised = area.appendingPathComponent("Promised.app")
-        func leftovers() -> [String] { ((try? fm.contentsOfDirectory(atPath: area.path)) ?? ["?"]).filter { $0.hasPrefix(".tursora-export-") || $0 == "?" } }
-        func attempt(_ work: @escaping () throws -> Void) async -> Error? {
-            await withCheckedContinuation { continuation in
-                DispatchQueue.global(qos: .userInitiated).async {
-                    do { try work(); continuation.resume(returning: nil) } catch { continuation.resume(returning: error) }
-                }
-            }
-        }
+        func leftovers() -> [String] { (area.childNames ?? ["?"]).filter { $0.hasPrefix(".tursora-export-") || $0 == "?" } }
         for (label, destination, work) in [
             ("a read-only folder", copy, { try FileOperations.copyArchiveExport(source, to: copy) }),
             ("a promised read-only package", promised,
              { try ArchiveExport.writePromise(from: archive.appendingPathComponent("Ro.app"), to: promised, workspace: workspace) }),
         ] as [(String, URL, () throws -> Void)] {
-            let failure = await attempt(work)
+            let failure = await errorOffMain(work)
             try require("\(label) is exported whole, with its mode",
-                        (try? String(contentsOf: destination.appendingPathComponent("c/x"), encoding: .utf8)) == "whole"
-                        && ArchiveSmokeTests.mode(destination) == 0o555, "\(String(describing: failure))")
-            let refused = await attempt(work)
+                        destination.appendingPathComponent("c/x").fileText == "whole"
+                        && SmokeFixtures.mode(destination) == 0o555, "\(String(describing: failure))")
+            let refused = await errorOffMain(work)
             try require("\(label) never replaces an existing item, and leaves no staging folder",
                         refused != nil && leftovers().isEmpty, "\(leftovers()) \(String(describing: refused))")
+        }
+    }
+
+    /// What a file promise's own queue would get from this export.
+    private static func errorOffMain(_ work: @escaping () throws -> Void) async -> Error? {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                do { try work(); continuation.resume(returning: nil) } catch { continuation.resume(returning: error) }
+            }
         }
     }
 
     /// The runner's log can omit a member, for example at its size limit.
     /// The extractor wrote the bytes, but the materializer must leave that
     /// member unpublished; the external export then has to fail as well.
-    private final class MissingAnnouncementRunner: ArchiveToolRunning {
-        func run(_ arguments: [String], scratch: URL,
-                 cancellation: ArchivePreparationCancellation?) throws -> ArchiveToolRun {
-            let result = try SystemArchiveToolRunner.shared.run(arguments, scratch: scratch, cancellation: cancellation)
-            let log = result.log.components(separatedBy: "\n").filter { $0 != "x Folder/bad.txt" }.joined(separator: "\n")
-            return ArchiveToolRun(status: result.status, log: log)
-        }
+    private static func dropAnnouncement(_ arguments: [String], scratch: URL, cancellation: ArchiveCancellation) throws -> ArchiveToolRun {
+        let result = try ArchiveTool.runner(arguments, scratch, cancellation)
+        let log = result.log.components(separatedBy: "\n").filter { $0 != "x Folder/bad.txt" }.joined(separator: "\n")
+        return ArchiveToolRun(status: result.status, log: log)
     }
 
     @MainActor private static func unconfirmedMemberChecks(root: URL) async throws {
-        let archive = root.appendingPathComponent("unconfirmed.zip")
-        try SmokeFixtures.zip([("Folder/good.txt", "good"), ("Folder/bad.txt", "unconfirmed")]).write(to: archive)
-        let workspace = ArchiveWorkspace(materializationPolicy: .never, preparer: { source, logical, completion in
-            let cancellation = ArchivePreparationCancellation()
-            FileOperations.prepareArchiveBrowsingSession(archive: source, logicalArchiveURL: logical,
-                                                          runner: MissingAnnouncementRunner(), cancellation: cancellation,
-                                                          completion: completion)
-            return cancellation
-        })
+        let archive = try SmokeFixtures.writeZip("unconfirmed.zip", in: root, [
+            ZIPEntry("Folder/good.txt", "good"), ZIPEntry("Folder/bad.txt", "unconfirmed"),
+        ])
+        let workspace = ArchiveWorkspace(prefetchesFolders: false, runner: dropAnnouncement)
         defer { workspace.shutdownAll() }
-        let session: ArchiveBrowsingSession = try await withCheckedThrowingContinuation { continuation in
-            workspace.prepare(archive: archive) { continuation.resume(with: $0) }
-        }
+        let session = try await workspace.prepared(archive)
         let destination = root.appendingPathComponent("unconfirmed-export", isDirectory: true)
-        let failure: Error? = await withCheckedContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
-                do {
-                    try ArchiveExport.writePromise(from: archive.appendingPathComponent("Folder"), to: destination,
-                                                   workspace: workspace)
-                    continuation.resume(returning: nil)
-                } catch { continuation.resume(returning: error) }
-            }
+        let failure = await errorOffMain {
+            try ArchiveExport.writePromise(from: archive.appendingPathComponent("Folder"), to: destination, workspace: workspace)
         }
         try require("an unconfirmed descendant is reported by name and no partial folder is published",
                     session.materializer.state(of: "Folder/good.txt") == .published
@@ -188,19 +157,10 @@ enum ArchiveExportSmokeTests: SmokeSuite {
                     && !FileManager.default.fileExists(atPath: destination.path), "\(String(describing: failure))")
     }
 
-    @MainActor private static func mountedCorruptFolder(_ name: String, root: URL,
-                                                        mounted: inout [URL]) async throws -> FileItem {
-        let archive = root.appendingPathComponent(name + ".zip")
-        var data = SmokeFixtures.zip([("Folder/good.txt", "good"), ("Folder/bad.txt", "corrupt me")])
-        guard let range = data.range(of: Data("corrupt me".utf8)) else {
-            throw SmokeFailure("the export fixture has no member to corrupt")
-        }
-        data[range.lowerBound] ^= 0xff
-        try data.write(to: archive)
-        mounted.append(archive)
-        let session: ArchiveBrowsingSession = try await withCheckedThrowingContinuation { continuation in
-            ArchiveWorkspace.shared.prepare(archive: archive) { continuation.resume(with: $0) }
-        }
+    /// The item of a folder with one damaged member.
+    @MainActor private static func folderWithDamage(in archive: URL) async throws -> FileItem {
+        try SmokeFixtures.zip([ZIPEntry("Folder/good.txt", "good"), ZIPEntry("Folder/bad.txt", "corrupt me", damaged: true)]).write(to: archive)
+        let session = try await ArchiveWorkspace.shared.prepared(archive)
         guard let entry = try session.entries(in: session.rootURL).first(where: { $0.name == "Folder" }) else {
             throw SmokeFailure("the export fixture has no folder")
         }
@@ -220,9 +180,10 @@ enum ArchiveExportSmokeTests: SmokeSuite {
         }
     }
 
-    @MainActor private static func promiseChecks(root: URL, mounted: inout [URL]) async throws {
-        // ArchiveOpenSmokeTests covers successful real file, folder and package callbacks.
-        let item = try await mountedCorruptFolder("promise-broken", root: root, mounted: &mounted)
+    @MainActor private static func promiseChecks(root: URL) async throws {
+        // ArchiveDragSmokeTests covers successful real file, folder and package callbacks.
+        let archive = root.appendingPathComponent("promise-broken.zip")
+        let item = try await folderWithDamage(in: archive)
         let destination = root.appendingPathComponent("promised-folder", isDirectory: true)
         for attempt in 1...2 {
             let error = try await promiseError(for: item, to: destination)
@@ -232,11 +193,12 @@ enum ArchiveExportSmokeTests: SmokeSuite {
                         && !FileManager.default.fileExists(atPath: destination.path), "\(String(describing: error))")
         }
         try require("settled failures cannot turn a repeated drag into a successful file URL",
-                    item.publishedContentURL != nil && ArchiveExport.publishedURL(for: item.url) == nil)
+                    item.publishedContentURL != nil && ArchiveExport.completeURL(for: item.url) == nil)
     }
 
-    @MainActor private static func sharingChecks(root: URL, mounted: inout [URL]) async throws {
-        let item = try await mountedCorruptFolder("share-broken", root: root, mounted: &mounted)
+    @MainActor private static func sharingChecks(root: URL) async throws {
+        let archive = root.appendingPathComponent("share-broken.zip")
+        let item = try await folderWithDamage(in: archive)
         for attempt in 1...2 {
             guard let provider = ArchiveDragExport.sharingItem(for: item) as? NSItemProvider else {
                 throw SmokeFailure("an incomplete shared folder bypassed its item provider")

@@ -23,7 +23,9 @@ final class TabPage: NSViewController, NSSplitViewDelegate {
     var onActivePaneChanged: ((BrowserViewController) -> Void)?
     var onPaneLocationChanged: ((BrowserViewController, URL) -> Void)?
     var onWorkspaceSessionChanged: (() -> Void)?
-    private(set) var workspaceSplitFraction: Double = 0.5
+    /// The least each pane of a split gets while the window has room for both.
+    private static let minimumPaneWidth: CGFloat = 160
+    private(set) var workspaceSplitFraction = AdjustableSize.splitFraction.standard
     private var isApplyingSplitFraction = false
     private var lastAppliedSplitPosition: CGFloat?
     private var clickMonitor: Any?
@@ -54,10 +56,10 @@ final class TabPage: NSViewController, NSSplitViewDelegate {
 
     /// Open a second pane (at `url`, or a copy of the active location) and make it active.
     @discardableResult
-    func split(with url: URL? = nil, side: PaneSide = .right) -> BrowserViewController {
+    func split(with url: URL? = nil) -> BrowserViewController {
         if isSplit { return inactive! }
         let pane = makePane(at: url ?? active.chromeLocationURL)
-        insert(pane, side: side)
+        insert(pane, side: .right)
         return pane
     }
 
@@ -83,16 +85,12 @@ final class TabPage: NSViewController, NSSplitViewDelegate {
     func closePane(_ pane: BrowserViewController) {
         guard isSplit, let i = panes.firstIndex(where: { $0 === pane }) else { return }
         let wasActive = pane === active
-        // Before the pane leaves `panes`, as in TabsController.closeTab.
-        pane.fileView.endRename(commit: true)
-        pane.addressBar.endEditing(returnFocus: false)
-        pane.searchPanel.cancelPendingSearch()
-        pane.suspendPendingNavigation()
+        pane.leaveWindow()
         panes.remove(at: i)
         if isViewLoaded { detach(pane) }
         removeMonitor()
         activeIndex = 0
-        workspaceSplitFraction = 0.5
+        workspaceSplitFraction = AdjustableSize.splitFraction.standard
         updateIndicators()
         onActivePaneChanged?(active)
         onWorkspaceSessionChanged?()
@@ -114,6 +112,38 @@ final class TabPage: NSViewController, NSSplitViewDelegate {
         guard let other = inactive else { return }
         activate(other)
         view.window?.makeFirstResponder(other.focusView)
+    }
+
+    // MARK: - Name
+
+    private func paneTitle(_ pane: BrowserViewController) -> String {
+        if pane.isSearching {
+            let name = pane.searchSession.request?.trimmedName ?? ""
+            return name.isEmpty ? "Search Results" : "Search: \(name)"
+        }
+        let url = pane.chromeLocationURL
+        return pane.isBrowsingArchive ? url.lastPathComponent : provider.displayName(for: url)
+    }
+
+    /// The names in their places left and right, whichever pane is active, and
+    /// kept apart so the strip can draw a real rule between them instead of
+    /// spelling one with a character (D78).
+    var automaticTabTitle: TabTitle { TabTitle(left: paneTitle(panes[0]), right: isSplit ? paneTitle(panes[1]) : nil) }
+
+    /// A title the user typed replaces both halves and is never split.
+    var tabTitle: TabTitle { customTitle.map(TabTitle.init) ?? automaticTabTitle }
+
+    var tabToolTip: String {
+        let locations = panes.enumerated().map { index, pane in
+            let path = pane.chromeLocationURL.path
+            let location = pane.isSearching
+                ? "\(paneTitle(pane)) — \(pane.searchSession.request?.effectiveRootURL.path ?? path)"
+                : path
+            guard isSplit else { return location }
+            let side = index == 0 ? "Left" : "Right"
+            return "\(side)\(index == activeIndex ? " (active)" : ""): \(location)"
+        }
+        return ([customTitle].compactMap { $0 } + locations).joined(separator: "\n")
     }
 
     // MARK: - Private
@@ -190,14 +220,14 @@ final class TabPage: NSViewController, NSSplitViewDelegate {
         defer { isApplyingSplitFraction = false }
         splitView.layoutSubtreeIfNeeded()
         splitView.adjustSubviews()
-        workspaceSplitFraction = 0.5
+        workspaceSplitFraction = AdjustableSize.splitFraction.standard
         applySplitFraction()
     }
 
     /// Keep the requested ratio across narrow windows and hidden-tab layouts.
     /// A temporary minimum-width constraint must not replace the saved ratio.
     func setWorkspaceSplitFraction(_ fraction: Double) {
-        workspaceSplitFraction = fraction.isFinite ? min(0.99, max(0.01, fraction)) : 0.5
+        workspaceSplitFraction = AdjustableSize.splitFraction.clamped(fraction)
         guard isViewLoaded else { return }
         isApplyingSplitFraction = true
         defer { isApplyingSplitFraction = false }
@@ -207,7 +237,7 @@ final class TabPage: NSViewController, NSSplitViewDelegate {
     private func applySplitFraction() {
         guard splitView.arrangedSubviews.count == 2, splitView.bounds.width > 0 else { return }
         let width = max(0, splitView.bounds.width - splitView.dividerThickness)
-        let minimum = min(CGFloat(160), width / 2)
+        let minimum = min(Self.minimumPaneWidth, width / 2)
         let left = min(width - minimum, max(minimum, width * workspaceSplitFraction))
         lastAppliedSplitPosition = left
         splitView.arrangedSubviews[0].frame = NSRect(x: 0, y: 0, width: left, height: splitView.bounds.height)
@@ -239,17 +269,17 @@ final class TabPage: NSViewController, NSSplitViewDelegate {
         if let applied = lastAppliedSplitPosition, abs(left - applied) < 0.01 { return }
         let fraction = Double(left / width)
         guard fraction.isFinite, abs(fraction - workspaceSplitFraction) > 0.0001 else { return }
-        workspaceSplitFraction = min(0.99, max(0.01, fraction))
+        workspaceSplitFraction = AdjustableSize.splitFraction.clamped(fraction)
         lastAppliedSplitPosition = left
         onWorkspaceSessionChanged?()
     }
 
     func splitView(_ splitView: NSSplitView, constrainMinCoordinate proposedMinimumPosition: CGFloat, ofSubviewAt dividerIndex: Int) -> CGFloat {
-        max(proposedMinimumPosition, 160)
+        max(proposedMinimumPosition, Self.minimumPaneWidth)
     }
 
     func splitView(_ splitView: NSSplitView, constrainMaxCoordinate proposedMaximumPosition: CGFloat, ofSubviewAt dividerIndex: Int) -> CGFloat {
-        min(proposedMaximumPosition, splitView.bounds.width - 160)
+        min(proposedMaximumPosition, splitView.bounds.width - Self.minimumPaneWidth)
     }
 
     private func updateIndicators() {

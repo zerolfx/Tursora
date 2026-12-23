@@ -4,23 +4,21 @@ final class ShortcutsSettingsViewController: NSViewController, NSTableViewDataSo
     let searchField = NSSearchField()
     let tableView = NSTableView()
     let recorder = ShortcutRecorderButton()
-    let message = NSTextField(wrappingLabelWithString: "")
+    let message = NSTextField.detail("")
     let selectionLabel = NSTextField(wrappingLabelWithString: "")
-    let clearButton = NSButton(title: "Clear", target: nil, action: nil)
-    let resetButton = NSButton(title: "Reset", target: nil, action: nil)
-    let resetAllButton = NSButton(title: "Reset All Shortcuts", target: nil, action: nil)
+    private(set) lazy var clearButton = NSButton.push("Clear", target: self, action: #selector(clearSelected(_:)))
+    private(set) lazy var resetButton = NSButton.push("Reset", target: self, action: #selector(resetSelected(_:)))
+    private(set) lazy var resetAllButton = NSButton.push("Reset All Shortcuts", target: self, action: #selector(resetAll(_:)))
     let store: ShortcutStore
     private(set) var visibleActions = ShortcutCatalog.actions
     private(set) var selectedID = ShortcutCatalog.filterID
     private var isUpdatingSelection = false
-    private var observer: NSObjectProtocol?
+    private var observer: NotificationToken?
 
     init(store: ShortcutStore) {
         self.store = store
         super.init(nibName: nil, bundle: nil)
-        observer = store.notificationCenter.addObserver(forName: .tursoraShortcutsChanged, object: store, queue: .main) { [weak self] _ in
-            self?.refresh()
-        }
+        observer = store.notificationCenter.observe(.tursoraShortcutsChanged, object: store, queue: .main) { [weak self] _ in self?.refresh() }
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
@@ -44,32 +42,19 @@ final class ShortcutsSettingsViewController: NSViewController, NSTableViewDataSo
         scroll.documentView = tableView; scroll.hasVerticalScroller = true
         scroll.borderType = .bezelBorder
         selectionLabel.font = .systemFont(ofSize: 12, weight: .semibold)
-        recorder.onChange = { [weak self] shortcut in self?.apply(shortcut) }
+        recorder.onRecord = { [weak self] shortcut in self?.apply(shortcut) ?? false }
         recorder.setAccessibilityLabel("Record selected command shortcut")
-        clearButton.target = self; clearButton.action = #selector(clearSelected(_:))
-        resetButton.target = self; resetButton.action = #selector(resetSelected(_:))
-        resetAllButton.target = self; resetAllButton.action = #selector(resetAll(_:))
-        for button in [clearButton, resetButton, resetAllButton] { button.bezelStyle = .rounded }
-        recorder.widthAnchor.constraint(greaterThanOrEqualToConstant: 150).isActive = true
-        let edit = NSStackView(views: [recorder, clearButton, resetButton, NSView()])
-        edit.orientation = .horizontal; edit.spacing = 8
-        message.font = .systemFont(ofSize: 12); message.textColor = .systemRed
+        let edit = NSStackView.row([recorder, clearButton, resetButton, NSView()])
+        message.textColor = .systemRed
         let footer = NSTextField.detail("Clear the current owner before reusing a shortcut. Escape cancels recording; use Control–Escape or another combination to change archive cancellation. macOS shortcuts and standard text-editing, completion, selection and terminal controls remain managed by their own views.", size: 11)
-        let stack = NSStackView(views: [detail, searchField, scroll, selectionLabel, edit, message, resetAllButton, footer])
-        stack.orientation = .vertical; stack.alignment = .leading; stack.spacing = 12
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(stack)
+        let form = NSStackView.column([detail, searchField, scroll, selectionLabel, edit, message, resetAllButton, footer], spacing: 12)
+        view.pinToEdges(form, insets: .settingsPage)
+        form.stretch([detail, searchField, scroll, selectionLabel, edit, message, footer])
         NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 24),
-            stack.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -24),
-            stack.topAnchor.constraint(equalTo: view.topAnchor, constant: 20),
-            stack.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -20),
+            recorder.widthAnchor.constraint(greaterThanOrEqualToConstant: 150),
             scroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 180),
             message.heightAnchor.constraint(greaterThanOrEqualToConstant: 32),
         ])
-        for row in [detail, searchField, scroll, selectionLabel, edit, message, footer] {
-            row.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-        }
         refresh()
     }
 
@@ -87,9 +72,7 @@ final class ShortcutsSettingsViewController: NSViewController, NSTableViewDataSo
         let category = NSTextField(labelWithString: action.category)
         title.lineBreakMode = .byTruncatingTail
         category.font = .systemFont(ofSize: 10); category.textColor = .secondaryLabelColor
-        let stack = NSStackView(views: [title, category])
-        stack.orientation = .vertical; stack.alignment = .leading; stack.spacing = 1
-        return stack
+        return NSStackView.column([title, category], spacing: 1)
     }
 
     func tableViewSelectionDidChange(_ notification: Notification) {
@@ -122,15 +105,6 @@ final class ShortcutsSettingsViewController: NSViewController, NSTableViewDataSo
         refreshSelection()
     }
 
-    func selectAction(_ id: String) {
-        _ = view
-        guard ShortcutCatalog.action(id) != nil else { return }
-        selectedID = id
-        searchField.stringValue = ""
-        filterCommands("")
-        revealSelectedCommand()
-    }
-
     func revealSelectedCommand() {
         view.layoutSubtreeIfNeeded()
         tableView.scrollRowToVisible(tableView.selectedRow)
@@ -153,31 +127,28 @@ final class ShortcutsSettingsViewController: NSViewController, NSTableViewDataSo
         let action = visibleActions.first { $0.id == selectedID }
         selectionLabel.stringValue = action.map { $0.category + " → " + $0.title } ?? "No matching commands"
         recorder.isEnabled = action != nil; clearButton.isEnabled = action != nil; resetButton.isEnabled = action != nil
-        recorder.shortcut = store.shortcut(for: selectedID) ?? .init(keyEquivalent: "", modifierFlags: [])
+        recorder.shortcut = store.shortcut(for: selectedID)
     }
 
-    @discardableResult
-    private func apply(_ shortcut: AppPreferences.Shortcut?) -> String? {
-        do {
-            try store.set(shortcut, for: selectedID, menu: NSApp.mainMenu)
-            message.stringValue = ""
-            refresh()
-            return nil
-        } catch {
+    /// Saves a change to the selected command, or says why it was refused.
+    private func attempt(_ change: () throws -> Void) -> Bool {
+        do { try change() } catch {
             message.stringValue = error.localizedDescription
-            return error.localizedDescription
+            return false
         }
+        message.stringValue = ""
+        refresh()
+        return true
+    }
+
+    private func apply(_ shortcut: Shortcut?) -> Bool {
+        attempt { try store.set(shortcut, for: selectedID, menu: NSApp.mainMenu) }
     }
 
     @objc func clearSelected(_ sender: Any?) { recorder.stopRecording(); _ = apply(nil) }
-    @objc func resetSelected(_ sender: Any?) {
-        recorder.stopRecording()
-        do { try store.reset(selectedID); message.stringValue = ""; refresh() }
-        catch { message.stringValue = error.localizedDescription }
-    }
+    @objc func resetSelected(_ sender: Any?) { recorder.stopRecording(); _ = attempt { try store.reset(selectedID) } }
     @objc func resetAll(_ sender: Any?) {
         recorder.stopRecording(); store.resetAll(); message.stringValue = ""; refresh()
     }
     override func viewWillDisappear() { super.viewWillDisappear(); recorder.stopRecording() }
-    deinit { if let observer { store.notificationCenter.removeObserver(observer) } }
 }

@@ -1,8 +1,8 @@
 import AppKit
 
-/// The Finder drag behaviours that sit beside `FileOperations.dropOperation`:
-/// which hovered target may spring open, how a ⌘-drag's narrowed mask is
-/// reported back to AppKit, and which drag-source masks the file views offer.
+/// Finder's drag behaviours: what a drop does, which hovered target may spring
+/// open, how a ⌘-drag's narrowed mask is reported back to AppKit, and which
+/// drag-source masks the file views offer.
 ///
 /// Everything here is a pure function of its arguments (plus the archive
 /// registry, which answers whether a location is a read-only ZIP snapshot), so
@@ -29,6 +29,42 @@ enum DragAndDrop {
         return local ? [.copy, .move, .generic] : [.copy, .move, .link, .generic]
     }
 
+    // MARK: - The drop rule
+
+    /// Finder's drop rule, shared by the list, grid, sidebar, folder tree, tab
+    /// strip and breadcrumb: ⌥ forces a copy, ⌘ forces a move even across
+    /// volumes, otherwise the same volume moves and another volume copies; a
+    /// drop onto an item's own folder or onto itself does nothing. A plain drop
+    /// on the Trash moves there from any volume. A ZIP is browsed, never
+    /// written to, so nothing is accepted inside one.
+    ///
+    /// AppKit narrows the drag source's mask by the held modifier, so the
+    /// modifiers arrive here as the mask itself: `.copy` for ⌥ and `.generic`
+    /// for ⌘ (see `sourceMask(readOnly:local:)`).
+    static func dropOperation(for urls: [URL], into destination: URL, sourceMask: NSDragOperation,
+                              merge: FolderMerge = .finder) -> NSDragOperation {
+        guard !urls.isEmpty, !ArchiveWorkspace.shared.locate(destination).isMounted else { return [] }
+        if urls.contains(where: { $0.isSameItem(as: destination) }) { return [] }
+        // An app merged into Applications from the system volume is already
+        // "there": dropping it back on the same pane must not copy it (D117).
+        let alreadyThere = urls.allSatisfy { merge.lists($0, in: destination) }
+        if sourceMask == .copy { return .copy }
+        if alreadyThere { return [] }
+        if sourceMask == .generic { return .move }      // ⌘ moves, whatever the volumes
+        // Move to Trash, which copies nothing across volumes either.
+        if TrashLocation.isTrashDirectory(destination) { return .move }
+        return sameVolume(urls[0], destination) ? .move : .copy
+    }
+
+    /// `destination` may be a link to a folder on another volume, and that folder
+    /// receives the files. A dragged link is itself the item, so it is not followed.
+    private static func sameVolume(_ item: URL, _ destination: URL) -> Bool {
+        let ka: Set<URLResourceKey> = [.volumeIdentifierKey]
+        guard let va = try? item.resourceValues(forKeys: ka).volumeIdentifier,
+              let vb = try? destination.resolvingSymlinksInPath().resourceValues(forKeys: ka).volumeIdentifier else { return false }
+        return va.isEqual(vb)
+    }
+
     /// AppKit hands a ⌘-drag's destination the narrowed mask `.generic`. A
     /// validation method must answer inside that mask or the destination stops
     /// accepting the drag, so report `.generic` where the shared rule decided
@@ -42,53 +78,27 @@ enum DragAndDrop {
     /// the mask AppKit narrowed to.
     static func validationOperation(for urls: [URL], into destination: URL,
                                     sourceMask: NSDragOperation) -> NSDragOperation {
-        validationOperation(FileOperations.dropOperation(for: urls, into: destination, sourceMask: sourceMask),
+        validationOperation(dropOperation(for: urls, into: destination, sourceMask: sourceMask),
                             sourceMask: sourceMask)
     }
 
     // MARK: - Spring-loaded folders
 
-    /// Finder's own spring-loading switches live in the global domain as
-    /// `com.apple.springing.enabled` and `com.apple.springing.delay`; AppKit
-    /// reads them itself and runs the hover timer for every
-    /// `NSSpringLoadingDestination`. Tursora never re-implements the timer, so
-    /// this is only read for diagnostics and for the smoke test's record of
-    /// where the delay comes from.
-    static var systemSpringLoadingEnabled: Bool {
-        UserDefaults.standard.object(forKey: "com.apple.springing.enabled") as? Bool ?? true
-    }
-
-    /// The machine's spring-loading hover delay in seconds, or nil when the
-    /// user has never chosen one (AppKit then uses its own default).
-    static var systemSpringLoadingDelay: TimeInterval? {
-        UserDefaults.standard.object(forKey: "com.apple.springing.delay") as? TimeInterval
-    }
-
     /// Whether hovering `destination` with `urls` may spring that target open.
+    ///
+    /// Finder's `com.apple.springing.*` preferences switch it on and set the
+    /// delay; AppKit reads them and times the hover itself.
     ///
     /// Spring loading follows the drop rule: a target springs open exactly
     /// where a drop would be accepted. On top of that it never fires on a
-    /// file, on a read-only pane, inside an archive, on a dragged item itself,
-    /// or on the folder the dragged items already live in — those are either
-    /// impossible destinations or navigation the user did not ask for. The
-    /// `sourceMask` is included so a ⌥-drag (which the drop rule answers with
-    /// `.copy` even inside the items' own folder) does not spring open there.
+    /// file, on a read-only pane, or on the folder the dragged items already
+    /// live in — those are either impossible destinations or navigation the
+    /// user did not ask for. The last is asked separately, because the drop rule
+    /// answers a ⌥-drag with `.copy` even inside the items' own folder.
     static func canSpringLoad(into destination: URL?, isNavigable: Bool, isReadOnly: Bool,
                               urls: [URL], sourceMask: NSDragOperation) -> Bool {
         guard let destination, isNavigable, !isReadOnly, !urls.isEmpty else { return false }
-        let target = destination.standardizedFileURL
-        if urls.contains(where: { $0.standardizedFileURL == target }) { return false }
-        if urls.allSatisfy({ FolderMerge.finder.lists($0, in: target) }) { return false }
-        if ArchiveWorkspace.shared.containsArchiveLocation(destination) { return false }
-        return !FileOperations.dropOperation(for: urls, into: destination, sourceMask: sourceMask).isEmpty
-    }
-
-    /// `NSSpringLoadingOptions` for a hovered target: enabled where
-    /// `canSpringLoad` holds, disabled everywhere else. Hover activation stays
-    /// on, so the behaviour matches Finder for users without Force Touch.
-    static func springLoadingOptions(into destination: URL?, isNavigable: Bool, isReadOnly: Bool,
-                                     urls: [URL], sourceMask: NSDragOperation) -> NSSpringLoadingOptions {
-        canSpringLoad(into: destination, isNavigable: isNavigable, isReadOnly: isReadOnly,
-                      urls: urls, sourceMask: sourceMask) ? .enabled : .disabled
+        if urls.allSatisfy({ FolderMerge.finder.lists($0, in: destination.standardizedFileURL) }) { return false }
+        return !dropOperation(for: urls, into: destination, sourceMask: sourceMask).isEmpty
     }
 }

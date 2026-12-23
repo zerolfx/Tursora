@@ -3,28 +3,38 @@ import UniformTypeIdentifiers
 @testable import TursoraKit
 
 enum SettingsSmokeTests: SmokeSuite {
-    static func run() {
-        print("== application settings ==")
+    static let name = "Settings"
+
+    @MainActor static func run() async throws {
+        try preferences()
+        try defaultFileManager()
+        defaultFileManagerRefusal()
+    }
+
+    @MainActor private static func preferences() throws {
         let domain = "com.tursora.settings-smoke.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: domain)!
         defer { defaults.removePersistentDomain(forName: domain) }
         let center = NotificationCenter()
-        let store = AppPreferences.Store(defaults: defaults, notificationCenter: center)
+        let store = AppPreferences(defaults: defaults, notificationCenter: center)
+        let keys = ShortcutStore(defaults: defaults, notificationCenter: center)
+        let commandF = Shortcut(keyEquivalent: "f", modifierFlags: .command)
+        func filterShortcut(_ store: ShortcutStore) -> Shortcut? { store.shortcut(for: ShortcutCatalog.filterID) }
+        func refusal(_ shortcut: Shortcut, menu: NSMenu? = nil) -> String? {
+            keys.validationError(shortcut, for: ShortcutCatalog.filterID, menu: menu)
+        }
         check("settings: new installs show extensions with terminal and ZIP browsing enabled",
               store.showFileExtensions && store.experimentalTerminalEnabled && store.experimentalZIPBrowsingEnabled)
-        check("settings: filter defaults to Command F", store.filterShortcut == .defaultFilter)
+        check("settings: filter defaults to Command F", filterShortcut(keys) == commandF)
         check("settings: workspace restoration defaults on", store.restoreWorkspaceOnLaunch)
         let freshController = SettingsWindowController(preferences: store, workspaceStore: WorkspaceSessionStore(fileURL: nil))
+        let fresh = freshController.generalController
         check("settings UI: fresh controls enable both features without saving a choice",
-              freshController.terminalCheckbox.state == .on && freshController.zipCheckbox.state == .on
+              fresh.terminalCheckbox.state == .on && fresh.zipCheckbox.state == .on
               && defaults.object(forKey: "experimentalTerminalEnabled") == nil
               && defaults.object(forKey: "experimentalZIPBrowsingEnabled") == nil)
         freshController.close()
-        let changes = Counter()
-        let observer = center.addObserver(forName: .tursoraPreferencesChanged, object: store, queue: nil) { _ in
-            changes.value += 1
-        }
-        defer { center.removeObserver(observer) }
+        let changes = NotificationCounter(.tursoraPreferencesChanged, from: store, in: center)
         check("settings: reading defaults does not write feature choices",
               defaults.object(forKey: "experimentalTerminalEnabled") == nil
               && defaults.object(forKey: "experimentalZIPBrowsingEnabled") == nil)
@@ -33,84 +43,79 @@ enum SettingsSmokeTests: SmokeSuite {
         check("settings: explicit default choices are saved without unnecessary notifications",
               defaults.object(forKey: "experimentalTerminalEnabled") as? Bool == true
               && defaults.object(forKey: "experimentalZIPBrowsingEnabled") as? Bool == true
-              && changes.value == 0)
+              && changes.count == 0)
         store.showFileExtensions = false
         store.experimentalTerminalEnabled = false
         store.experimentalZIPBrowsingEnabled = false
-        let restored = AppPreferences.Store(defaults: defaults, notificationCenter: center)
+        let restored = AppPreferences(defaults: defaults, notificationCenter: center)
         check("settings: all toggles persist across preference instances",
               !restored.showFileExtensions && !restored.experimentalTerminalEnabled && !restored.experimentalZIPBrowsingEnabled)
-        check("settings: changes publish one notification each", changes.value == 3)
+        check("settings: changes publish one notification each", changes.count == 3)
         store.experimentalTerminalEnabled = false
-        check("settings: unchanged values do not cause redundant refreshes", changes.value == 3)
+        check("settings: unchanged values do not cause redundant refreshes", changes.count == 3)
 
-        let controlI = AppPreferences.Shortcut(keyEquivalent: "i", modifierFlags: .control)
-        let modifiedF = AppPreferences.Shortcut(keyEquivalent: "f", modifierFlags: [.command, .option, .shift])
+        let controlI = Shortcut(keyEquivalent: "i", modifierFlags: .control)
+        let modifiedF = Shortcut(keyEquivalent: "f", modifierFlags: [.command, .option, .shift])
         check("settings: Control and additional Option/Shift shortcut combinations validate",
-              controlI.validationError() == nil && modifiedF.validationError() == nil)
+              refusal(controlI) == nil && refusal(modifiedF) == nil)
         check("settings: typing and Option-only combinations are rejected",
-              AppPreferences.Shortcut(keyEquivalent: "f", modifierFlags: []).validationError() != nil
-              && AppPreferences.Shortcut(keyEquivalent: "f", modifierFlags: .shift).validationError() != nil
-              && AppPreferences.Shortcut(keyEquivalent: "f", modifierFlags: .option).validationError() != nil)
+              refusal(Shortcut(keyEquivalent: "f", modifierFlags: [])) != nil
+              && refusal(Shortcut(keyEquivalent: "f", modifierFlags: .shift)) != nil
+              && refusal(Shortcut(keyEquivalent: "f", modifierFlags: .option)) != nil)
         check("settings: function keys can be assigned while terminal and system shortcuts conflict",
-              AppPreferences.Shortcut(keyEquivalent: "\u{f70b}", modifierFlags: []).validationError() == nil
-              && AppPreferences.Shortcut(keyEquivalent: "\u{f707}", modifierFlags: []).validationError() != nil
-              && AppPreferences.Shortcut(keyEquivalent: " ", modifierFlags: .command).validationError() != nil)
+              refusal(Shortcut(keyEquivalent: "\u{f70b}", modifierFlags: [])) == nil
+              && refusal(Shortcut(keyEquivalent: "\u{f707}", modifierFlags: [])) != nil
+              && refusal(Shortcut(keyEquivalent: " ", modifierFlags: .command)) != nil)
         check("settings: existing app and system shortcuts are reserved",
               [("q", NSEvent.ModifierFlags.command), (",", .command), ("k", .command), ("1", .command),
                ("s", [.control, .command]), ("z", [.shift, .command]), ("`", .command)].allSatisfy {
-                  AppPreferences.Shortcut(keyEquivalent: $0.0, modifierFlags: $0.1).validationError() != nil
+                  refusal(Shortcut(keyEquivalent: $0.0, modifierFlags: $0.1)) != nil
               })
         check("settings: uppercase menu equivalents include Shift",
-              AppPreferences.Shortcut(keyEquivalent: "Z", modifierFlags: .command)
-              == AppPreferences.Shortcut(keyEquivalent: "z", modifierFlags: [.command, .shift]))
+              Shortcut(keyEquivalent: "Z", modifierFlags: .command)
+              == Shortcut(keyEquivalent: "z", modifierFlags: [.command, .shift]))
         check("settings: shortcut display uses standard modifier order", modifiedF.displayString == "⌥⇧⌘F")
-        do { try store.setFilterShortcut(controlI) }
-        catch { check("settings: valid shortcut saves", false) }
+        let shortcutChanges = NotificationCounter(.tursoraShortcutsChanged, from: keys, in: center)
+        try keys.set(controlI, for: ShortcutCatalog.filterID)
         check("settings: custom shortcut persists and publishes changes",
-              restored.filterShortcut == controlI && changes.value == 4)
-        do { try store.setFilterShortcut(AppPreferences.Shortcut(keyEquivalent: "q", modifierFlags: .command)) }
-        catch { /* The existing valid shortcut must survive a rejected edit. */ }
-        check("settings: rejected conflict leaves the previous shortcut intact", store.filterShortcut == controlI && changes.value == 4)
+              filterShortcut(ShortcutStore(defaults: defaults)) == controlI && shortcutChanges.count == 1)
+        try? keys.set(Shortcut(keyEquivalent: "q", modifierFlags: .command), for: ShortcutCatalog.filterID)
+        check("settings: rejected conflict leaves the previous shortcut intact", filterShortcut(keys) == controlI && shortcutChanges.count == 1)
         let menu = NSMenu()
         let extraCommand = NSMenuItem(title: "Additional Command", action: Selector(("extraCommand:")), keyEquivalent: "i")
         extraCommand.keyEquivalentModifierMask = .control
         menu.addItem(extraCommand)
         check("settings: new menu bindings are also checked dynamically",
-              controlI.validationError(in: menu)?.contains("Additional Command") == true)
+              refusal(controlI, menu: menu)?.contains("Additional Command") == true)
         extraCommand.action = Selector(("focusFilter:"))
-        check("settings: the filter does not conflict with its own menu binding", controlI.validationError(in: menu) == nil)
+        check("settings: the filter does not conflict with its own menu binding", refusal(controlI, menu: menu) == nil)
 
-        let controller = SettingsWindowController(preferences: store, workspaceStore: WorkspaceSessionStore(fileURL: nil))
+        let controller = SettingsWindowController(preferences: store, shortcuts: keys, workspaceStore: WorkspaceSessionStore(fileURL: nil))
+        let general = controller.generalController, shortcuts = controller.shortcutsController
         check("settings UI: controls reflect persisted preferences",
-              controller.extensionsCheckbox.state == .off && controller.terminalCheckbox.state == .off
-              && controller.zipCheckbox.state == .off && controller.shortcutRecorder.shortcut == controlI)
-        controller.extensionsCheckbox.state = .on
-        controller.toggleExtensions(controller.extensionsCheckbox)
-        controller.terminalCheckbox.state = .on
-        controller.toggleTerminal(controller.terminalCheckbox)
-        controller.zipCheckbox.state = .on
-        controller.toggleZIPBrowsing(controller.zipCheckbox)
+              general.extensionsCheckbox.state == .off && general.terminalCheckbox.state == .off
+              && general.zipCheckbox.state == .off && shortcuts.recorder.shortcut == controlI)
+        for checkbox in [general.extensionsCheckbox, general.terminalCheckbox, general.zipCheckbox] { checkbox.performClick(nil) }
         check("settings UI: controls apply all three settings immediately",
               store.showFileExtensions && store.experimentalTerminalEnabled && store.experimentalZIPBrowsingEnabled)
-        check("settings UI: startup option initially reflects the stored preference", controller.restoreWorkspaceCheckbox.state == .on)
-        controller.restoreWorkspaceCheckbox.performClick(nil)
-        check("settings UI: startup action persists and refreshes its control", !restored.restoreWorkspaceOnLaunch && controller.restoreWorkspaceCheckbox.state == .off)
+        check("settings UI: startup option initially reflects the stored preference", general.restoreWorkspaceCheckbox.state == .on)
+        general.restoreWorkspaceCheckbox.performClick(nil)
+        check("settings UI: startup action persists and refreshes its control", !restored.restoreWorkspaceOnLaunch && general.restoreWorkspaceCheckbox.state == .off)
         store.restoreWorkspaceOnLaunch = true
-        check("settings UI: externally enabling restoration refreshes Startup", controller.restoreWorkspaceCheckbox.state == .on)
+        check("settings UI: externally enabling restoration refreshes Startup", general.restoreWorkspaceCheckbox.state == .on)
         check("settings UI: recorder applies a valid shortcut",
-              controller.shortcutRecorder.record(keyEquivalent: "f", modifierFlags: [.command, .option, .shift])
-              && store.filterShortcut == modifiedF)
+              shortcuts.recorder.record(keyEquivalent: "f", modifierFlags: [.command, .option, .shift])
+              && filterShortcut(keys) == modifiedF)
         check("settings UI: recorder rejects conflicts with inline explanation",
-              !controller.shortcutRecorder.record(keyEquivalent: "q", modifierFlags: .command)
-              && !controller.shortcutMessage.stringValue.isEmpty && store.filterShortcut == modifiedF)
-        controller.resetShortcut(nil)
+              !shortcuts.recorder.record(keyEquivalent: "q", modifierFlags: .command)
+              && !shortcuts.message.stringValue.isEmpty && filterShortcut(keys) == modifiedF)
+        shortcuts.resetSelected(nil)
         check("settings UI: Reset restores Command F and clears the error",
-              store.filterShortcut == .defaultFilter && controller.shortcutRecorder.shortcut == .defaultFilter
-              && controller.shortcutMessage.stringValue.isEmpty)
+              filterShortcut(keys) == commandF && shortcuts.recorder.shortcut == commandF
+              && shortcuts.message.stringValue.isEmpty)
         store.experimentalTerminalEnabled = false
-        check("settings UI: external preference changes refresh controls", controller.terminalCheckbox.state == .off)
-        let terminalPage = controller.terminalSettingsController
+        check("settings UI: external preference changes refresh controls", general.terminalCheckbox.state == .off)
+        let terminalPage = controller.terminalController
         check("settings UI: switching the panel off makes the Terminal page inert",
               !terminalPage.isAvailable && !terminalPage.shellMode.isEnabled && !terminalPage.fontPicker.isEnabled
               && !terminalPage.resetButton.isEnabled && !terminalPage.unavailableNote.isHidden)
@@ -118,47 +123,42 @@ enum SettingsSmokeTests: SmokeSuite {
         check("settings UI: switching the panel on hands the Terminal page back",
               terminalPage.isAvailable && terminalPage.shellMode.isEnabled && terminalPage.fontPicker.isEnabled
               && terminalPage.resetButton.isEnabled && terminalPage.unavailableNote.isHidden)
-        controller.shortcutRecorder.startRecording(nil)
-        let recordedEvent = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .control,
-                                            timestamp: 0, windowNumber: 0, context: nil,
-                                            characters: "i", charactersIgnoringModifiers: "i", isARepeat: false, keyCode: 34)!
-        controller.shortcutRecorder.keyDown(with: recordedEvent)
+        func press(_ key: String, _ modifiers: NSEvent.ModifierFlags, keyCode: UInt16) {
+            shortcuts.recorder.keyDown(with: NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0, windowNumber: 0, context: nil,
+                characters: key, charactersIgnoringModifiers: key, isARepeat: false, keyCode: keyCode)!)
+        }
+        shortcuts.recorder.startRecording(nil)
+        press("i", .control, keyCode: 34)
         check("settings UI: a recorded keyboard event persists the combination and stops capture",
-              store.filterShortcut == controlI && !controller.shortcutRecorder.isRecording)
-        controller.shortcutRecorder.startRecording(nil)
-        let escape = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
-                                     timestamp: 0, windowNumber: 0, context: nil,
-                                     characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53)!
-        controller.shortcutRecorder.keyDown(with: escape)
+              filterShortcut(keys) == controlI && !shortcuts.recorder.isRecording)
+        shortcuts.recorder.startRecording(nil)
+        press("\u{1b}", [], keyCode: 53)
         check("settings UI: Escape cancels recording without changing the shortcut",
-              store.filterShortcut == controlI && !controller.shortcutRecorder.isRecording)
-        controller.resetShortcut(nil)
+              filterShortcut(keys) == controlI && !shortcuts.recorder.isRecording)
+        shortcuts.resetSelected(nil)
         controller.window?.contentView?.layoutSubtreeIfNeeded()
-        let controls = [controller.restoreWorkspaceCheckbox, controller.extensionsCheckbox, controller.terminalCheckbox, controller.zipCheckbox]
+        let controls = [general.restoreWorkspaceCheckbox, general.extensionsCheckbox, general.terminalCheckbox, general.zipCheckbox]
         check("settings UI: every General section is reachable within the scroll viewport",
               controls.allSatisfy { control in
-                  guard let content = controller.window?.contentView else { return false }
+                  guard let content = controller.window?.contentView, let clip = control.enclosingScrollView?.contentView else { return false }
                   control.scrollToVisible(control.bounds)
                   content.layoutSubtreeIfNeeded()
                   let rect = control.convert(control.bounds, to: content)
-                  let clip = controller.generalScrollView.contentView
                   return content.bounds.contains(rect) && clip.bounds.contains(control.convert(control.bounds, to: clip))
                       && rect.width > 300 && rect.height >= 14
               })
         defaults.set("q", forKey: "filterShortcutKey")
         defaults.set(NSEvent.ModifierFlags.command.rawValue, forKey: "filterShortcutModifiers")
-        check("settings: invalid persisted shortcut safely falls back", store.filterShortcut == .defaultFilter)
+        check("settings: invalid persisted shortcut safely falls back", filterShortcut(keys) == commandF)
         controller.close()
-        defaultFileManager()
     }
-
-    private final class Counter { var value = 0 }
 
     /// The default-folder-handler setting. The parts that can be checked
     /// without changing the user's system are the wording, the enabled state
     /// and the identity rule; actually claiming the role opens a system
     /// confirmation and is never driven from a test.
-    static func defaultFileManager() {
+    @MainActor private static func defaultFileManager() throws {
         print("== default folder handler ==")
         check("handler: the status names the application that opens folders",
               DefaultFileManager.statusText(isCurrent: false, currentName: "Finder") == "Folders open in Finder.")
@@ -178,51 +178,48 @@ enum SettingsSmokeTests: SmokeSuite {
         // Asserting that against the live system proves nothing — the handler
         // is Finder and this binary has no bundle identifier either way — so
         // the rule is driven with two stub bundles that differ only in path.
-        let stubs = FileManager.default.temporaryDirectory
-            .appendingPathComponent("tursora-handler-\(getpid())")
+        let stubs = try SmokeFixtures.temporaryDirectory("handler")
         defer { try? FileManager.default.removeItem(at: stubs) }
-        func stub(_ name: String, identifier: String) -> Bundle? {
+        func stub(_ name: String, identifier: String) throws -> Bundle {
             let url = stubs.appendingPathComponent("\(name).app")
             let contents = url.appendingPathComponent("Contents")
-            try? FileManager.default.createDirectory(at: contents, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: contents, withIntermediateDirectories: true)
             let plist: [String: Any] = ["CFBundleIdentifier": identifier, "CFBundlePackageType": "APPL",
                                         "CFBundleName": name, "CFBundleExecutable": name]
-            guard let data = try? PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
-            else { return nil }
-            try? data.write(to: contents.appendingPathComponent("Info.plist"))
-            return Bundle(url: url)
+            try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+                .write(to: contents.appendingPathComponent("Info.plist"))
+            guard let bundle = Bundle(url: url) else { throw SmokeFailure("handler: \(name).app is a bundle") }
+            return bundle
         }
         final class FixedWorkspace: NSWorkspace {
             var handler: URL?
             override func urlForApplication(toOpen contentType: UTType) -> URL? { handler }
         }
-        let installed = stub("Installed", identifier: "com.tursora.Tursora")
-        let sameAppOtherPath = stub("BuildFolderCopy", identifier: "com.tursora.Tursora")
-        let otherApp = stub("SomethingElse", identifier: "com.example.Other")
+        let installed = try stub("Installed", identifier: "com.tursora.Tursora")
+        let sameAppOtherPath = try stub("BuildFolderCopy", identifier: "com.tursora.Tursora")
+        let otherApp = try stub("SomethingElse", identifier: "com.example.Other")
         let space = FixedWorkspace()
-        if let installed, let sameAppOtherPath, let otherApp {
-            space.handler = installed.bundleURL
-            check("handler: the same application at a different path is still recognised as the default",
-                  DefaultFileManager.isCurrent(workspace: space, bundle: sameAppOtherPath),
-                  "\(sameAppOtherPath.bundleURL.lastPathComponent) vs \(installed.bundleURL.lastPathComponent)")
-            space.handler = otherApp.bundleURL
-            check("handler: a different application holding the role is not mistaken for us",
-                  !DefaultFileManager.isCurrent(workspace: space, bundle: sameAppOtherPath))
-            space.handler = nil
-            check("handler: no handler at all is not us either",
-                  !DefaultFileManager.isCurrent(workspace: space, bundle: sameAppOtherPath))
-            space.handler = installed.bundleURL
-            check("handler: the name shown is the handler's, read from the filesystem",
-                  DefaultFileManager.currentHandlerName(workspace: space)?.hasPrefix("Installed") == true,
-                  DefaultFileManager.currentHandlerName(workspace: space) ?? "nil")
-        }
+        space.handler = installed.bundleURL
+        check("handler: the same application at a different path is still recognised as the default",
+              DefaultFileManager.isCurrent(workspace: space, bundle: sameAppOtherPath),
+              "\(sameAppOtherPath.bundleURL.lastPathComponent) vs \(installed.bundleURL.lastPathComponent)")
+        space.handler = otherApp.bundleURL
+        check("handler: a different application holding the role is not mistaken for us",
+              !DefaultFileManager.isCurrent(workspace: space, bundle: sameAppOtherPath))
+        space.handler = nil
+        check("handler: no handler at all is not us either",
+              !DefaultFileManager.isCurrent(workspace: space, bundle: sameAppOtherPath))
+        space.handler = installed.bundleURL
+        check("handler: the name shown is the handler's, read from the filesystem",
+              DefaultFileManager.currentHandlerName(workspace: space)?.hasPrefix("Installed") == true,
+              DefaultFileManager.currentHandlerName(workspace: space) ?? "nil")
 
-        // The controller is not synced by the test: it must arrive already
-        // correct, or nothing here observes whether the controller syncs at all.
-        let controller = SettingsWindowController()
-        _ = controller.window
-        let line = controller.defaultFileManagerStatus.stringValue
-        let title = controller.defaultFileManagerButton.title
+        // The section is not synced by the test: it must arrive already
+        // correct, or nothing here observes whether it syncs at all.
+        let settings = SettingsWindowController()
+        let section = settings.generalController.defaultFileManager
+        let line = section.status.stringValue
+        let title = section.claimButton.title
         // Either a status sentence, or — when the application is somewhere
         // LaunchServices will not register — the reason, so the user is not
         // left with the system's "The file couldn't be opened."
@@ -234,65 +231,60 @@ enum SettingsSmokeTests: SmokeSuite {
         check("handler: a bare executable is reported as not an application",
               DefaultFileManager.locationProblem(bundle: .main) == .notAnApplication,
               "\(String(describing: DefaultFileManager.locationProblem(bundle: .main)))")
-        if let temporary = sameAppOtherPath {
-            // The stubs live under the temporary directory, which is also where
-            // App Translocation puts a quarantined copy of a downloaded app.
-            check("handler: an application in a temporary location is refused with a reason",
-                  DefaultFileManager.locationProblem(bundle: temporary) == .temporary,
-                  "\(String(describing: DefaultFileManager.locationProblem(bundle: temporary)))")
-            check("handler: that reason tells the user what to do about it",
-                  DefaultFileManager.LocationProblem.temporary.explanation.contains("Applications folder"))
-            let failed = Counter()
-            DefaultFileManager.makeCurrent(bundle: temporary) { result in
-                if case .failure = result { failed.value += 1 }
-            }
-            check("handler: such a request fails without ever reaching LaunchServices",
-                  failed.value == 1, "\(failed.value)")
+        // The stubs live under the temporary directory, which is also where
+        // App Translocation puts a quarantined copy of a downloaded app.
+        check("handler: an application in a temporary location is refused with a reason",
+              DefaultFileManager.locationProblem(bundle: sameAppOtherPath) == .temporary,
+              "\(String(describing: DefaultFileManager.locationProblem(bundle: sameAppOtherPath)))")
+        check("handler: that reason tells the user what to do about it",
+              DefaultFileManager.LocationProblem.temporary.explanation.contains("Applications folder"))
+        var failures = 0
+        DefaultFileManager.makeCurrent(bundle: sameAppOtherPath) { result in
+            if case .failure = result { failures += 1 }
         }
+        check("handler: such a request fails without ever reaching LaunchServices", failures == 1, "\(failures)")
         // Button and line are two separate outputs of the same state; checking
         // them against each other catches a drift that re-deriving isCurrent()
         // in the assertion cannot, because that only compares code with itself.
         let claimsTheRole = line == "Tursora opens folders."
         check("handler: the button agrees with the line it sits under",
               title == (claimsTheRole ? "Tursora Is the Default" : "Set Tursora as Default")
-                  && controller.defaultFileManagerButton.isEnabled == (!claimsTheRole && !problemShown),
-              "line=\(line) title=\(title) enabled=\(controller.defaultFileManagerButton.isEnabled)")
+                  && section.claimButton.isEnabled == (!claimsTheRole && !problemShown),
+              "line=\(line) title=\(title) enabled=\(section.claimButton.isEnabled)")
         check("handler: a headless run keeps the file viewer in memory, never in the user's defaults",
-              controller.fileViewerSetting.read() == nil
-                  && !DefaultFileManager.isFileViewer(controller.fileViewerIdentifier(), setting: controller.fileViewerSetting))
+              section.fileViewerSetting.read() == nil
+                  && !DefaultFileManager.isFileViewer(section.fileViewerIdentifier(), setting: section.fileViewerSetting))
         check("handler: Use Finder Again is offered only while Tursora holds a role",
-              controller.useFinderButton.isHidden == !claimsTheRole)
+              section.handBackButton.isHidden == !claimsTheRole)
         // A push button stretched to the pane's width reads as a banner, with
         // its title stranded in the middle of an empty bar.
-        controller.window?.contentView?.layoutSubtreeIfNeeded()
-        let paneWidth = controller.defaultFileManagerStatus.frame.width
-        let buttonWidth = controller.defaultFileManagerButton.frame.width
+        settings.window?.contentView?.layoutSubtreeIfNeeded()
+        let paneWidth = section.status.frame.width
+        let buttonWidth = section.claimButton.frame.width
         check("handler: the button is button-sized, not a full-width banner",
               paneWidth > 0 && buttonWidth > 0 && buttonWidth < paneWidth * 0.75,
               "button=\(Int(buttonWidth)) pane=\(Int(paneWidth))")
         // The row holding the buttons must not take the window's spare height,
         // or the button floats far below the line it acts on.
-        let rowHeight = controller.defaultFileManagerButtons.frame.height
-        let buttonHeight = controller.defaultFileManagerButton.frame.height
-        let status = controller.defaultFileManagerStatus.frame, row = controller.defaultFileManagerButtons.frame
+        let rowHeight = section.buttons.frame.height
+        let buttonHeight = section.claimButton.frame.height
+        let status = section.status.frame, row = section.buttons.frame
         let gap = max(row.minY - status.maxY, status.minY - row.maxY)   // whichever way the stack is flipped
         check("handler: the buttons sit directly under the line, not in the window's spare height",
               buttonHeight > 0 && rowHeight <= buttonHeight + 2 && abs(gap) < 30,
               "row=\(Int(rowHeight)) button=\(Int(buttonHeight)) gap=\(Int(gap))")
 
         // A pending system confirmation must not be re-armed by a refresh.
-        controller.makeDefaultFileManager(nil)
+        section.claim(nil)
         check("handler: the button stays disabled while a request is outstanding",
-              !controller.defaultFileManagerButton.isEnabled || !controller.isClaimingFolderRole)
-        controller.close()
-
-        defaultFileManagerRefusal()
+              !section.claimButton.isEnabled || !section.isClaimingFolderRole)
+        settings.close()
     }
 
     /// Issue #38: macOS 26 refuses the folder role for every application, even
     /// Finder. The refusal is built here rather than provoked — provoking it
     /// means asking LaunchServices to change the machine's folder handler.
-    static func defaultFileManagerRefusal() {
+    @MainActor private static func defaultFileManagerRefusal() {
         print("== default folder handler: system refusal ==")
         // The shape measured on macOS 26.7.2 (research/default-folder-handler-macos-26.md).
         let refusal = NSError(domain: NSCocoaErrorDomain, code: NSFileReadUnknownError, userInfo: [
@@ -385,85 +377,83 @@ enum SettingsSmokeTests: SmokeSuite {
         // The UI path. The bare executable always has a location problem, which
         // would mask every other state, so the seams stand in for an installed
         // copy that does not hold the folder role.
-        let controller = SettingsWindowController()
-        _ = controller.window
-        let answers = Counter()
+        let settings = SettingsWindowController()
+        let section = settings.generalController.defaultFileManager
+        var questions = 0
         var answer = false
-        controller.folderRoleLocationProblem = { nil }
-        controller.holdsFolderRole = { false }
-        controller.fileViewerIdentifier = { tursora }
-        controller.fileViewerSetting = .inMemory()
-        controller.confirmFileViewer = { reply in answers.value += 1; reply(answer) }
-        controller.syncDefaultFileManager()
-        let before = controller.defaultFileManagerStatus.stringValue
+        section.folderRoleLocationProblem = { nil }
+        section.holdsFolderRole = { false }
+        section.fileViewerIdentifier = { tursora }
+        section.fileViewerSetting = .inMemory()
+        section.confirmFileViewer = { reply in questions += 1; reply(answer) }
+        section.sync()
+        let before = section.status.stringValue
         check("refusal: an installed copy that is not the default is offered the button",
-              controller.defaultFileManagerButton.isEnabled && before.hasPrefix("Folders open in ")
-                  && controller.useFinderButton.isHidden, before)
-        controller.finishClaimingFolderRole(.failure(otherUnderlying))
+              section.claimButton.isEnabled && before.hasPrefix("Folders open in ")
+                  && section.handBackButton.isHidden, before)
+        section.finishClaimingFolderRole(.failure(otherUnderlying))
         check("refusal: an unrecognised failure leaves the button offered and asks nothing",
-              !controller.folderRoleRefused && controller.defaultFileManagerButton.isEnabled
-                  && controller.defaultFileManagerStatus.stringValue == before && answers.value == 0)
-        controller.finishClaimingFolderRole(.failure(mapped))
+              !section.folderRoleRefused && section.claimButton.isEnabled
+                  && section.status.stringValue == before && questions == 0)
+        section.finishClaimingFolderRole(.failure(mapped))
         check("refusal: a refusal asks before Tursora becomes the file viewer",
-              controller.folderRoleRefused && answers.value == 1)
+              section.folderRoleRefused && questions == 1)
         check("refusal: declining changes nothing, and the button now offers the file viewer",
-              controller.fileViewerSetting.read() == nil && controller.defaultFileManagerButton.isEnabled
-                  && controller.defaultFileManagerButton.title == offer && controller.useFinderButton.isHidden
-                  && controller.defaultFileManagerStatus.stringValue.hasPrefix(before + " macOS does not let any application change that."),
-              controller.defaultFileManagerStatus.stringValue)
+              section.fileViewerSetting.read() == nil && section.claimButton.isEnabled
+                  && section.claimButton.title == offer && section.handBackButton.isHidden
+                  && section.status.stringValue.hasPrefix(before + " macOS does not let any application change that."),
+              section.status.stringValue)
         answer = true
-        controller.makeDefaultFileManager(nil)
+        section.claim(nil)
         check("refusal: pressing again asks again, without asking macOS a second time",
-              answers.value == 2 && !controller.isClaimingFolderRole)
+              questions == 2 && !section.isClaimingFolderRole)
         check("refusal: accepting makes Tursora the file viewer",
-              DefaultFileManager.isFileViewer(tursora, setting: controller.fileViewerSetting))
-        controller.syncDefaultFileManager()   // what bringing the window forward again does
-        let after = controller.defaultFileManagerStatus.stringValue
+              DefaultFileManager.isFileViewer(tursora, setting: section.fileViewerSetting))
+        section.sync()   // what bringing the window forward again does
+        let after = section.status.stringValue
         check("refusal: the line says so, the button rests and Use Finder Again appears",
-              after.hasSuffix(DefaultFileManager.fileViewerSentence) && !controller.defaultFileManagerButton.isEnabled
-                  && !controller.useFinderButton.isHidden, after)
-        controller.makeDefaultFileManager(nil)
-        check("refusal: with nothing left to claim, a stray press only explains", answers.value == 2
-                  && DefaultFileManager.isFileViewer(tursora, setting: controller.fileViewerSetting))
-        controller.useFinderAgain(nil)
+              after.hasSuffix(DefaultFileManager.fileViewerSentence) && !section.claimButton.isEnabled
+                  && !section.handBackButton.isHidden, after)
+        section.claim(nil)
+        check("refusal: with nothing left to claim, a stray press only explains", questions == 2
+                  && DefaultFileManager.isFileViewer(tursora, setting: section.fileViewerSetting))
+        section.handBack(nil)
         check("hand back: Use Finder Again removes the file viewer and hides itself",
-              controller.fileViewerSetting.read() == nil && controller.useFinderButton.isHidden
-                  && controller.defaultFileManagerButton.isEnabled && controller.defaultFileManagerButton.title == offer)
-        _ = controller.fileViewerSetting.write(other)
-        controller.syncDefaultFileManager()
+              section.fileViewerSetting.read() == nil && section.handBackButton.isHidden
+                  && section.claimButton.isEnabled && section.claimButton.title == offer)
+        _ = section.fileViewerSetting.write(other)
+        section.sync()
         check("hand back: another file manager holding the viewer is not reported as Tursora",
-              controller.useFinderButton.isHidden
-                  && !controller.defaultFileManagerStatus.stringValue.contains(DefaultFileManager.fileViewerSentence))
-        controller.useFinderAgain(nil)
-        check("hand back: and is not removed by Tursora", controller.fileViewerSetting.read() == other)
-        controller.close()
+              section.handBackButton.isHidden
+                  && !section.status.stringValue.contains(DefaultFileManager.fileViewerSentence))
+        section.handBack(nil)
+        check("hand back: and is not removed by Tursora", section.fileViewerSetting.read() == other)
+        settings.close()
 
         // A request macOS accepted. The completion reports that the request
         // was handled, not that the user agreed, so the role is read back.
-        let accepted = SettingsWindowController()
-        _ = accepted.window
+        let later = SettingsWindowController()
+        let accepted = later.generalController.defaultFileManager
         accepted.folderRoleLocationProblem = { nil }
         accepted.fileViewerIdentifier = { tursora }
         accepted.fileViewerSetting = .inMemory()
-        accepted.confirmFileViewer = { reply in answers.value += 1; reply(true) }
+        accepted.confirmFileViewer = { reply in questions += 1; reply(true) }
         accepted.holdsFolderRole = { false }
         accepted.finishClaimingFolderRole(.success(()))
         check("accepted: a declined system confirmation leaves the file viewer alone",
-              accepted.fileViewerSetting.read() == nil && answers.value == 2)
+              accepted.fileViewerSetting.read() == nil && questions == 2)
         accepted.holdsFolderRole = { true }
         accepted.finishClaimingFolderRole(.success(()))
         check("accepted: holding the folder role brings the file viewer with it, without asking twice",
-              accepted.fileViewerSetting.read() == tursora && answers.value == 2
-                  && accepted.defaultFileManagerStatus.stringValue == both.status
-                  && !accepted.defaultFileManagerButton.isEnabled && !accepted.useFinderButton.isHidden,
-              accepted.defaultFileManagerStatus.stringValue)
+              accepted.fileViewerSetting.read() == tursora && questions == 2
+                  && accepted.status.stringValue == both.status
+                  && !accepted.claimButton.isEnabled && !accepted.handBackButton.isHidden,
+              accepted.status.stringValue)
         accepted.holdsFolderRole = { false }   // never ask the real LaunchServices to hand the role back
-        accepted.close()
+        later.close()
 
         let fresh = SettingsWindowController()
-        _ = fresh.window
-        check("refusal: it is not remembered beyond the controller that saw it", !fresh.folderRoleRefused)
+        check("refusal: it is not remembered beyond the controller that saw it", !fresh.generalController.defaultFileManager.folderRoleRefused)
         fresh.close()
     }
-
 }

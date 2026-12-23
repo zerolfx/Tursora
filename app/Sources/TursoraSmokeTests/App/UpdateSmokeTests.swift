@@ -3,8 +3,9 @@ import AppKit
 
 /// Exercises our update policy and actual controls without constructing Sparkle.
 enum UpdateSmokeTests: SmokeSuite {
-    static func run() {
-        print("== software updates ==")
+    static let name = "Updates"
+
+    @MainActor static func run() async throws {
         let domain = "com.tursora.updates-smoke.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: domain)!
         defer { defaults.removePersistentDomain(forName: domain) }
@@ -13,11 +14,7 @@ enum UpdateSmokeTests: SmokeSuite {
         let driver = MockDriver(defaults: defaults)
         let center = NotificationCenter()
         let updater = AppUpdater(driver: driver, notificationCenter: center)
-        let changes = Counter()
-        let observer = center.addObserver(forName: AppUpdater.didChange, object: updater, queue: nil) { _ in
-            changes.value += 1
-        }
-        defer { center.removeObserver(observer) }
+        let changes = NotificationCounter(AppUpdater.didChange, from: updater, in: center)
 
         check("updates: construction does not start a driver or overwrite saved preferences",
               driver.startCount == 0 && driver.preferenceWriteCount == 0
@@ -42,10 +39,10 @@ enum UpdateSmokeTests: SmokeSuite {
         check("updates: disabled automatic-download control cannot change its saved choice",
               driver.preferenceWriteCount == 0 && defaults.bool(forKey: MockDriver.downloadsKey)
               && !updater.automaticallyDownloadsUpdates)
-        let unchangedCount = changes.value
+        let unchangedCount = changes.count
         updater.automaticallyChecksForUpdates = false
         check("updates: assigning an unchanged setting neither writes nor refreshes",
-              driver.preferenceWriteCount == 0 && changes.value == unchangedCount)
+              driver.preferenceWriteCount == 0 && changes.count == unchangedCount)
         updater.automaticallyChecksForUpdates = true
         updater.automaticallyDownloadsUpdates = false
         let restoredDriver = MockDriver(defaults: defaults)
@@ -62,17 +59,19 @@ enum UpdateSmokeTests: SmokeSuite {
         driver.permitsAutomaticUpdates = true
         driver.onChange?()
 
-        let preferences = AppPreferences.Store(defaults: defaults, notificationCenter: NotificationCenter())
-        let views = DirectoryViewPropertiesStore(fileURL: FileManager.default.temporaryDirectory
-            .appendingPathComponent("tursora-update-views-\(UUID().uuidString).json"))
+        let preferences = AppPreferences(defaults: defaults, notificationCenter: NotificationCenter())
+        let workspace = try SmokeWorkspace("updates")
+        defer { workspace.remove() }
+        let views = workspace.viewProperties
         let first = SettingsWindowController(preferences: preferences, viewPropertiesStore: views, updater: updater)
         let second = SettingsWindowController(preferences: preferences, viewPropertiesStore: views, updater: updater)
         defer { first.close(); second.close() }
+        let page = first.updatesController, otherPage = second.updatesController
         check("updates UI: both windows initially reflect driver state and available actions",
-              [first, second].allSatisfy {
-                  $0.automaticUpdateChecksCheckbox.state == .on && $0.automaticUpdateChecksCheckbox.isEnabled
-                  && $0.automaticUpdateDownloadsCheckbox.state == .off && $0.automaticUpdateDownloadsCheckbox.isEnabled
-                  && $0.checkForUpdatesButton.isEnabled && $0.updateStatus.stringValue == updater.statusText
+              [page, otherPage].allSatisfy {
+                  $0.automaticChecksCheckbox.state == .on && $0.automaticChecksCheckbox.isEnabled
+                  && $0.automaticDownloadsCheckbox.state == .off && $0.automaticDownloadsCheckbox.isEnabled
+                  && $0.checkButton.isEnabled && $0.status.stringValue == updater.statusText
               })
         check("updates UI: General stays the initial tab and Updates is independently selectable",
               first.settingsTabs.tabViewItems.map(\.label) == ["General", "Shortcuts", "Terminal", "Updates"]
@@ -80,52 +79,52 @@ enum UpdateSmokeTests: SmokeSuite {
         first.settingsTabs.selectTabViewItem(withIdentifier: "updates")
         first.window?.contentView?.layoutSubtreeIfNeeded()
         checkUpdateLayout(first)
-        first.automaticUpdateDownloadsCheckbox.performClick(nil)
+        page.automaticDownloadsCheckbox.performClick(nil)
         check("updates UI: clicking automatic installation saves and refreshes both windows",
               updater.automaticallyDownloadsUpdates
-              && first.automaticUpdateDownloadsCheckbox.state == .on
-              && second.automaticUpdateDownloadsCheckbox.state == .on)
-        first.automaticUpdateChecksCheckbox.performClick(nil)
+              && page.automaticDownloadsCheckbox.state == .on
+              && otherPage.automaticDownloadsCheckbox.state == .on)
+        page.automaticChecksCheckbox.performClick(nil)
         check("updates UI: disabling checks disables installation while preserving its saved preference",
               !updater.automaticallyChecksForUpdates && !updater.automaticallyDownloadsUpdates
               && defaults.bool(forKey: MockDriver.downloadsKey)
-              && [first, second].allSatisfy {
-                  $0.automaticUpdateChecksCheckbox.state == .off
-                  && $0.automaticUpdateDownloadsCheckbox.state == .off
-                  && !$0.automaticUpdateDownloadsCheckbox.isEnabled && $0.checkForUpdatesButton.isEnabled
+              && [page, otherPage].allSatisfy {
+                  $0.automaticChecksCheckbox.state == .off
+                  && $0.automaticDownloadsCheckbox.state == .off
+                  && !$0.automaticDownloadsCheckbox.isEnabled && $0.checkButton.isEnabled
               })
         check("updates UI: manual button has a real updater target and unambiguous selector",
-              first.checkForUpdatesButton.target === updater
-              && first.checkForUpdatesButton.action == #selector(AppUpdater.checkForUpdates(_:)))
-        first.checkForUpdatesButton.performClick(nil)
+              page.checkButton.target === updater
+              && page.checkButton.action == #selector(AppUpdater.checkForUpdates(_:)))
+        page.checkButton.performClick(nil)
         updater.checkForUpdates(nil)
         check("updates UI: manual checking runs with scheduling off and rejects a busy repeat",
-              driver.checkCount == 1 && !first.checkForUpdatesButton.isEnabled
-              && !second.checkForUpdatesButton.isEnabled && !updater.canCheckForUpdates)
+              driver.checkCount == 1 && !page.checkButton.isEnabled
+              && !otherPage.checkButton.isEnabled && !updater.canCheckForUpdates)
         let date = Date(timeIntervalSince1970: 1_789_200_000)
         driver.lastUpdateCheckDate = date
         driver.canCheckForUpdates = true
         driver.onChange?()
         let expectedStatus = "Last checked: " + DateFormatter.localizedString(from: date, dateStyle: .medium, timeStyle: .short)
         check("updates UI: completion refreshes the last-check date and re-enables both buttons",
-              first.checkForUpdatesButton.isEnabled && second.checkForUpdatesButton.isEnabled
-              && first.updateStatus.stringValue == expectedStatus && second.updateStatus.stringValue == expectedStatus)
-        second.automaticUpdateChecksCheckbox.performClick(nil)
+              page.checkButton.isEnabled && otherPage.checkButton.isEnabled
+              && page.status.stringValue == expectedStatus && otherPage.status.stringValue == expectedStatus)
+        otherPage.automaticChecksCheckbox.performClick(nil)
         check("updates UI: re-enabling checks restores saved automatic installation in both windows",
               updater.automaticallyChecksForUpdates && updater.automaticallyDownloadsUpdates
-              && first.automaticUpdateDownloadsCheckbox.isEnabled && second.automaticUpdateDownloadsCheckbox.isEnabled)
+              && page.automaticDownloadsCheckbox.isEnabled && otherPage.automaticDownloadsCheckbox.isEnabled)
         driver.permitsAutomaticUpdates = false
         driver.onChange?()
         check("updates UI: a driver policy change refreshes automatic-installation enablement",
-              !first.automaticUpdateDownloadsCheckbox.isEnabled && !second.automaticUpdateDownloadsCheckbox.isEnabled
-              && first.checkForUpdatesButton.isEnabled)
+              !page.automaticDownloadsCheckbox.isEnabled && !otherPage.automaticDownloadsCheckbox.isEnabled
+              && page.checkButton.isEnabled)
 
         failureChecks(defaults: defaults, preferences: preferences, views: views)
         headlessAndMenuChecks()
         injectedMenuChecks(updater: updater, driver: driver)
     }
 
-    private static func failureChecks(defaults: UserDefaults, preferences: AppPreferences.Store,
+    private static func failureChecks(defaults: UserDefaults, preferences: AppPreferences,
                                       views: DirectoryViewPropertiesStore) {
         let driver = MockDriver(defaults: defaults)
         driver.startError = NSError(domain: "Tursora.UpdateSmokeTests", code: 1,
@@ -133,21 +132,22 @@ enum UpdateSmokeTests: SmokeSuite {
         let updater = AppUpdater(driver: driver, notificationCenter: NotificationCenter())
         let settings = SettingsWindowController(preferences: preferences, viewPropertiesStore: views, updater: updater)
         defer { settings.close() }
+        let page = settings.updatesController
         updater.start()
         updater.checkForUpdates(nil)
         check("updates: a startup error disables actions and leaves the driver unstarted",
               !updater.isStarted && !updater.isAvailable && !updater.canCheckForUpdates && driver.checkCount == 0)
         check("updates UI: startup failure appears inline without a modal or sheet",
-              settings.updateStatus.stringValue.contains("The update test configuration is unavailable.")
-              && !settings.automaticUpdateChecksCheckbox.isEnabled
-              && !settings.automaticUpdateDownloadsCheckbox.isEnabled && !settings.checkForUpdatesButton.isEnabled
+              page.status.stringValue.contains("The update test configuration is unavailable.")
+              && !page.automaticChecksCheckbox.isEnabled
+              && !page.automaticDownloadsCheckbox.isEnabled && !page.checkButton.isEnabled
               && settings.window?.attachedSheet == nil && NSApp.modalWindow == nil)
         driver.startError = nil
         updater.start()
         check("updates: retry after a startup error clears the failure and refreshes settings",
               driver.startCount == 2 && updater.isAvailable && updater.unavailableReason == nil
-              && settings.checkForUpdatesButton.isEnabled
-              && settings.updateStatus.stringValue == "No update checks yet.")
+              && page.checkButton.isEnabled
+              && page.status.stringValue == "No update checks yet.")
         updater.start()
         check("updates: a successful retry is also idempotent", driver.startCount == 2)
     }
@@ -166,8 +166,7 @@ enum UpdateSmokeTests: SmokeSuite {
         guard let delegate = NSApp.delegate as? AppDelegate,
               let menu = NSApp.mainMenu?.items.first?.submenu,
               let item = menu.items.first(where: { $0.title == "Check for Updates…" }) else {
-            check("updates menu: application menu contains the update command", false)
-            return
+            fail("updates menu: application menu contains the update command")
         }
         check("updates menu: command routes to the application delegate without reserving a shortcut",
               item.action == #selector(AppDelegate.checkForUpdates(_:)) && item.target == nil
@@ -185,12 +184,10 @@ enum UpdateSmokeTests: SmokeSuite {
 
     private static func checkUpdateLayout(_ settings: SettingsWindowController) {
         guard let content = settings.window?.contentView,
-              let tab = settings.settingsTabs.selectedTabViewItem?.view else {
-            check("updates UI: selected tab has content", false)
-            return
-        }
-        let controls: [NSView] = [settings.automaticUpdateChecksCheckbox, settings.automaticUpdateDownloadsCheckbox,
-                                 settings.checkForUpdatesButton, settings.updateStatus]
+              let tab = settings.settingsTabs.selectedTabViewItem?.view else { fail("updates UI: selected tab has content") }
+        let page = settings.updatesController
+        let controls: [NSView] = [page.automaticChecksCheckbox, page.automaticDownloadsCheckbox,
+                                 page.checkButton, page.status]
         check("updates UI: every update control has a usable frame inside its tab and window",
               controls.allSatisfy { view in
                   let frame = view.convert(view.bounds, to: tab)
@@ -203,16 +200,15 @@ enum UpdateSmokeTests: SmokeSuite {
                   frames.dropFirst(index + 1).allSatisfy { !frame.intersects($0) }
               })
         check("updates UI: the automatic-installation checkbox title fits without truncation",
-              settings.automaticUpdateDownloadsCheckbox.frame.width + 1
-              >= settings.automaticUpdateDownloadsCheckbox.intrinsicContentSize.width)
+              page.automaticDownloadsCheckbox.frame.width + 1
+              >= page.automaticDownloadsCheckbox.intrinsicContentSize.width)
     }
 
     private static func injectedMenuChecks(updater: AppUpdater, driver: MockDriver) {
         let delegate = AppDelegate(updater: updater)
         guard let menu = MainMenu.build().items.first?.submenu,
               let item = menu.items.first(where: { $0.action == #selector(AppDelegate.checkForUpdates(_:)) }) else {
-            check("updates menu: injectable delegate uses the production command", false)
-            return
+            fail("updates menu: injectable delegate uses the production command")
         }
         // A detached menu has no application responder chain. Give its actual
         // production item the injected delegate while preserving its selector.
@@ -236,8 +232,6 @@ enum UpdateSmokeTests: SmokeSuite {
         menu.update()
         check("updates menu: opting out of scheduling leaves the manual menu command enabled", item.isEnabled)
     }
-
-    private final class Counter { var value = 0 }
 
     private final class MockDriver: AppUpdateDriver {
         static let checksKey = "updateSmokeAutomaticallyChecks"

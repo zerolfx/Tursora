@@ -8,7 +8,7 @@ final class NavigationHistory {
 
     struct Entry {
         var url: URL
-        var selectedName: String?
+        var selectedURL: URL?
         var scrollOffset: CGFloat = 0
     }
 
@@ -23,13 +23,13 @@ final class NavigationHistory {
     /// Push a new location. A repeat of the current URL is ignored so that
     /// reloading does not pollute history.
     func push(_ url: URL) {
-        if let current, current.url.standardizedFileURL == url.standardizedFileURL { return }
+        if url.isSameItem(as: current?.url) { return }
         if index < entries.count - 1 {
             entries.removeSubrange((index + 1)...)
         }
         entries.append(Entry(url: url))
+        entries.removeFirst(max(0, entries.count - 100))
         index = entries.count - 1
-        trim()
     }
 
     @discardableResult func goBack() -> URL? {
@@ -51,9 +51,9 @@ final class NavigationHistory {
         return entries[slot].url
     }
 
-    func recordViewState(selectedName: String?, scrollOffset: CGFloat) {
+    func recordViewState(selectedURL: URL?, scrollOffset: CGFloat) {
         guard entries.indices.contains(index) else { return }
-        entries[index].selectedName = selectedName
+        entries[index].selectedURL = selectedURL
         entries[index].scrollOffset = scrollOffset
     }
 
@@ -69,12 +69,5 @@ final class NavigationHistory {
         guard index < entries.count - 1 else { return [] }
         return stride(from: index + 1, through: min(entries.count - 1, index + limit), by: 1)
             .map { ($0, entries[$0]) }
-    }
-
-    private func trim(max: Int = 100) {
-        guard entries.count > max else { return }
-        let drop = entries.count - max
-        entries.removeFirst(drop)
-        index -= drop
     }
 }

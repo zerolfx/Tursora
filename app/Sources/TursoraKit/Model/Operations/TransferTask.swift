@@ -11,15 +11,14 @@ final class TransferTask {
     struct Snapshot {
         let id: UUID
         let state: State
-        /// False for a worker with no pause checkpoint of its own — extraction
-        /// drives an external tool, and a paused one would hold its whole
-        /// staging tree open inside the user's folder (D90).
+        /// Whether the worker has a pause checkpoint of its own right now.
         let supportsPause: Bool
         let currentItem: URL?
         let totalBytes: Int64?
         let completedBytes: Int64
         let bytesPerSecond: Double?
         let estimatedTimeRemaining: TimeInterval?
+        /// What the worker is doing, until the task has ended.
         let phaseDetail: String
         let successfulItems: Int
         let skippedItems: Int
@@ -61,7 +60,7 @@ final class TransferTask {
         let elapsed = activeDuration + (activeSince.map { ProcessInfo.processInfo.systemUptime - $0 } ?? 0)
         let speed = state == .running && elapsed > 0.1 && bytes > 0 ? Double(bytes) / elapsed : nil
         let eta = total.flatMap { total in speed.map { max(0, Double(total - bytes)) / $0 } }
-        return Snapshot(id: id, state: state, supportsPause: kind != .extract && kind != .compress && pausable, currentItem: item, totalBytes: total,
+        return Snapshot(id: id, state: state, supportsPause: kind.supportsPause && pausable, currentItem: item, totalBytes: total,
                         completedBytes: bytes, bytesPerSecond: speed, estimatedTimeRemaining: eta,
                         phaseDetail: detail, successfulItems: successes, skippedItems: skipped, failures: errors,
                         isCancellationRequested: cancelRequested, isPauseRequested: pauseRequested)
@@ -156,12 +155,7 @@ final class TransferTask {
         successes = result.created.count + result.moved.count
         errors = result.failures
         let partial = (successes > 0 && (result.cancelled || !errors.isEmpty)) || (skipped > 0 && !result.cancelled && errors.isEmpty)
-        let terminal: State = partial ? .partial : result.cancelled ? .cancelled : !errors.isEmpty ? .failed : .completed
-        let noun = kind == .extract ? "Extraction" : kind == .compress ? "Compression" : "Transfer"
-        detail = terminal == .completed ? "\(noun) complete" : terminal == .partial ? "Some items were completed"
-            : terminal == .cancelled ? "\(noun) cancelled" : "\(noun) failed"
-        if successes == 0 && skipped > 0 && errors.isEmpty && !result.cancelled { detail = "All items were skipped" }
-        transition(terminal)
+        transition(partial ? .partial : result.cancelled ? .cancelled : !errors.isEmpty ? .failed : .completed)
         condition.broadcast()
     }
     private func transition(_ next: State) {
@@ -180,7 +174,7 @@ enum TransferCheckpoint {
 /// production scheduling or requiring a second mounted writable volume.
 struct TransferOptions {
     var blockSize = 256 * 1024
-    var chunkDelay: TimeInterval = 0
+    var chunkDelay = Self.verificationDelay
     var forceCrossVolumeMove = false
     var duplicateInPlace = false
     var checkpoint: ((TransferCheckpoint, URL, Int64) throws -> Void)?
@@ -192,6 +186,21 @@ struct TransferOptions {
     /// Finds private storage on the volume of the given folder.
     var replacementDirectory: (URL) throws -> URL = {
         try FileManager.default.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: $0, create: true)
+    }
+
+    /// Optional process-local pacing for packaged-app verification. It never
+    /// changes the data path, totals or persisted preferences.
+    private static let verificationDelay: TimeInterval = {
+        guard let raw = ProcessInfo.processInfo.environment["TURSORA_TRANSFER_TEST_DELAY_MS"],
+              let milliseconds = Double(raw), milliseconds.isFinite, milliseconds > 0 else { return 0 }
+        return min(milliseconds, 1000) / 1000
+    }()
+
+    /// A checkpoint of `task` at which a check can act.
+    func boundary(_ stage: TransferCheckpoint, _ source: URL, of task: TransferTask) throws {
+        try task.checkpoint()
+        try checkpoint?(stage, source, task.snapshot.completedBytes)
+        try task.checkpoint()
     }
 }
 

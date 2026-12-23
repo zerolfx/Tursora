@@ -28,18 +28,141 @@ enum TerminalShellIntegration {
     /// Interactive arguments for a shell without an integration.
     static let plainArguments = ["-il"]
 
-    static func shellQuoted(_ path: String) -> String {
-        "'" + path.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    /// What a shell is started with to keep its folder and the browser's in step.
+    struct Setup {
+        /// Interactive arguments the shell needs to load its integration.
+        let arguments: [String]
+        let environment: [String: String]
+        /// Contents by name, for the private directory the request file is in.
+        var files: [String: String] = [:]
+    }
+
+    static func setup(_ kind: Kind, directory: URL, token: String, environment: [String: String]) -> Setup {
+        switch kind {
+        case .zsh:
+            var values = environment
+            values["TURSORA_USER_ZDOTDIR_SET"] = environment["ZDOTDIR"] == nil ? "0" : "1"
+            values["TURSORA_USER_ZDOTDIR"] = environment["ZDOTDIR"] ?? ""
+            values["ZDOTDIR"] = directory.path
+            return Setup(arguments: plainArguments, environment: values,
+                         files: [".zshenv": zshStartup, "integration.zsh": zshIntegration(directory: directory, token: token)])
+        case .bash:
+            // bash reads --rcfile only for a non-login interactive shell; the
+            // generated file replays the login startup files itself. bash also
+            // stops looking for long options at the first short one, so
+            // --rcfile has to come before -i.
+            return Setup(arguments: ["--rcfile", directory.appendingPathComponent("bashrc").path, "-i"], environment: environment,
+                         files: ["bashrc": bashRunCommands(directory: directory, token: token)])
+        case .fish:
+            return Setup(arguments: ["--init-command", fishInitCommand(directory: directory, token: token), "-il"],
+                         environment: environment)
+        }
+    }
+
+    /// Only a generated directory name and a hex token enter executable shell
+    /// text; navigation paths are read literally from the private request file.
+    private static func script(_ text: String, directory: URL, token: String) -> String {
+        let root = "'" + directory.path.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        return text.replacingOccurrences(of: "TOKEN", with: token).replacingOccurrences(of: "ROOT", with: root)
     }
 
     // MARK: - zsh
 
-    /// Reports `$PWD` as OSC 7 from zsh's precmd hook, so the browser can
-    /// follow a shell-side `cd` without the user installing anything.
-    /// `NO_MULTIBYTE` makes the loop byte-wise, so a non-ASCII path is
-    /// percent-encoded as its UTF-8 octets rather than as code points.
-    static func zshReporter(token: String) -> String {
-        #"""
+    /// The one wrapper restores the real ZDOTDIR before sourcing .zshenv.
+    /// Native zsh then reads .zprofile/.zshrc/.zlogin/.zlogout normally, including
+    /// any ZDOTDIR or RCS changes made by the user's own startup files.
+    private static let zshStartup = #"""
+    builtin typeset _tursora_integration_file="$ZDOTDIR/integration.zsh"
+    if [[ "$TURSORA_USER_ZDOTDIR_SET" == 1 ]]; then
+      builtin export ZDOTDIR="$TURSORA_USER_ZDOTDIR"
+    else
+      builtin unset ZDOTDIR
+    fi
+    builtin unset TURSORA_USER_ZDOTDIR_SET TURSORA_USER_ZDOTDIR
+    if [[ -r "${ZDOTDIR-$HOME}/.zshenv" ]]; then
+      builtin source "${ZDOTDIR-$HOME}/.zshenv"
+    fi
+    if [[ -o interactive ]]; then
+      builtin source "$_tursora_integration_file"
+    fi
+    builtin unset _tursora_integration_file
+    """#
+
+    /// Waits for requests in the line editor, and reports `$PWD` as OSC 7 from
+    /// the precmd hook, so the browser can follow a shell-side `cd` without the
+    /// user installing anything. There `NO_MULTIBYTE` makes the loop byte-wise, so
+    /// a non-ASCII path is percent-encoded as its UTF-8 octets rather than as
+    /// code points.
+    static func zshIntegration(directory: URL, token: String) -> String {
+        script(#"""
+        function _ts_TOKEN_report() {
+          builtin emulate -L zsh
+          builtin local number="$1" result="$2" responsefd
+          [[ -d ROOT ]] || return 1
+          builtin sysopen -w -o creat,trunc,cloexec,nofollow -m 600 -u responsefd ROOT/response.next || return 1
+          builtin syswrite -o "$responsefd" 'TOKEN'$'\0'"$number"$'\0'"$result"$'\0'"$PWD"$'\0'
+          builtin exec {responsefd}>&-
+          builtin zf_mv -f -- ROOT/response.next ROOT/response
+        }
+        # Goes to folder $1, and changes nothing if the shell is in it: a cd
+        # to the same path would overwrite OLDPWD.
+        function _ts_TOKEN_enter() {
+          builtin emulate -L zsh
+          [[ "$PWD" == "$1" ]] || { builtin cd -- "$1" 2>/dev/null; return }
+          [[ . -ef "$1" ]] && return 0
+          # Another folder has taken the place of the one the shell is in. Only
+          # cd itself sets where cd - goes, so it is set by going there.
+          builtin local previous="$OLDPWD"
+          builtin cd -- "$1" 2>/dev/null || return 1
+          builtin cd -q -- "$previous" 2>/dev/null || return 0
+          builtin cd -q -- "$1" 2>/dev/null
+        }
+        function _ts_TOKEN_apply() {
+          builtin emulate -L zsh
+          builtin local number target
+          if [[ -r ROOT/request ]]; then
+            { IFS= builtin read -r -d '' number && IFS= builtin read -r -d '' target } < ROOT/request || return 1
+            [[ "$number" == <-> && "$target" == /* ]] || return 1
+            if [[ "$number" != "$_ts_TOKEN_last" ]]; then
+              if _ts_TOKEN_enter "$target"; then
+                _ts_TOKEN_last="$number"
+                _ts_TOKEN_report "$number" ok
+                return 0
+              else
+                _ts_TOKEN_report "$number" failed
+                return 1
+              fi
+            fi
+          fi
+          _ts_TOKEN_report "${_ts_TOKEN_last:-0}" ok
+        }
+        function _ts_TOKEN_wake() {
+          builtin emulate -L zsh
+          builtin local bytes
+          # Drain once (bounded 8192 bytes); ZLE calls again if more remain.
+          builtin sysread -i "$_ts_TOKEN_fd" -t 0 bytes 2>/dev/null || return 0
+          [[ "$CONTEXT" == start && -z "$BUFFER" ]] || return 0
+          _ts_TOKEN_apply
+          builtin zle reset-prompt
+        }
+        function _ts_TOKEN_prompt() {
+          builtin emulate -L zsh
+          [[ -d ROOT ]] || return 0
+          if [[ -z "$_ts_TOKEN_fd" ]]; then
+            builtin zmodload zsh/system || return 0
+            # Load only prefixed names; never replace the user's mv command.
+            builtin zmodload -F zsh/files b:zf_mv || return 0
+            builtin typeset -g _ts_TOKEN_fd
+            builtin sysopen -rw -o cloexec,nonblock -u _ts_TOKEN_fd ROOT/wake || return 0
+            builtin zle -N _ts_TOKEN_wake
+            builtin zle -F -w "$_ts_TOKEN_fd" _ts_TOKEN_wake
+          fi
+          _ts_TOKEN_apply
+          _ts_TOKEN_osc7
+          return 0
+        }
+        builtin typeset -ga precmd_functions
+        precmd_functions+=(_ts_TOKEN_prompt)
         function _ts_TOKEN_osc7() {
           builtin emulate -L zsh -o no_multibyte
           builtin local location="$PWD" encoded="" char hex
@@ -55,7 +178,8 @@ enum TerminalShellIntegration {
           done
           builtin print -rn -- $'\e]7;file://'"${HOST}${encoded}"$'\a'
         }
-        """#.replacingOccurrences(of: "TOKEN", with: token)
+
+        """#, directory: directory, token: token)
     }
 
     // MARK: - bash
@@ -65,8 +189,7 @@ enum TerminalShellIntegration {
     /// files a login bash would, in the same order, before adding the hook.
     /// `PROMPT_COMMAND` keeps whatever the user's files installed.
     static func bashRunCommands(directory: URL, token: String) -> String {
-        let root = shellQuoted(directory.path)
-        return #"""
+        script(#"""
         # Tursora folder integration. This file stands in for the personal
         # startup file of this one shell; the user's own files are read first
         # and are never modified.
@@ -123,7 +246,7 @@ enum TerminalShellIntegration {
         else
           PROMPT_COMMAND="_ts_TOKEN_prompt"
         fi
-        """#.replacingOccurrences(of: "TOKEN", with: token).replacingOccurrences(of: "ROOT", with: root)
+        """#, directory: directory, token: token)
     }
 
     // MARK: - fish
@@ -133,8 +256,7 @@ enum TerminalShellIntegration {
     /// `string escape --style=url` escapes the separators too; the replacement
     /// puts them back so the result stays an absolute file URL path.
     static func fishInitCommand(directory: URL, token: String) -> String {
-        let root = shellQuoted(directory.path)
-        return #"""
+        script(#"""
         function _ts_TOKEN_osc7 --on-variable PWD
             set -l encoded (string replace --all --regex -- '%2[Ff]' / (string escape --style=url -- $PWD))
             printf '\033]7;file://%s%s\a' "$hostname" "$encoded"
@@ -170,6 +292,6 @@ enum TerminalShellIntegration {
             return 0
         end
         _ts_TOKEN_osc7
-        """#.replacingOccurrences(of: "TOKEN", with: token).replacingOccurrences(of: "ROOT", with: root)
+        """#, directory: directory, token: token)
     }
 }

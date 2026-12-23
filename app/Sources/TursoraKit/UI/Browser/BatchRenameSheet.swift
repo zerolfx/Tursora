@@ -6,18 +6,6 @@ import AppKit
 /// The sheet never mutates anything itself; it hands the plan to its owner.
 final class BatchRenameSheetController: NSWindowController, NSTextFieldDelegate, NSTableViewDataSource, NSTableViewDelegate {
 
-    /// One item to rename, with the date "Name and Date" uses.
-    struct Target {
-        let url: URL
-        let name: String
-        let date: Date
-        init(url: URL, name: String? = nil, date: Date = Date()) {
-            self.url = url
-            self.name = name ?? url.lastPathComponent
-            self.date = date
-        }
-    }
-
     // A sheet is retained by nothing else once presented: keep it alive here,
     // and let the owner (and the smoke test) find the sheet a window is showing.
     // The parent is recorded when the sheet is presented, because NSWindow sets
@@ -29,13 +17,11 @@ final class BatchRenameSheetController: NSWindowController, NSTextFieldDelegate,
     private(set) weak var parentWindow: NSWindow?
     private(set) var isDismissed = false
 
-    let targets: [Target]
     let entries: [BatchRename.Entry]
     /// Directory path → names that directory already holds. Supplied by the
     /// owner; the sheet must not read the filesystem.
-    var siblings: [String: Set<String>]
+    let siblings: [String: Set<String>]
     var onApply: (([FileOperations.RenameRequest]) -> Void)?
-    var onClose: (() -> Void)?
 
     // Controls — internal so the smoke test can drive them like a user.
     let modePopup = NSPopUpButton(frame: .zero, pullsDown: false)
@@ -49,15 +35,16 @@ final class BatchRenameSheetController: NSWindowController, NSTextFieldDelegate,
     let startNumberField = NSTextField(string: "1")
     let exampleLabel = NSTextField(labelWithString: "Example: ")
     let messageLabel = NSTextField(labelWithString: "")
-    let renameButton = NSButton(title: "Rename", target: nil, action: nil)
-    let cancelButton = NSButton(title: "Cancel", target: nil, action: nil)
+    private(set) lazy var renameButton = NSButton.push("Rename", target: self, action: #selector(performRename(_:)))
+    private(set) lazy var cancelButton = NSButton.push("Cancel", target: self, action: #selector(cancelRename(_:)))
     let previewTable = NSTableView()
 
     private let replacePanel = NSGridView()
     private let addPanel = NSGridView()
     private let formatPanel = NSGridView()
-    private var startNumberRow: NSGridRow?
-    private var formatHintRow: NSGridRow?
+    /// Finder shows "Start numbers at:" only for the numbering formats, and so
+    /// does the hint about them.
+    private(set) var numberingRows: [NSGridRow] = []
     /// `#` is not guessable, so the sheet says what it does rather than
     /// leaving it to the release notes.
     let formatHint: NSTextField = {
@@ -69,12 +56,9 @@ final class BatchRenameSheetController: NSWindowController, NSTextFieldDelegate,
 
     private(set) var previewRows: [(old: String, new: String)] = []
     private(set) var problem: BatchRename.Problem?
-    var validationMessage: String? { problem?.message }
-    var canRename: Bool { renameButton.isEnabled }
 
-    init(targets: [Target], siblings: [String: Set<String>]) {
-        self.targets = targets
-        self.entries = targets.map { BatchRename.Entry(url: $0.url, date: $0.date) }
+    init(entries: [BatchRename.Entry], siblings: [String: Set<String>]) {
+        self.entries = entries
         self.siblings = siblings
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 420),
                               styleMask: [.titled], backing: .buffered, defer: false)
@@ -89,11 +73,9 @@ final class BatchRenameSheetController: NSWindowController, NSTextFieldDelegate,
 
     // MARK: - Presentation
 
-    @discardableResult
-    static func present(targets: [Target], siblings: [String: Set<String>], in parent: NSWindow,
+    static func present(_ entries: [BatchRename.Entry], siblings: [String: Set<String>], in parent: NSWindow,
                         onApply: @escaping ([FileOperations.RenameRequest]) -> Void) -> BatchRenameSheetController? {
-        guard targets.count > 1 else { return nil }
-        let controller = BatchRenameSheetController(targets: targets, siblings: siblings)
+        let controller = BatchRenameSheetController(entries: entries, siblings: siblings)
         guard let sheet = controller.window else { return nil }
         controller.onApply = onApply
         controller.parentWindow = parent
@@ -116,29 +98,25 @@ final class BatchRenameSheetController: NSWindowController, NSTextFieldDelegate,
         guard !isDismissed, let sheet = window else { return }
         isDismissed = true
         Self.retained.removeValue(forKey: ObjectIdentifier(sheet))
-        onClose?()
     }
 
     // MARK: - Layout (Finder's window, top to bottom)
 
     private func buildContent() {
         guard let content = window?.contentView else { return }
-        let title = NSTextField(labelWithString: BatchRename.sheetTitle)
-        title.font = .systemFont(ofSize: 13, weight: .semibold)
-
-        modePopup.addItems(withTitles: BatchRename.Mode.titles)
+        modePopup.setChoices(BatchRename.ModeKind.allCases.map { ($0.rawValue, $0) })
         modePopup.target = self
         modePopup.action = #selector(modeChanged(_:))
         modePopup.setAccessibilityIdentifier("batchRenameMode")
 
         for popup in [addWherePopup, formatWherePopup] {
-            popup.addItems(withTitles: BatchRename.Position.allCases.map(\.title))
+            popup.setChoices(BatchRename.Position.allCases.map { ($0.title, $0) })
             popup.target = self
             popup.action = #selector(fieldChanged(_:))
         }
-        nameFormatPopup.addItems(withTitles: BatchRename.FormatKind.allCases.map(\.title))
+        nameFormatPopup.setChoices(BatchRename.FormatKind.allCases.map { ($0.title, $0) })
         nameFormatPopup.target = self
-        nameFormatPopup.action = #selector(formatKindChanged(_:))
+        nameFormatPopup.action = #selector(fieldChanged(_:))
 
         for field in [findField, replaceField, addTextField, customFormatField, startNumberField] {
             field.delegate = self
@@ -163,40 +141,15 @@ final class BatchRenameSheetController: NSWindowController, NSTextFieldDelegate,
 
         let preview = buildPreviewTable()
 
-        renameButton.bezelStyle = .rounded
         renameButton.keyEquivalent = "\r"
-        renameButton.target = self
-        renameButton.action = #selector(performRename(_:))
-        cancelButton.bezelStyle = .rounded
         cancelButton.keyEquivalent = "\u{1b}"
-        cancelButton.target = self
-        cancelButton.action = #selector(cancelRename(_:))
 
-        let header = NSStackView(views: [title, modePopup])
-        header.orientation = .horizontal
-        header.spacing = 8
-        let buttons = NSStackView(views: [messageLabel, NSView(), cancelButton, renameButton])
-        buttons.orientation = .horizontal
-        buttons.spacing = 8
-
-        let stack = NSStackView(views: [header, replacePanel, addPanel, formatPanel, exampleLabel, preview, buttons])
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 10
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        content.addSubview(stack)
-        NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 20),
-            stack.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -20),
-            stack.topAnchor.constraint(equalTo: content.topAnchor, constant: 20),
-            stack.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -20),
-            header.leadingAnchor.constraint(equalTo: stack.leadingAnchor),
-            buttons.leadingAnchor.constraint(equalTo: stack.leadingAnchor),
-            buttons.trailingAnchor.constraint(equalTo: stack.trailingAnchor),
-            preview.leadingAnchor.constraint(equalTo: stack.leadingAnchor),
-            preview.trailingAnchor.constraint(equalTo: stack.trailingAnchor),
-            preview.heightAnchor.constraint(greaterThanOrEqualToConstant: 160),
-        ])
+        let header = NSStackView.row([NSTextField.heading(BatchRename.sheetTitle), modePopup])
+        let buttons = NSStackView.row([messageLabel, NSView(), cancelButton, renameButton])
+        let stack = NSStackView.column([header, replacePanel, addPanel, formatPanel, exampleLabel, preview, buttons], spacing: 10)
+        content.pinToEdges(stack, insets: NSEdgeInsets(top: 20, left: 20, bottom: 20, right: 20))
+        stack.stretch([preview, buttons])
+        preview.heightAnchor.constraint(greaterThanOrEqualToConstant: 160).isActive = true
         applyMode()
     }
 
@@ -209,8 +162,8 @@ final class BatchRenameSheetController: NSWindowController, NSTextFieldDelegate,
         formatPanel.addRow(with: [NSTextField(labelWithString: "Where:"), formatWherePopup])
         customFormatField.placeholderString = "Photo ###"
         formatPanel.addRow(with: [NSTextField(labelWithString: "Custom Format:"), customFormatField])
-        formatHintRow = formatPanel.addRow(with: [NSTextField(labelWithString: ""), formatHint])
-        startNumberRow = formatPanel.addRow(with: [NSTextField(labelWithString: "Start numbers at:"), startNumberField])
+        numberingRows = [formatPanel.addRow(with: [NSTextField(labelWithString: ""), formatHint]),
+                         formatPanel.addRow(with: [NSTextField(labelWithString: "Start numbers at:"), startNumberField])]
         for panel in [replacePanel, addPanel, formatPanel] {
             panel.rowSpacing = 8
             panel.columnSpacing = 8
@@ -248,62 +201,39 @@ final class BatchRenameSheetController: NSWindowController, NSTextFieldDelegate,
     // MARK: - Mode
 
     /// Which of Finder's three modes the popup shows.
-    var modeIndex: Int { modePopup.indexOfSelectedItem }
+    var modeKind: BatchRename.ModeKind { modePopup.choice() ?? .replace }
 
-    func selectMode(_ index: Int) {
-        guard index >= 0, index < modePopup.numberOfItems else { return }
-        modePopup.selectItem(at: index)
+    func selectMode(_ kind: BatchRename.ModeKind) {
+        modePopup.choose(kind)
         applyMode()
     }
 
     func selectFormatKind(_ kind: BatchRename.FormatKind) {
-        nameFormatPopup.selectItem(withTitle: kind.title)
-        applyStartNumberVisibility()
+        nameFormatPopup.choose(kind)
         refresh()
     }
 
     /// The mode the controls currently describe.
     var mode: BatchRename.Mode {
-        switch modeIndex {
-        case 1:
-            return .add(text: addTextField.stringValue, position: position(addWherePopup))
-        case 2:
-            let kind = BatchRename.FormatKind.allCases.first { $0.title == nameFormatPopup.titleOfSelectedItem } ?? .number
-            return .format(kind: kind, custom: customFormatField.stringValue,
-                           start: Int(startNumberField.stringValue.trimmingCharacters(in: .whitespaces)) ?? 1,
-                           position: position(formatWherePopup))
-        default:
+        switch modeKind {
+        case .replace:
             return .replace(find: findField.stringValue, replacement: replaceField.stringValue)
+        case .add:
+            return .add(text: addTextField.stringValue, position: addWherePopup.choice() ?? .afterName)
+        case .format:
+            return .format(kind: nameFormatPopup.choice() ?? .number, custom: customFormatField.stringValue,
+                           start: startNumber ?? 1, position: formatWherePopup.choice() ?? .afterName)
         }
     }
 
-    private func position(_ popup: NSPopUpButton) -> BatchRename.Position {
-        BatchRename.Position.allCases.first { $0.title == popup.titleOfSelectedItem } ?? .afterName
-    }
+    private var startNumber: Int? { Int(startNumberField.stringValue.trimmingCharacters(in: .whitespaces)) }
 
     private func applyMode() {
-        replacePanel.isHidden = modeIndex != 0
-        addPanel.isHidden = modeIndex != 1
-        formatPanel.isHidden = modeIndex != 2
-        exampleLabel.isHidden = false
-        applyStartNumberVisibility()
+        replacePanel.isHidden = modeKind != .replace
+        addPanel.isHidden = modeKind != .add
+        formatPanel.isHidden = modeKind != .format
         refresh()
     }
-
-    /// Finder shows "Start numbers at:" only for the numbering formats.
-    private func applyStartNumberVisibility() {
-        guard let row = startNumberRow else { return }
-        if case .format(let kind, _, _, _) = mode {
-            row.isHidden = kind == .date
-            formatHintRow?.isHidden = kind == .date
-        } else {
-            row.isHidden = true
-            formatHintRow?.isHidden = true
-        }
-    }
-
-    var isStartNumberVisible: Bool { !(startNumberRow?.isHidden ?? true) }
-    var isFormatHintVisible: Bool { !(formatHintRow?.isHidden ?? true) }
 
     // MARK: - Live preview
 
@@ -314,13 +244,15 @@ final class BatchRenameSheetController: NSWindowController, NSTextFieldDelegate,
     }
 
     func refresh() {
-        let names = BatchRename.plan(entries, mode: mode)
-        previewRows = zip(targets.map(\.name), names).map { (old: $0, new: $1) }
+        let mode = mode, names = BatchRename.plan(entries, mode: mode)
+        previewRows = zip(entries.map(\.name), names).map { (old: $0, new: $1) }
         problem = BatchRename.planningProblem(entries, mode: mode)
             ?? BatchRename.validate(names, for: entries, siblings: siblings)
-        if case .format(.number, _, _, _) = mode,
-           Int(startNumberField.stringValue.trimmingCharacters(in: .whitespaces)) == nil {
-            problem = .init(kind: .overflow, index: 0, name: startNumberField.stringValue)
+        if case .format(let kind, _, _, _) = mode {
+            numberingRows.forEach { $0.isHidden = kind == .date }
+            if kind == .number, startNumber == nil {
+                problem = .init(kind: .overflow, index: 0, name: startNumberField.stringValue)
+            }
         }
         messageLabel.stringValue = problem?.message ?? ""
         renameButton.isEnabled = problem == nil
@@ -330,13 +262,12 @@ final class BatchRenameSheetController: NSWindowController, NSTextFieldDelegate,
 
     /// The plan as rename requests, in selection order.
     var requests: [FileOperations.RenameRequest] {
-        zip(targets, BatchRename.plan(entries, mode: mode)).map { .init(url: $0.url, newName: $1) }
+        zip(entries, BatchRename.plan(entries, mode: mode)).map { .init(url: $0.url, newName: $1) }
     }
 
     // MARK: - Actions
 
     @objc private func modeChanged(_ sender: Any?) { applyMode() }
-    @objc private func formatKindChanged(_ sender: Any?) { applyStartNumberVisibility(); refresh() }
     @objc private func fieldChanged(_ sender: Any?) { refresh() }
     func controlTextDidChange(_ obj: Notification) { refresh() }
 

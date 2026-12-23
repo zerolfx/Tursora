@@ -12,7 +12,7 @@ import Darwin
 /// Every read is bounded and every file is opened defensively, because a
 /// search walks whatever the user points it at: a FIFO that would block
 /// forever on open, a device node, a 40 GB disk image, a file being rewritten
-/// underneath. The primitives are the ones `TextThumbnailRenderer` already
+/// underneath. The primitives are the ones `TextSnippet` already
 /// uses for the same reasons; this is the tree-wide version of them.
 ///
 /// A pure function of a file's bytes, so it is checked without a file view and
@@ -65,14 +65,14 @@ enum ContentScanner {
     static func scan(_ data: Data, for needle: String, wasTruncated: Bool) -> Outcome {
         guard !data.isEmpty else { return .skipped(.empty) }
         guard !looksBinary(data) else { return .skipped(.binary) }
-        // `TextThumbnailRenderer.decode` is deliberately strict — it refuses
+        // `TextSnippet.decode` is deliberately strict — it refuses
         // anything that is not clean UTF-8 or BOM UTF-16, and refuses control
         // characters outright — because a thumbnail of doubtful bytes is worse
         // than none. A search must not lose a result for that reason: a note
         // saved as Windows-1252 and an ANSI-coloured build log are both text a
         // user expects to find. Decoding leniently keeps every ASCII byte, so
         // the NUL test above stays the one rule for "not text".
-        let text = TextThumbnailRenderer.decode(data, isTruncated: wasTruncated) ?? lenientText(data)
+        let text = TextSnippet.decode(data, isTruncated: wasTruncated) ?? lenientText(data)
         let matched = contains(text, needle)
         return wasTruncated ? .truncated(matched: matched) : (matched ? .match : .noMatch)
     }

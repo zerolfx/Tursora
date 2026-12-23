@@ -6,61 +6,52 @@ extension BrowserViewController {
     func configureSearch() {
         searchPanel.onSearch = { [weak self] request in self?.startSearch(request) }
         searchPanel.onShowOptions = { [weak self] in self?.showSearch() }
-        searchPanel.onFocusName = { [weak self] in
-            guard let self else { return }
-            self.onFocus?()
-            self.host?.focusSearch(in: self)
-        }
+        searchPanel.onFocusName = { [weak self] in self?.focusSearchField() }
         searchPanel.onClear = { [weak self] in
             guard let self else { return }
-            self.pendingWorkspaceView = nil
+            self.restorer.forgetSnapshot()
             self.nameFilter = ""
-            self.restoration = nil
+            self.restorer.forgetRequest()
             self.searchSession.clear()
             if let currentURL = self.currentURL { self.onLocationChanged?(currentURL) }
         }
         searchPanel.onCancel = { [weak self] in
-            self?.pendingWorkspaceView = nil
+            self?.restorer.forgetSnapshot()
             self?.searchSession.cancel()
         }
         searchPanel.onClose = { [weak self] in self?.closeSearch() }
-        searchSession.onChange = { [weak self] in
-            guard let self, self.isSearching else { return }
-            let view = self.viewToKeep()
-            self.isReplacingRows = true
-            self.model.replaceSearchResults(self.searchSession.results)
-            self.isReplacingRows = false
-            self.show(view)
-            let status = self.searchSession.status
-            let failed: Bool
-            if case .failed = status { failed = true } else { failed = false }
-            let message = self.searchSession.request?.usesSpotlight == true && !status.message.contains("Content uses Spotlight")
-                ? status.message + " " + SearchRequest.contentLimitMessage : status.message
-            self.searchPanel.update(status: message, resultCount: self.model.items.count,
-                                    isRunning: status.isSearching, isError: failed)
-            if !status.isSearching {
-                self.restoration = nil
-                if case .finished = status {
-                    self.restorePendingWorkspaceView()
-                    self.host?.contentsDidChange(in: self)
-                }
-            }
-        }
+        searchSession.onChange = { [weak self] in self?.searchDidChange() }
         model.onReloadResults = { [weak self] in self?.restartSearch() }
     }
 
-    @objc func showSearchAction(_ sender: Any?) { showSearch() }
-    @objc func closeSearchAction(_ sender: Any?) { closeSearch() }
+    private func searchDidChange() {
+        guard isSearching else { return }
+        restorer.replacingRows { model.replaceSearchResults(searchSession.results) }
+        let status = searchSession.status
+        var failed = false, finished = false
+        if case .failed = status { failed = true }
+        if case .finished = status { finished = true }
+        searchPanel.update(status: status.message, resultCount: model.items.count, isRunning: status.isSearching,
+                           usesIndex: searchSession.request?.usesSpotlight == true, isError: failed)
+        if !status.isSearching { restorer.searchDidEnd(completely: finished) }
+        if finished { host?.contentsDidChange(in: self) }
+    }
+
+    /// Filter-bar text for this pane; empty = unfiltered. Per pane, like Dolphin.
+    var nameFilter: String {
+        get { model.nameFilter }
+        set { model.nameFilter = newValue }
+    }
+    var isFiltering: Bool { !model.nameFilter.isEmpty }
 
     /// The toolbar is window-owned; its value always comes from this pane.
     var searchFieldText: String {
-        searchPanel.isShowingOptions ? searchPanel.nameField.stringValue : nameFilter
+        searchPanel.isShowingOptions ? searchPanel.nameQuery : nameFilter
     }
 
     func applySearchFieldText(_ text: String, scheduleSearch: Bool = true) {
         if searchPanel.isShowingOptions {
             searchPanel.setNameQuery(text, scheduleSearch: scheduleSearch)
-            if !scheduleSearch { searchPanel.cancelPendingSearch() }
         } else {
             nameFilter = text
             updateFilterSearchHint()
@@ -70,7 +61,7 @@ extension BrowserViewController {
     func updateFilterSearchHint() {
         guard !searchPanel.isShowingOptions else { return }
         _ = view
-        let show = !nameFilter.isEmpty && currentURL != nil && !isBrowsingArchive && !isPreparingArchive
+        let show = !nameFilter.isEmpty && currentURL != nil && !isReadOnlyLocation
         if show, let currentURL {
             searchPanel.configure(rootURL: currentURL)
             searchPanel.setNameQuery(nameFilter, scheduleSearch: false)
@@ -82,7 +73,7 @@ extension BrowserViewController {
     /// Explicit entry into recursive search. Automatic query updates never
     /// call this focus-changing method.
     func showSearch() {
-        guard let currentURL, !isBrowsingArchive, !isPreparingArchive else { return }
+        guard let currentURL, !isReadOnlyLocation else { return }
         _ = view
         let entering = !searchPanel.isShowingOptions
         if entering {
@@ -94,28 +85,37 @@ extension BrowserViewController {
         searchPanel.view.isHidden = false
         searchPanelHeight?.isActive = false
         onLocationChanged?(currentURL)
-        searchPanel.focusName()
+        focusSearchField()
         if entering, !searchPanel.currentRequest.trimmedName.isEmpty { searchPanel.scheduleSearch() }
     }
 
+    private func focusSearchField() {
+        onFocus?()
+        host?.focusSearch(in: self)
+    }
+
     func startSearch(_ request: SearchRequest) {
-        guard !isBrowsingArchive, !isPreparingArchive else { return }
+        guard !isReadOnlyLocation else { return }
         // A query the user started supersedes a still-restoring query even
         // when both originate from the same pane location. Session restore
         // assigns its own pending snapshot after calling this method.
-        pendingWorkspaceView = nil
+        restorer.forgetSnapshot()
         _ = view
         searchPanel.setShowsOptions(true)
         searchPanel.view.isHidden = false
         searchPanelHeight?.isActive = false
-        guard !ArchiveWorkspace.shared.containsArchiveLocation(request.effectiveRootURL),
-              ArchiveWorkspace.shared.archiveURL(containing: request.effectiveRootURL) == nil else {
+        guard ArchiveWorkspace.shared.locate(request.effectiveRootURL).archiveURL == nil else {
             searchSession.cancel()
             searchPanel.update(status: "ZIP contents cannot be searched. Choose an ordinary folder.",
                                resultCount: 0, isRunning: false, isError: true)
             return
         }
-        prepareSearchDisplay()
+        saveViewState()
+        navigator.searchWillStart()
+        refresher.watch(nil)
+        notices.clearError()
+        restorer.forgetRequest()
+        newItemRenamer.cancel()
         nameFilter = ""
         isSearching = true
         model.beginSearchResults()
@@ -126,7 +126,7 @@ extension BrowserViewController {
 
     func restartSearch() {
         guard isSearching, let request = searchSession.request else { return }
-        keepViewForRerun()
+        restorer.keepViewForRerun()
         searchSession.start(request)
     }
 
@@ -137,7 +137,7 @@ extension BrowserViewController {
         searchPanel.cancelPendingSearch()
         searchPanel.setShowsOptions(false)
         searchPanel.update(status: "", resultCount: 0, isRunning: false)
-        restoration = nil
+        restorer.forgetRequest()
         searchPanel.view.isHidden = true
         searchPanelHeight?.isActive = true
     }

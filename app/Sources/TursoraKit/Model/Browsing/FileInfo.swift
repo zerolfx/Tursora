@@ -66,20 +66,14 @@ enum FileInfo {
         s.finished ? shortBytes(s.onDisk) : "--"
     }
 
-    final class SizeCalculation {
-        private(set) var isCancelled = false
-        func cancel() { isCancelled = true }
-        fileprivate init() {}
-    }
-
     /// Adds up the items on a background queue. `update` runs on the main
     /// thread a few times a second while counting and once more when done.
     /// `countingChildren` makes `items` the number of entries inside the
     /// folders (Get Info); otherwise it is the number of urls (Summary Info).
     @discardableResult
     static func computeSize(of urls: [URL], countingChildren: Bool,
-                            update: @escaping (Size) -> Void) -> SizeCalculation {
-        let calc = SizeCalculation()
+                            update: @escaping (Size) -> Void) -> CancellationFlag {
+        let cancellation = CancellationFlag()
         let keys: Set<URLResourceKey> = [.totalFileSizeKey, .totalFileAllocatedSizeKey]
         DispatchQueue.global(qos: .userInitiated).async {
             var total = Size()
@@ -91,18 +85,18 @@ enum FileInfo {
                 total.onDisk += Int64(v.totalFileAllocatedSize ?? 0)
             }
             for url in urls {
-                if calc.isCancelled { return }
+                if cancellation.isCancelled { return }
                 if !countingChildren { total.items += 1 }
                 if isRealDirectory(url) {
                     guard let e = FileManager.default.enumerator(at: url, includingPropertiesForKeys: Array(keys), options: []) else { continue }
                     for case let child as URL in e {
-                        if calc.isCancelled { return }
+                        if cancellation.isCancelled { return }
                         if countingChildren { total.items += 1 }
                         add(child)
                         if Date().timeIntervalSince(lastReport) > 0.25 {
                             lastReport = Date()
                             let snapshot = total
-                            DispatchQueue.main.async { if !calc.isCancelled { update(snapshot) } }
+                            DispatchQueue.main.async { if !cancellation.isCancelled { update(snapshot) } }
                         }
                     }
                 } else {
@@ -111,9 +105,9 @@ enum FileInfo {
             }
             total.finished = true
             let final = total
-            DispatchQueue.main.async { if !calc.isCancelled { update(final) } }
+            DispatchQueue.main.async { if !cancellation.isCancelled { update(final) } }
         }
-        return calc
+        return cancellation
     }
 
     private static func isRealDirectory(_ url: URL) -> Bool {
@@ -164,14 +158,9 @@ enum FileInfo {
     static let commentAttribute = "com.apple.metadata:kMDItemFinderComment"
 
     static func comment(for url: URL) -> String {
-        let path = url.path
-        let length = getxattr(path, commentAttribute, nil, 0, 0, 0)
-        if length > 0 {
-            var data = Data(count: length)
-            let got = data.withUnsafeMutableBytes { getxattr(path, commentAttribute, $0.baseAddress, length, 0, 0) }
-            if got == length, let s = (try? PropertyListSerialization.propertyList(from: data, format: nil)) as? String {
-                return s
-            }
+        if let data = try? url.extendedAttribute(commentAttribute),
+           let s = (try? PropertyListSerialization.propertyList(from: data, format: nil)) as? String {
+            return s
         }
         if let item = MDItemCreateWithURL(kCFAllocatorDefault, url as CFURL),
            let s = MDItemCopyAttribute(item, kMDItemFinderComment) as? String {
@@ -184,13 +173,13 @@ enum FileInfo {
         let path = url.path
         if text.isEmpty {
             if removexattr(path, commentAttribute, 0) != 0, errno != ENOATTR {
-                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+                throw posixError(url)
             }
             return
         }
         let data = try PropertyListSerialization.data(fromPropertyList: text, format: .binary, options: 0)
         let rc = data.withUnsafeBytes { setxattr(path, commentAttribute, $0.baseAddress, data.count, 0, 0) }
-        if rc != 0 { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+        if rc != 0 { throw posixError(url) }
     }
 
     // MARK: - More Info (Spotlight)
@@ -283,7 +272,7 @@ enum FileInfo {
     static func applications(toOpen url: URL) -> (default: URL?, others: [URL]) {
         let def = NSWorkspace.shared.urlForApplication(toOpen: url)
         var all = NSWorkspace.shared.urlsForApplications(toOpen: url)
-        if let def { all.removeAll { $0.standardizedFileURL == def.standardizedFileURL } }
+        all.removeAll { $0.isSameItem(as: def) }
         let fm = FileManager.default
         all.sort { fm.displayName(atPath: $0.path).localizedCaseInsensitiveCompare(fm.displayName(atPath: $1.path)) == .orderedAscending }
         return (def, all)
@@ -347,7 +336,7 @@ enum FileInfo {
 
     static func setMode(_ mode: Int, of url: URL) throws {
         if isSymbolicLink(url) {
-            guard lchmod(url.path, mode_t(mode)) == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+            guard lchmod(url.path, mode_t(mode)) == 0 else { throw posixError(url) }
             return
         }
         try FileManager.default.setAttributes([.posixPermissions: mode], ofItemAtPath: url.path)

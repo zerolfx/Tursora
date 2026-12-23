@@ -14,13 +14,6 @@ extension BrowserViewController {
         return TrashLocation.isInTrash(currentURL)
     }
 
-    /// Status-bar context, like the archive pane's "ZIP · Read-only".
-    var trashStatus: String? { isBrowsingTrash ? TrashLocation.statusContext : nil }
-
-    /// The root this pane's trash location belongs to (the pane may be in a
-    /// subfolder of it).
-    var currentTrashRoot: URL? { currentURL.flatMap { TrashLocation.trashRoot(containing: $0) } }
-
     func goTrash() {
         guard let trash = TrashLocation.userTrash() else {
             Alerts.report(CocoaError(.fileNoSuchFile), context: "trash")
@@ -32,18 +25,16 @@ extension BrowserViewController {
     // MARK: - The access banner
 
     /// Called from `DirectoryModel.onError`. A refused listing gets a banner
-    /// with Open Privacy Settings / Try Again instead of the centred error
-    /// text; everything else keeps the existing behaviour.
+    /// with Open Privacy Settings / Try Again in place of the centred error
+    /// text, which any other failure leaves there.
     func handleListingFailure(_ error: Error) {
         guard TrashLocation.isPermissionDenied(error), let url = currentURL else { return }
-        let notice = locationNotice ?? LocationNotice()
-        locationNotice = notice
+        let notice = LocationNotice(accessDeniedTo: url, error: error)
         notice.settingsButton.target = self
         notice.settingsButton.action = #selector(openPrivacySettings(_:))
         notice.retryButton.target = self
         notice.retryButton.action = #selector(retryListing(_:))
-        notice.showAccessDenied(url, error: error)
-        mountNotice(notice)
+        notices.show(notice)
         updateStatus()
     }
 
@@ -53,15 +44,13 @@ extension BrowserViewController {
     }
 
     @objc func retryListing(_ sender: Any?) {
-        guard let url = locationNotice?.url ?? currentURL else { return }
+        guard let url = notices.location?.url ?? currentURL else { return }
         dismissLocationNotice()
         navigate(to: url)
     }
 
     func dismissLocationNotice() {
-        guard let notice = locationNotice else { return }
-        clearNotice(notice)
-        locationNotice = nil
+        if notices.location != nil { notices.clearNotice() }
     }
 
     // MARK: - Put Back
@@ -82,62 +71,13 @@ extension BrowserViewController {
         return (false, verdicts.first?.verdict.reason)
     }
 
-    @objc func putBackSelection(_ sender: Any?) { putBack(fileView.selectedItems.map(\.url)) }
-
     func putBack(_ urls: [URL]) {
         guard isBrowsingTrash, !urls.isEmpty else { return }
-        var moved: [(trashed: URL, origin: URL)] = []
-        var failures: [FileOperations.Failure] = []
-        for (url, verdict) in putBackVerdicts(for: urls) {
-            guard let destination = verdict.destination else { continue }
-            do {
-                try FileOperations.moveItem(at: url, to: destination)
-                moved.append((trashed: url, origin: destination))
-            } catch {
-                failures.append(.init(url: url, error: error))
-            }
-        }
-        guard !moved.isEmpty || !failures.isEmpty else { return }
-        TrashOrigins.shared.forget(moved.map(\.trashed))
-        registerPutBackUndo(moved, returningToTrash: true, actionName: TrashLocation.putBackTitle)
-        reloadSelectingURLs([])
-        DirectoryChanges.post(affectedDirectories(moved))
-        Alerts.report(failures)
-    }
-
-    private func affectedDirectories(_ pairs: [(trashed: URL, origin: URL)]) -> [URL] {
-        pairs.flatMap { [$0.trashed.deletingLastPathComponent(), $0.origin.deletingLastPathComponent()] }
-    }
-
-    /// Undo of Put Back moves the item back to the exact path it had in the
-    /// Trash and restores its journal entry; redo repeats the restore. It never
-    /// re-trashes through `FileOperations.trash`, which would send a fixture
-    /// item to the real `~/.Trash` during a check.
-    private func registerPutBackUndo(_ pairs: [(trashed: URL, origin: URL)],
-                                     returningToTrash: Bool, actionName: String,
-                                     on manager: UndoManager? = nil) {
-        guard !pairs.isEmpty else { return }
-        registerUndo(on: manager, actionName: actionName) { me, undo in
-            var done: [(trashed: URL, origin: URL)] = []
-            for pair in pairs {
-                let source = returningToTrash ? pair.origin : pair.trashed
-                let destination = returningToTrash ? pair.trashed : pair.origin
-                do {
-                    try FileOperations.moveItem(at: source, to: destination)
-                    if returningToTrash {
-                        TrashOrigins.shared.record([(original: pair.origin, trashed: pair.trashed)])
-                    } else {
-                        TrashOrigins.shared.forget([pair.trashed])
-                    }
-                    done.append(pair)
-                } catch {
-                    Alerts.report(error, context: "undo put back")
-                }
-            }
-            me.registerPutBackUndo(done, returningToTrash: !returningToTrash, actionName: actionName, on: undo)
-            me.reloadSelectingURLs(returningToTrash ? done.map(\.trashed) : [])
-            DirectoryChanges.post(me.affectedDirectories(pairs))
-        }
+        let items = putBackVerdicts(for: urls).compactMap { url, verdict in verdict.destination.map { (original: $0, trashed: url) } }
+        guard !items.isEmpty else { return }
+        var outcome = FileOperations.restore(items)
+        outcome.selection = []
+        finish(outcome, actionName: TrashLocation.putBackTitle)
     }
 
     // MARK: - Empty Trash
@@ -161,8 +101,6 @@ extension BrowserViewController {
             headless: true)
     }
 
-    @objc func emptyTrash(_ sender: Any?) { emptyTrash(completion: nil) }
-
     /// Removes every top-level item of the user's trash on a background queue.
     /// Per-volume trashes are untouched. Not undoable, like Finder.
     func emptyTrash(completion: (() -> Void)?) {
@@ -179,28 +117,14 @@ extension BrowserViewController {
         }
         guard !items.isEmpty else { completion?(); return }
         statusBar.beginBusy()
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            var failures: [FileOperations.Failure] = []
-            for item in items {
-                do { try FileManager.default.removeItem(at: item) }
-                catch { failures.append(.init(url: item, error: error)) }
-            }
-            DispatchQueue.main.async {
-                // What could not be erased, or was trashed meanwhile, is still
-                // there and keeps its origin.
-                TrashOrigins.shared.pruneMissing(under: trash)
-                self?.statusBar.endBusy()
-                self?.reload()
-                DirectoryChanges.post([trash])
-                Alerts.report(failures)
+        // Holds the pane, so that closing it does not keep the others from hearing.
+        DispatchQueue.global(qos: .userInitiated).async { [self] in
+            let outcome = FileOperations.emptyTrash(items, of: trash)
+            DispatchQueue.main.async { [self] in
+                statusBar.endBusy()
+                finish(outcome, actionName: TrashLocation.emptyTrashButtonTitle)
                 completion?()
             }
         }
     }
-}
-
-/// Go ▸ Trash. Navigation menu rows are validated by the window controller;
-/// this one is always available, so its default validation applies.
-extension MainWindowController {
-    @objc func goTrash(_ sender: Any?) { browser.goTrash() }
 }

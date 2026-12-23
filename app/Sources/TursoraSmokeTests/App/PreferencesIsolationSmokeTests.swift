@@ -2,6 +2,7 @@ import AppKit
 @testable import TursoraKit
 
 enum PreferencesIsolationSmokeTests: SmokeSuite {
+    static let name = "Preferences isolation"
     static let checkPrefix = "preferences isolation: "
     private static var productionSnapshot: NSDictionary?
     private static var productionPreferences: NSDictionary {
@@ -15,20 +16,13 @@ enum PreferencesIsolationSmokeTests: SmokeSuite {
         productionSnapshot = productionPreferences
     }
 
-    static func run() {
-        print("== preferences isolation ==")
+    @MainActor static func run() async throws {
         check("smoke preferences have a fresh named suite",
               AppDefaults.isolatedDomain?.hasPrefix("com.tursora.smoke.") == true
                   && AppDefaults.shared !== UserDefaults.standard)
         verifyProductionUnchanged()
         let domain = AppDefaults.isolatedDomain!
-        let saved = AppDefaults.shared.persistentDomain(forName: domain) ?? [:]
-        defer {
-            AppDefaults.shared.setPersistentDomain(saved, forName: domain)
-            NotificationCenter.default.post(name: .tursoraPreferencesChanged, object: AppPreferences.shared)
-        }
-
-        let preferences = AppPreferences.Store()
+        let preferences = AppPreferences()
         preferences.experimentalZIPBrowsingEnabled.toggle()
         check("default preference stores write only the smoke suite",
               AppDefaults.shared.persistentDomain(forName: domain)?["experimentalZIPBrowsingEnabled"] as? Bool
@@ -45,7 +39,7 @@ enum PreferencesIsolationSmokeTests: SmokeSuite {
     }
 
     static func verifyProductionUnchanged() {
-        guard let productionSnapshot else { check("initial production snapshot exists", false); return }
+        guard let productionSnapshot else { fail("initial production snapshot exists") }
         check("application preferences in the production domain are unchanged",
               productionSnapshot.isEqual(productionPreferences))
     }

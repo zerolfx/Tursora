@@ -37,11 +37,6 @@ enum ZIPCentralDirectory {
         var isEncrypted = false
     }
 
-    /// Dates keyed by the same normalized path `ArchiveTree` uses.
-    static func modificationDates(of archive: URL, timeZone: TimeZone = .current) -> [String: Date] {
-        records(of: archive, timeZone: timeZone).compactMapValues(\.modificationDate)
-    }
-
     /// Every record, keyed by the same normalized path `ArchiveTree` uses. Never
     /// throws: an unreadable or malformed archive yields whatever was parsed
     /// before the problem, or nothing.
@@ -57,11 +52,6 @@ enum ZIPCentralDirectory {
         guard let directory = try? handle.read(upToCount: Int(location.size)),
               directory.count == Int(location.size) else { return [:] }
         return parseRecords(directory, timeZone: timeZone)
-    }
-
-    /// Pure: dates from central directory records already in memory.
-    static func parse(_ data: Data, timeZone: TimeZone = .current) -> [String: Date] {
-        parseRecords(data, timeZone: timeZone).compactMapValues(\.modificationDate)
     }
 
     /// Pure: parse central directory records already in memory.
@@ -86,8 +76,7 @@ enum ZIPCentralDirectory {
             // name is still valid UTF-8 is read the same way bsdtar reads it.
             // Anything else is a harmless miss rather than a guessed decoding.
             guard let name = String(bytes: bytes[nameStart..<extraStart], encoding: .utf8),
-                  let normalized = ArchiveTree.normalize(name) else { continue }
-            let key = normalized.components.joined(separator: "/")
+                  let key = ArchiveMemberName(name)?.path else { continue }
 
             var date = Self.dosDate(dosDateField, time: dosTimeField, timeZone: timeZone)
             if let unix = unixModificationTime(bytes, from: extraStart, length: extraLength) {

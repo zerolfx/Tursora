@@ -3,22 +3,25 @@ import AppKit
 /// A self-contained Settings page. Shell edits require Apply; appearance edits
 /// update every existing terminal while preserving its process and input.
 final class TerminalSettingsViewController: NSViewController {
-    let preferences: TerminalPreferences.Store
+    let preferences: TerminalPreferences
     let shellMode = NSPopUpButton(frame: .zero, pullsDown: false)
     let shellPath = NSTextField(string: "")
-    let applyShellButton = NSButton(title: "Apply Shell", target: nil, action: nil)
-    let terminalFollowsBrowserBox = NSButton(checkboxWithTitle: "Terminal follows the browser folder", target: nil, action: nil)
-    let browserFollowsShellBox = NSButton(checkboxWithTitle: "Browser follows the shell folder", target: nil, action: nil)
+    private(set) lazy var applyShellButton = NSButton.push("Apply Shell", target: self, action: #selector(applyShell(_:)))
+    private(set) lazy var terminalFollowsBrowserBox =
+        NSButton(checkboxWithTitle: "Terminal follows the browser folder", target: self, action: #selector(changeFolderSync(_:)))
+    private(set) lazy var browserFollowsShellBox =
+        NSButton(checkboxWithTitle: "Browser follows the shell folder", target: self, action: #selector(changeFolderSync(_:)))
     let fontPicker = NSPopUpButton(frame: .zero, pullsDown: false)
     let fontSize = NSTextField(string: "12")
     let sizeStepper = NSStepper()
     let themePicker = NSPopUpButton(frame: .zero, pullsDown: false)
     let foregroundField = NSTextField(string: "")
     let backgroundField = NSTextField(string: "")
-    let applyColorsButton = NSButton(title: "Apply Colors", target: nil, action: nil)
+    private(set) lazy var applyColorsButton = NSButton.push("Apply Colors", target: self, action: #selector(applyColors(_:)))
     let preview = NSTextField(labelWithString: "Tursora ~/Projects % ls\nDocuments  Images  Notes.txt")
-    let message = NSTextField(wrappingLabelWithString: "")
-    let resetButton = NSButton(title: "Restore Terminal Defaults", target: nil, action: nil)
+    let message = NSTextField.detail("")
+    private(set) lazy var resetButton =
+        NSButton.push("Restore Terminal Defaults", target: self, action: #selector(restoreDefaults(_:)))
     let unavailableNote = NSTextField.detail("Turn on Terminal panel in General to change these settings. A hidden session keeps running in the meantime.")
     /// Mirrors Settings ▸ General ▸ Terminal panel. With the panel switched off
     /// there is nothing on this page to configure, so it shows what is saved
@@ -26,42 +29,37 @@ final class TerminalSettingsViewController: NSViewController {
     var isAvailable = true {
         didSet { if isViewLoaded, isAvailable != oldValue { applyAvailability() } }
     }
-    private var observer: NSObjectProtocol?
-    private var availableFonts: [String] = [""]
+    private var observer: NotificationToken?
     private var displayedConfiguration: TerminalPreferences.Configuration?
 
-    init(preferences: TerminalPreferences.Store = TerminalPreferences.shared) {
+    init(preferences: TerminalPreferences = .shared) {
         self.preferences = preferences
         super.init(nibName: nil, bundle: nil)
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
-    deinit { if let observer { preferences.notificationCenter.removeObserver(observer) } }
 
     override func loadView() {
-        let root = AppearanceObservingView(flipped: true, frame: NSRect(x: 0, y: 0, width: 580, height: 620))
+        let root = AppearanceObservingView(flipped: true)
         view = root
         root.onAppearanceChanged = { [weak self] in self?.refreshPreview() }
         let title = NSTextField.heading("Terminal")
         let shellNote = NSTextField.detail("Shell changes apply the next time you open or restart a terminal. Running sessions keep their shell.")
-        shellMode.addItems(withTitles: ["System Login Shell", "Custom Shell"])
+        shellMode.setChoices([("System Login Shell", TerminalPreferences.ShellMode.system), ("Custom Shell", .custom)])
         wire(shellMode, #selector(changeShellMode(_:)))
         shellPath.placeholderString = "/bin/zsh"
         shellPath.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
         shellPath.cell?.sendsActionOnEndEditing = false
         wire(shellPath, #selector(applyShell(_:)))
-        applyShellButton.bezelStyle = .rounded
-        wire(applyShellButton, #selector(applyShell(_:)))
-        let shellRow = row([shellPath, applyShellButton])
+        let shellRow = NSStackView.row([shellPath, applyShellButton])
         terminalFollowsBrowserBox.toolTip = "Browsing to a folder asks the running shell to change directory. zsh applies it at an idle prompt; bash and fish apply it at the next prompt you draw. Nothing is ever typed into the shell, and unfinished input is preserved."
         browserFollowsShellBox.toolTip = "A folder you change in the shell moves the window's active pane, while the terminal panel is visible."
-        for box in [terminalFollowsBrowserBox, browserFollowsShellBox] { wire(box, #selector(changeFolderSync(_:))) }
         shellPath.setContentHuggingPriority(.defaultLow, for: .horizontal)
         shellPath.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-        availableFonts += NSFontManager.shared.availableFonts.filter {
+        let fonts = NSFontManager.shared.availableFonts.filter {
             NSFont(name: $0, size: 12).map(TerminalPreferences.Configuration.isMonospaced) == true
         }.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
-        fontPicker.addItems(withTitles: ["System Monospaced"] + availableFonts.dropFirst())
+        fontPicker.setChoices([("System Monospaced", "")] + fonts.map { ($0, $0) })
         wire(fontPicker, #selector(changeFont(_:)))
         fontPicker.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         fontSize.alignment = .right
@@ -73,21 +71,19 @@ final class TerminalSettingsViewController: NSViewController {
         sizeStepper.valueWraps = false
         wire(sizeStepper, #selector(stepFontSize(_:)))
         fontSize.widthAnchor.constraint(equalToConstant: 48).isActive = true
-        let fontRow = row([label("Font"), fontPicker, fontSize, label("pt"), sizeStepper])
+        let fontRow = NSStackView.row([label("Font"), fontPicker, fontSize, label("pt"), sizeStepper])
         fontPicker.setContentHuggingPriority(.defaultLow, for: .horizontal)
 
-        themePicker.addItems(withTitles: TerminalPreferences.Theme.allCases.map(\.title))
+        themePicker.setChoices(TerminalPreferences.Theme.allCases.map { ($0.title, $0) })
         wire(themePicker, #selector(changeTheme(_:)))
-        let themeRow = row([label("Colors"), themePicker])
+        let themeRow = NSStackView.row([label("Colors"), themePicker])
         for field in [foregroundField, backgroundField] {
             field.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
             field.cell?.sendsActionOnEndEditing = false
             field.widthAnchor.constraint(equalToConstant: 86).isActive = true
             wire(field, #selector(applyColors(_:)))
         }
-        applyColorsButton.bezelStyle = .rounded
-        wire(applyColorsButton, #selector(applyColors(_:)))
-        let colorsRow = row([label("Text"), foregroundField, label("Background"), backgroundField, applyColorsButton])
+        let colorsRow = NSStackView.row([label("Text"), foregroundField, label("Background"), backgroundField, applyColorsButton])
         let appearanceNote = NSTextField.detail("Font and colors update open terminals immediately. Custom colors use #RRGGBB; programs can still choose their own ANSI colors.")
         preview.isSelectable = false
         preview.isBordered = false
@@ -97,31 +93,16 @@ final class TerminalSettingsViewController: NSViewController {
         preview.lineBreakMode = .byClipping
         preview.heightAnchor.constraint(equalToConstant: 100).isActive = true
         preview.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        message.font = .systemFont(ofSize: 12)
         message.textColor = .systemRed
         message.setContentHuggingPriority(.defaultLow, for: .vertical)
         message.heightAnchor.constraint(greaterThanOrEqualToConstant: 30).isActive = true
-        resetButton.bezelStyle = .rounded
-        wire(resetButton, #selector(restoreDefaults(_:)))
 
-        let stack = NSStackView(views: [title, unavailableNote, shellMode, shellRow, shellNote,
+        let form = NSStackView.column([title, unavailableNote, shellMode, shellRow, shellNote,
                                        terminalFollowsBrowserBox, browserFollowsShellBox, fontRow, themeRow,
-                                       colorsRow, appearanceNote, preview, message, resetButton])
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 12
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        root.addSubview(stack)
-        NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 24),
-            stack.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -24),
-            stack.topAnchor.constraint(equalTo: root.topAnchor, constant: 20),
-            stack.bottomAnchor.constraint(lessThanOrEqualTo: root.bottomAnchor, constant: -20),
-        ])
-        for item in [unavailableNote, shellRow, shellNote, fontRow, appearanceNote, preview, message] {
-            item.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-        }
-        observer = preferences.notificationCenter.addObserver(forName: .tursoraTerminalPreferencesChanged, object: preferences, queue: nil) { [weak self] _ in
+                                       colorsRow, appearanceNote, preview, message, resetButton], spacing: 12)
+        root.pinToEdges(form, insets: .settingsPage, stretchesDown: false)
+        form.stretch([unavailableNote, shellRow, shellNote, fontRow, appearanceNote, preview, message])
+        observer = preferences.notificationCenter.observe(.tursoraTerminalPreferencesChanged, object: preferences) { [weak self] _ in
             self?.refreshControls()
         }
         refreshControls()
@@ -133,44 +114,33 @@ final class TerminalSettingsViewController: NSViewController {
         label.font = .systemFont(ofSize: 13)
         return label
     }
-    private func row(_ views: [NSView]) -> NSStackView {
-        let row = NSStackView(views: views)
-        row.orientation = .horizontal
-        row.spacing = 8
-        row.alignment = .centerY
-        return row
-    }
 
     private func refreshControls(force: Bool = false) {
-        let value = preferences.configuration
-        let previous = displayedConfiguration
+        let value = preferences.configuration, previous = displayedConfiguration
+        func isOutdated<Value: Equatable>(_ setting: KeyPath<TerminalPreferences.Configuration, Value>) -> Bool {
+            force || previous?[keyPath: setting] != value[keyPath: setting]
+        }
         // Do not discard unsubmitted shell or color text when another setting
         // changes or a different Settings window broadcasts an appearance edit.
-        if force || previous?.shellMode != value.shellMode || previous?.customShell != value.customShell {
-            shellMode.selectItem(at: value.shellMode == .system ? 0 : 1)
+        if isOutdated(\.shellMode) || isOutdated(\.customShell) {
+            shellMode.choose(value.shellMode)
             shellPath.stringValue = value.customShell
-            setShellControlsEnabled(value.shellMode == .custom)
         }
-        if force || previous?.fontName != value.fontName {
-            fontPicker.selectItem(at: availableFonts.firstIndex(of: value.fontName) ?? 0)
+        if isOutdated(\.fontName) {
+            fontPicker.selectItem(at: 0)  // the system font, unless the saved one is listed
+            fontPicker.choose(value.fontName)
         }
-        if force || previous?.fontSize != value.fontSize {
+        if isOutdated(\.fontSize) {
             fontSize.doubleValue = value.fontSize
             sizeStepper.doubleValue = value.fontSize
         }
-        if force || previous?.theme != value.theme {
-            themePicker.selectItem(at: TerminalPreferences.Theme.allCases.firstIndex(of: value.theme) ?? 0)
-        }
-        if force || previous?.foreground != value.foreground || previous?.background != value.background {
+        if isOutdated(\.theme) { themePicker.choose(value.theme) }
+        if isOutdated(\.foreground) || isOutdated(\.background) {
             foregroundField.stringValue = value.foreground
             backgroundField.stringValue = value.background
         }
-        if force || previous?.terminalFollowsBrowser != value.terminalFollowsBrowser {
-            terminalFollowsBrowserBox.state = value.terminalFollowsBrowser ? .on : .off
-        }
-        if force || previous?.browserFollowsShell != value.browserFollowsShell {
-            browserFollowsShellBox.state = value.browserFollowsShell ? .on : .off
-        }
+        if isOutdated(\.terminalFollowsBrowser) { terminalFollowsBrowserBox.state = value.terminalFollowsBrowser ? .on : .off }
+        if isOutdated(\.browserFollowsShell) { browserFollowsShellBox.state = value.browserFollowsShell ? .on : .off }
         displayedConfiguration = value
         applyAvailability()
         refreshPreview()
@@ -181,7 +151,7 @@ final class TerminalSettingsViewController: NSViewController {
     private func applyAvailability() {
         unavailableNote.isHidden = isAvailable
         shellMode.isEnabled = isAvailable
-        setShellControlsEnabled(shellMode.indexOfSelectedItem == 1)
+        setShellControlsEnabled(shellMode.choice() == TerminalPreferences.ShellMode.custom)
         for control in [terminalFollowsBrowserBox, browserFollowsShellBox, fontPicker,
                         fontSize, sizeStepper, themePicker, resetButton] {
             control.isEnabled = isAvailable
@@ -225,7 +195,7 @@ final class TerminalSettingsViewController: NSViewController {
     }
 
     @objc func changeShellMode(_ sender: Any?) {
-        if shellMode.indexOfSelectedItem == 0 { _ = save { $0.shellMode = .system } }
+        if shellMode.choice() == TerminalPreferences.ShellMode.system { _ = save { $0.shellMode = .system } }
         else {
             setShellControlsEnabled(true)
             message.stringValue = "Enter the shell path, then choose Apply Shell."
@@ -248,8 +218,7 @@ final class TerminalSettingsViewController: NSViewController {
         _ = save { $0.terminalFollowsBrowser = forward; $0.browserFollowsShell = reverse }
     }
     @objc func changeFont(_ sender: Any?) {
-        guard availableFonts.indices.contains(fontPicker.indexOfSelectedItem) else { return }
-        let name = availableFonts[fontPicker.indexOfSelectedItem]
+        guard let name: String = fontPicker.choice() else { return }
         _ = save { $0.fontName = name }
     }
     @objc func changeFontSize(_ sender: Any?) {
@@ -264,8 +233,7 @@ final class TerminalSettingsViewController: NSViewController {
     }
     @objc func stepFontSize(_ sender: Any?) { _ = save { $0.fontSize = sizeStepper.doubleValue } }
     @objc func changeTheme(_ sender: Any?) {
-        guard TerminalPreferences.Theme.allCases.indices.contains(themePicker.indexOfSelectedItem) else { return }
-        let theme = TerminalPreferences.Theme.allCases[themePicker.indexOfSelectedItem]
+        guard let theme: TerminalPreferences.Theme = themePicker.choice() else { return }
         _ = save { $0.theme = theme }
     }
     @objc func applyColors(_ sender: Any?) {

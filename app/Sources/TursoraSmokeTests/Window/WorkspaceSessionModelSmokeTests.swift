@@ -4,17 +4,17 @@ import Foundation
 /// Independent document, validation and storage checks. No browser, updater,
 /// defaults domain or production session file is involved.
 enum WorkspaceSessionModelSmokeTests: SmokeSuite {
-    static func run() {
-        print("== workspace session model and storage ==")
-        do {
-            let fixture = try SmokeFixtures.temporaryDirectory("workspace-model")
-            defer { try? FileManager.default.removeItem(at: fixture) }
-            try modelChecks(fixture)
-            try decodingChecks(fixture)
-            try storageChecks(fixture)
-            try failureChecks(fixture)
-            try saveLimitChecks(fixture)
-        } catch { check("workspace session fixture completes", false, error.localizedDescription) }
+    static let name = "Workspace session model"
+
+    @MainActor static func run() async throws {
+        let fixture = try SmokeFixtures.temporaryDirectory("workspace-model")
+        defer { try? FileManager.default.removeItem(at: fixture) }
+        try savedFormat()
+        try modelChecks(fixture)
+        try decodingChecks(fixture)
+        try storageChecks(fixture)
+        try failureChecks(fixture)
+        try saveLimitChecks(fixture)
     }
 
     private static func sample(_ fixture: URL) -> WorkspaceSessionState {
@@ -31,6 +31,51 @@ enum WorkspaceSessionModelSmokeTests: SmokeSuite {
                   sidebarCollapsed: true),
             .init(tabs: [.init(panes: [.init(url: second)])], isMiniaturized: true)
         ], activeWindowIndex: 1)
+    }
+
+    /// The document as it is on disk, with nothing left at its default. Files
+    /// already saved hold these keys and spellings, so they never change.
+    private static func savedFormat() throws {
+        let folder = URL(fileURLWithPath: "/work/Files", isDirectory: true)
+        let search = SearchRequest(rootURL: folder, scope: .home, name: "report", content: "budget", contentSource: .disk, kind: .pdf,
+                                   modifiedAfter: Date(timeIntervalSinceReferenceDate: 100),
+                                   modifiedBefore: Date(timeIntervalSinceReferenceDate: 200))
+        let view = WorkspacePaneViewState(mode: .columns, selectedURLs: [folder.appendingPathComponent("a.txt")], scrollOffset: 12.5,
+                                          columnScrollOffsets: ["/work": 3], listHorizontalScrollOffset: 7)
+        let tab = WorkspaceTabState(panes: [.init(url: folder), .init(url: folder, search: search, viewState: view)],
+                                    activePaneIndex: 1, customTitle: "Work", splitFraction: 0.25)
+        let state = WorkspaceSessionState(windows: [
+            .init(tabs: [.init(panes: [.init(url: folder)])]),
+            .init(tabs: [.init(panes: [.init(url: folder)]), tab], selectedTabIndex: 1, frame: .init(x: 1, y: 2, width: 700, height: 500),
+                  sidebarWidth: 210, sidebarCollapsed: true, isMiniaturized: true, foldersVisible: true, foldersFraction: 0.5,
+                  foldersShowHidden: true, foldersLimitToHome: false, previewVisible: true, previewWidth: 400)
+        ], activeWindowIndex: 1)
+        let plainTab = """
+            {"panes": [{"url": "file:///work/Files/"}], "activePaneIndex": 0, "splitFraction": 0.5}
+            """
+        let document = Data("""
+            {"version": 1, "activeWindowIndex": 1, "windows": [
+              {"tabs": [\(plainTab)], "selectedTabIndex": 0, "sidebarWidth": 190, "sidebarCollapsed": false, "isMiniaturized": false,
+               "foldersVisible": false, "foldersFraction": 0.45, "foldersShowHidden": false, "foldersLimitToHome": true,
+               "previewVisible": false, "previewWidth": 360},
+              {"tabs": [\(plainTab), {"panes": [
+                 {"url": "file:///work/Files/"},
+                 {"url": "file:///work/Files/",
+                  "search": {"rootURL": "file:///work/Files/", "scope": "home", "name": "report", "content": "budget",
+                             "contentSource": "disk", "kind": "pdf", "modifiedAfter": 100, "modifiedBefore": 200},
+                  "viewState": {"mode": "columns", "selectedURLs": ["file:///work/Files/a.txt"], "scrollOffset": 12.5,
+                                "columnScrollOffsets": {"/work": 3}, "listHorizontalScrollOffset": 7}}],
+                "activePaneIndex": 1, "customTitle": "Work", "splitFraction": 0.25}],
+               "selectedTabIndex": 1, "frame": {"x": 1, "y": 2, "width": 700, "height": 500},
+               "sidebarWidth": 210, "sidebarCollapsed": true, "isMiniaturized": true,
+               "foldersVisible": true, "foldersFraction": 0.5, "foldersShowHidden": true, "foldersLimitToHome": false,
+               "previewVisible": true, "previewWidth": 400}]}
+            """.utf8)
+        let written = try JSONSerialization.jsonObject(with: JSONEncoder().encode(state)) as? NSDictionary
+        check("workspace format: a complete workspace is written with exactly the keys and values it always had",
+              written == (try JSONSerialization.jsonObject(with: document) as? NSDictionary))
+        check("workspace format: a complete workspace saved earlier is read in full",
+              try JSONDecoder().decode(WorkspaceSessionState.self, from: document) == state)
     }
 
     private static func modelChecks(_ fixture: URL) throws {
@@ -99,7 +144,7 @@ enum WorkspaceSessionModelSmokeTests: SmokeSuite {
         geometry.tabs[1].customTitle = String(repeating: "名", count: 600)
         let limited = geometry.sanitized()!
         check("workspace model: geometry and title bounds constrain malformed but finite values",
-              limited.sidebarWidth == 600 && limited.frame?.width == 16_384 && limited.frame?.height == 16_384
+              limited.sidebarWidth == 320 && limited.frame?.width == 16_384 && limited.frame?.height == 16_384
               && limited.tabs[1].splitFraction == 0.01 && limited.tabs[1].customTitle?.count == 512)
         check("workspace model: nonpositive sizes and extreme origins do not yield a window frame",
               WorkspaceWindowFrame(x: 0, y: 0, width: 0, height: 700).sanitized == nil
@@ -153,6 +198,14 @@ enum WorkspaceSessionModelSmokeTests: SmokeSuite {
               tabState.panes.first?.url == fixture && tabState.panes.first?.search == nil)
         check("workspace decoding: malformed tab presentation fields use usable defaults",
               tabState.activePaneIndex == 0 && tabState.splitFraction == 0.5 && tabState.customTitle == nil)
+        let extreme = Data("""
+            {"version": 1, "windows": [{"tabs": [{"panes": [{"url": "file:///work"}], "splitFraction": 7, "customTitle": " Work "}],
+             "sidebarWidth": 5000, "foldersFraction": -1, "previewWidth": 1}]}
+            """.utf8)
+        let window = try JSONDecoder().decode(WorkspaceSessionState.self, from: extreme).windows[0]
+        check("workspace decoding: a session read from disk obeys the same limits as one about to be written",
+              window == window.sanitized() && window.sidebarWidth == 320 && window.foldersFraction == 0.2 && window.previewWidth == 220
+              && window.tabs[0].splitFraction == 0.99 && window.tabs[0].customTitle == "Work")
         check("workspace decoding: an explicitly empty workspace is a valid closed-window session",
               try JSONDecoder().decode(WorkspaceSessionState.self, from: Data("{\"version\":1,\"windows\":[]}".utf8)) == .init())
         check("workspace decoding: an entirely malformed nonempty workspace is not mistaken for a valid empty session",
@@ -222,17 +275,14 @@ enum WorkspaceSessionModelSmokeTests: SmokeSuite {
         let blocker = fixture.appendingPathComponent("parent-is-file")
         try Data("preserve parent".utf8).write(to: blocker)
         let retryStore = WorkspaceSessionStore(fileURL: blocker.appendingPathComponent("WorkspaceSession.json"))
-        let counter = Counter()
-        let observer = NotificationCenter.default.addObserver(forName: WorkspaceSessionStore.didChange,
-                                                             object: retryStore, queue: nil) { _ in counter.value += 1 }
-        defer { NotificationCenter.default.removeObserver(observer) }
+        let changes = NotificationCounter(WorkspaceSessionStore.didChange, from: retryStore)
         check("workspace storage: a failed write reports an error without damaging its parent",
               !retryStore.save(original) && retryStore.lastError != nil && (try? Data(contentsOf: blocker)) == Data("preserve parent".utf8))
-        check("workspace storage: a failed mutation notifies settings", counter.value == 1)
+        check("workspace storage: a failed mutation notifies settings", changes.count == 1)
         try FileManager.default.removeItem(at: blocker)
         check("workspace storage: flush retries the pending complete snapshot after recovery",
               retryStore.flush() && retryStore.lastError == nil && retryStore.load() == .loaded(original))
-        check("workspace storage: recovery notifies settings once", counter.value == 2)
+        check("workspace storage: recovery notifies settings once", changes.count == 2)
 
         let occupied = fixture.appendingPathComponent("session-is-directory")
         try FileManager.default.createDirectory(at: occupied, withIntermediateDirectories: true)
@@ -291,6 +341,4 @@ enum WorkspaceSessionModelSmokeTests: SmokeSuite {
               pendingStore.save(recovered) && pendingStore.lastError == nil
               && pendingStore.load() == .loaded(recovered))
     }
-
-    private final class Counter { var value = 0 }
 }

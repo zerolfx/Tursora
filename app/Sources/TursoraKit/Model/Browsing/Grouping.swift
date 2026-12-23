@@ -2,7 +2,7 @@ import AppKit
 import UniformTypeIdentifiers
 
 /// Finder's View ▸ Group By keys, in Finder's menu order.
-enum GroupKey: String, CaseIterable {
+enum GroupKey: String, CaseIterable, Codable {
     case none, name, kind, application, dateLastOpened, dateAdded, dateModified, dateCreated, size
 
     var title: String {

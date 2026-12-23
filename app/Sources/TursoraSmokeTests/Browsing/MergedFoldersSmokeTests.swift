@@ -6,30 +6,22 @@ import AppKit
 /// temporary folders, injected through `FolderMerge`; one check reads the real
 /// /Applications so the production mapping is exercised too.
 enum MergedFoldersSmokeTests: SmokeSuite {
-    static var checkPrefix: String { "merged folders: " }
+    static let name = "Merged folders"
+    static let checkPrefix = "merged folders: "
 
-    static func run(completion: @escaping () -> Void) {
-        Task { @MainActor in
-            let fm = FileManager.default
-            let root = fm.temporaryDirectory.appendingPathComponent("tursora-merged-\(UUID().uuidString)").resolvingSymlinksInPath()
-            defer { try? fm.removeItem(at: root) }
-            do {
-                print("== applications merged with the system volume ==")
-                let user = root.appendingPathComponent("Applications", isDirectory: true)
-                let system = root.appendingPathComponent("System", isDirectory: true)
-                let elsewhere = root.appendingPathComponent("Elsewhere", isDirectory: true)
-                for folder in [user.appendingPathComponent("Mine.app"), user.appendingPathComponent("Shared.app"),
-                               system.appendingPathComponent("Apple.app"), system.appendingPathComponent("Shared.app"), elsewhere] {
-                    try fm.createDirectory(at: folder, withIntermediateDirectories: true)
-                }
-                let merge = FolderMerge(sources: [user.standardizedFileURL.path: system])
-                try listing(user: user, system: system, merge: merge)
-                dropRules(user: user, system: system, elsewhere: elsewhere, merge: merge)
-                realApplications()
-                try await panes(user: user, system: system, merge: merge, root: root)
-                completion()
-            } catch { check("fixtures complete", false, error.localizedDescription) }
+    @MainActor static func run() async throws {
+        let workspace = try SmokeWorkspace("merged")
+        defer { workspace.remove() }
+        let user = try workspace.folder("Applications"), system = try workspace.folder("System")
+        let elsewhere = try workspace.folder("Elsewhere")
+        for app in ["Applications/Mine.app", "Applications/Shared.app", "System/Apple.app", "System/Shared.app"] {
+            try workspace.folder(app)
         }
+        let merge = FolderMerge(sources: [user.standardizedFileURL.path: system])
+        try listing(user: user, system: system, merge: merge)
+        dropRules(user: user, system: system, elsewhere: elsewhere, merge: merge)
+        realApplications()
+        await panes(workspace, user: user, system: system, merge: merge)
     }
 
     private static func listing(user: URL, system: URL, merge: FolderMerge) throws {
@@ -62,23 +54,23 @@ enum MergedFoldersSmokeTests: SmokeSuite {
         check("a merged item is listed in the folder it is merged into, and in its own",
               merge.lists(apple, in: user) && merge.lists(apple, in: system) && !merge.lists(apple, in: elsewhere))
         check("dropping a merged item back on its listed folder does nothing",
-              FileOperations.dropOperation(for: [apple], into: user, sourceMask: plain, merge: merge).isEmpty)
+              DragAndDrop.dropOperation(for: [apple], into: user, sourceMask: plain, merge: merge).isEmpty)
         check("dropping a mix of own and merged items back does nothing",
-              FileOperations.dropOperation(for: [apple, mine], into: user, sourceMask: plain, merge: merge).isEmpty)
+              DragAndDrop.dropOperation(for: [apple, mine], into: user, sourceMask: plain, merge: merge).isEmpty)
         check("⌘ cannot force a merged item into the folder it already shows in",
-              FileOperations.dropOperation(for: [apple], into: user, sourceMask: .generic, merge: merge).isEmpty)
+              DragAndDrop.dropOperation(for: [apple], into: user, sourceMask: .generic, merge: merge).isEmpty)
         check("⌥ still copies, as it does inside any folder",
-              FileOperations.dropOperation(for: [apple], into: user, sourceMask: .copy, merge: merge) == .copy)
+              DragAndDrop.dropOperation(for: [apple], into: user, sourceMask: .copy, merge: merge) == .copy)
         check("a merged item dropped elsewhere follows the ordinary rule",
-              FileOperations.dropOperation(for: [apple], into: elsewhere, sourceMask: plain, merge: merge) == .move)
+              DragAndDrop.dropOperation(for: [apple], into: elsewhere, sourceMask: plain, merge: merge) == .move)
         check("without the merge the same drop would have moved the item",
-              FileOperations.dropOperation(for: [apple], into: user, sourceMask: plain, merge: FolderMerge(sources: [:])) == .move)
+              DragAndDrop.dropOperation(for: [apple], into: user, sourceMask: plain, merge: FolderMerge(sources: [:])) == .move)
         let realApp = URL(fileURLWithPath: "/System/Applications/Calculator.app")
         check("dragging an Apple app over Applications never springs it open",
               !DragAndDrop.canSpringLoad(into: URL(fileURLWithPath: "/Applications"), isNavigable: true, isReadOnly: false,
                                          urls: [realApp], sourceMask: plain))
         check("dropping an Apple app back on Applications does nothing",
-              FileOperations.dropOperation(for: [realApp], into: URL(fileURLWithPath: "/Applications"), sourceMask: plain).isEmpty)
+              DragAndDrop.dropOperation(for: [realApp], into: URL(fileURLWithPath: "/Applications"), sourceMask: plain).isEmpty)
     }
 
     /// The production mapping on this Mac, read-only.
@@ -93,14 +85,10 @@ enum MergedFoldersSmokeTests: SmokeSuite {
 
     /// Every file view shows the merged listing, and a merged item can be
     /// selected through the pane's generic API.
-    @MainActor private static func panes(user: URL, system: URL, merge: FolderMerge, root: URL) async throws {
-        let store = DirectoryViewPropertiesStore(fileURL: root.appendingPathComponent("views.json"))
-        let wc = MainWindowController(provider: LocalFileProvider(merge: merge), places: PlacesModel(),
-                                      initialURL: user, viewPropertiesStore: store)
-        defer { wc.close() }
-        let pane = wc.browser
+    @MainActor private static func panes(_ workspace: SmokeWorkspace, user: URL, system: URL, merge: FolderMerge) async {
+        let pane = workspace.openWindow(at: user, provider: LocalFileProvider(merge: merge)).browser
         let apple = system.appendingPathComponent("Apple.app").standardizedFileURL
-        for mode: ViewMode in [.details, .icons, .columns] {
+        for mode in ViewMode.allCases {
             pane.setViewMode(mode)
             await waitUntil("\(mode): the merged listing arrives", detail: { "\(pane.model.items.map(\.name))" }) {
                 pane.model.url?.standardizedFileURL == user.standardizedFileURL
@@ -112,6 +100,5 @@ enum MergedFoldersSmokeTests: SmokeSuite {
                   "\(pane.fileView.selectedItems.map(\.url.path))")
             pane.fileView.deselectAllItems()
         }
-        pane.setViewMode(.details)
     }
 }

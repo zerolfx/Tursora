@@ -5,18 +5,14 @@ import AppKit
 /// split item, the selection path and the session round trip are all exercised
 /// rather than described.
 enum PreviewPaneSmokeTests: SmokeSuite {
-    static var checkPrefix: String { "preview pane: " }
+    static let name = "Preview pane"
+    static let checkPrefix = "preview pane: "
 
-    static func run(_ completion: @escaping () -> Void) {
-        print("== preview pane ==")
+    @MainActor static func run() async throws {
         textKitVersion()
         markdownDetection()
-        Task { @MainActor in
-            await paneLifecycle()
-            await reopenOnSeveralItems()
-            sessionRoundTrip()
-            completion()
-        }
+        try await inOwnWorkspaces("preview", paneLifecycle, reopenOnSeveralItems)
+        sessionRoundTrip()
     }
 
     /// A Markdown table needs `NSTextTableBlock`, which TextKit 2 ignores in
@@ -25,7 +21,7 @@ enum PreviewPaneSmokeTests: SmokeSuite {
     private static func textKitVersion() {
         let view = MarkdownTextView()
         check("the Markdown view is on TextKit 1, which tables require",
-              view.isUsingLegacyLayoutForTesting)
+              view.textLayoutManager == nil)
         view.textStorage?.setAttributedString(
             MarkdownRenderer.render("| A | B |\n|---|---|\n| 1 | 2 |\n"))
         view.frame = NSRect(x: 0, y: 0, width: 400, height: 200)
@@ -46,123 +42,89 @@ enum PreviewPaneSmokeTests: SmokeSuite {
               PreviewPanelController.isMarkdown(URL(fileURLWithPath: "/tmp/README.MD")))
     }
 
-    @MainActor
-    private static func paneLifecycle() async {
-        let root = FileManager.default.temporaryDirectory
-            .appendingPathComponent("tursora-preview-\(UUID().uuidString)")
-        try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: root) }
-        let note = root.appendingPathComponent("note.md")
-        try? "# Heading\n\nbody text here\n".write(to: note, atomically: true, encoding: .utf8)
-        let plain = root.appendingPathComponent("plain.txt")
-        try? "not markdown".write(to: plain, atomically: true, encoding: .utf8)
-
-        let provider = SmokeFixtures.EmptyProvider()
-        let viewFile = root.appendingPathComponent("views.json")
-        let controller = MainWindowController(provider: provider, places: PlacesModel(), initialURL: root,
-                                              viewPropertiesStore: DirectoryViewPropertiesStore(fileURL: viewFile))
-        defer { controller.close() }
-        controller.window?.setContentSize(NSSize(width: 1200, height: 700))
-        controller.window?.makeKeyAndOrderFront(nil)
+    @MainActor private static func paneLifecycle(_ workspace: SmokeWorkspace) async throws {
+        let note = try workspace.file("note.md", "# Heading\n\nbody text here\n")
+        let plain = try workspace.file("plain.txt", "not markdown")
+        let controller = workspace.openWindow(size: NSSize(width: 1200, height: 700), key: true)
         await expectEventually("fixture loaded") { controller.browser.model.generation > 0 }
 
-        check("the pane starts hidden", !controller.isPreviewVisible)
+        check("the pane starts hidden", !controller.preview.isVisible)
         controller.togglePreviewPane(nil)
-        check("toggling shows the pane", controller.isPreviewVisible && controller.previewPanel != nil)
+        check("toggling shows the pane", controller.preview.isVisible && controller.preview.panel != nil)
+        guard let panel = controller.preview.panel else { return }
         controller.window?.contentView?.layoutSubtreeIfNeeded()
-        check("the pane has a usable width",
-              (controller.previewPanel?.view.bounds.width ?? 0) >= 220,
-              "\(controller.previewPanel?.view.bounds.width ?? -1)")
+        check("the pane has a usable width", panel.view.bounds.width >= 220, "\(panel.view.bounds.width)")
 
         // The file view is empty of a selection, so the pane shows the folder.
-        controller.previewPanel?.show(note)
+        panel.show(note)
         check("a Markdown file renders as text, not through Quick Look",
-              controller.previewPanel?.isShowingMarkdown == true
-                  && controller.previewPanel?.isQuickLookVisibleForTesting != true)
+              panel.isShowingMarkdown && panel.quickLook?.isHidden != false)
         check("the rendered text is the document, with separators",
-              (controller.previewPanel?.renderedTextForTesting ?? "").contains("Heading")
-                  && (controller.previewPanel?.renderedTextForTesting ?? "").contains("\n"),
-              (controller.previewPanel?.renderedTextForTesting ?? "").debugDescription)
-        check("the pane titles itself with the file name",
-              controller.previewPanel?.titleForTesting == "note.md",
-              controller.previewPanel?.titleForTesting ?? "nil")
+              panel.textView.string.contains("Heading") && panel.textView.string.contains("\n"),
+              panel.textView.string.debugDescription)
+        check("the pane titles itself with the file name", panel.header.titleLabel.stringValue == "note.md", panel.header.titleLabel.stringValue)
 
-        controller.previewPanel?.show(plain)
-        check("a non-Markdown file falls back to Quick Look",
-              controller.previewPanel?.isShowingMarkdown == false)
+        panel.show(plain)
+        check("a non-Markdown file falls back to Quick Look", !panel.isShowingMarkdown)
 
         // Hiding and reopening on an UNCHANGED selection. `show` skips a
         // repeated URL, and hiding empties the Quick Look view, so a pane hidden
-        // while showing a file used to come back blank. Driven straight on the
-        // panel: going through the window controller would have the selection
-        // clear the pane on the way, which is what hid this from the suite.
-        if let panel = controller.previewPanel {
-            panel.show(plain)
+        // while showing a file could come back blank. Driven straight on the
+        // panel: through the window controller, the selection would clear the
+        // pane on the way.
+        panel.paneHidden()
+        panel.show(plain)
+        check("reopening on the same file shows it again, not a blank pane",
+              panel.quickLook?.isHidden == false && panel.emptyLabel.isHidden,
+              "quickLook hidden=\(String(describing: panel.quickLook?.isHidden)), empty hidden=\(panel.emptyLabel.isHidden)")
+        // Nothing to show any more, but the hidden pane still holds the
+        // last document: nil matches the URL that hiding cleared.
+        for file in [note, plain] {
+            panel.show(file)
             panel.paneHidden()
-            panel.show(plain)
-            check("reopening on the same file shows it again, not a blank pane",
-                  panel.isQuickLookVisibleForTesting && !panel.isEmptyStateVisibleForTesting,
-                  "quickLook=\(panel.isQuickLookVisibleForTesting) empty=\(panel.isEmptyStateVisibleForTesting)")
-            // Nothing to show any more, but the hidden pane still holds the
-            // last document: nil matches the URL that hiding cleared.
-            for file in [note, plain] {
-                panel.show(file)
-                panel.paneHidden()
-                panel.show(nil)
-                check("reopening with nothing to show does not bring \(file.lastPathComponent) back",
-                      panel.isEmptyStateVisibleForTesting && panel.titleForTesting == "Preview" && panel.state == .empty,
-                      "title=\(panel.titleForTesting) empty=\(panel.isEmptyStateVisibleForTesting)")
-            }
+            panel.show(nil)
+            check("reopening with nothing to show does not bring \(file.lastPathComponent) back",
+                  !panel.emptyLabel.isHidden && panel.header.titleLabel.stringValue == "Preview" && panel.state == .empty,
+                  "title=\(panel.header.titleLabel.stringValue) empty hidden=\(panel.emptyLabel.isHidden)")
         }
 
-        controller.previewPanel?.show(nil)
-        check("no selection shows the empty state",
-              controller.previewPanel?.isEmptyStateVisibleForTesting == true)
+        panel.show(nil)
+        check("no selection shows the empty state", !panel.emptyLabel.isHidden)
 
-        let width = controller.previewPanel?.view.bounds.width ?? 0
-        controller.hidePreviewPane()
+        let width = panel.view.bounds.width
+        controller.preview.hide()
         check("hiding removes the split item but keeps the controller",
-              !controller.isPreviewVisible && controller.previewPanel != nil)
+              !controller.preview.isVisible && controller.preview.panel === panel)
         controller.togglePreviewPane(nil)
         controller.window?.contentView?.layoutSubtreeIfNeeded()
         check("reopening restores roughly the width it was closed at",
-              abs((controller.previewPanel?.view.bounds.width ?? 0) - width) < 40,
-              "was \(width), now \(controller.previewPanel?.view.bounds.width ?? -1)")
+              controller.preview.panel === panel && abs(panel.view.bounds.width - width) < 40,
+              "was \(width), now \(panel.view.bounds.width)")
 
         // The sidebar is addressed by index elsewhere, so the pane must be
         // appended rather than inserted or that lookup silently shifts.
         check("the pane is appended, leaving the sidebar first",
-              controller.isSidebarFirstSplitItemForTesting)
+              (controller.contentViewController as? NSSplitViewController)?.splitViewItems.first?.viewController.children.first === controller.sidebar)
     }
 
     /// The same through the window: the selection changes while the pane is
     /// hidden, and several items have no preview.
-    @MainActor
-    private static func reopenOnSeveralItems() async {
-        guard let root = try? SmokeFixtures.temporaryDirectory("preview-reopen").resolvingSymlinksInPath() else {
-            fail("the reopen fixture is available")
-        }
-        defer { try? FileManager.default.removeItem(at: root) }
-        let files = ["one.md", "two.md"].map { root.appendingPathComponent($0) }
-        for file in files { try? "# Title\n".write(to: file, atomically: true, encoding: .utf8) }
-        let controller = MainWindowController(provider: LocalFileProvider(), places: PlacesModel(), initialURL: root,
-                                              viewPropertiesStore: DirectoryViewPropertiesStore(fileURL: root.appendingPathComponent(".views.json")))
-        defer { controller.close() }
-        controller.window?.setContentSize(NSSize(width: 1200, height: 700))
-        controller.window?.makeKeyAndOrderFront(nil)
-        await waitUntil("the reopen fixture is listed") { controller.browser.model.items.count == 2 }
+    @MainActor private static func reopenOnSeveralItems(_ workspace: SmokeWorkspace) async throws {
+        let files = try ["one.md", "two.md"].map { try workspace.file($0, "# Title\n") }
+        let controller = workspace.openWindow(size: NSSize(width: 1200, height: 700), key: true)
         let browser = controller.browser
+        await listed(browser, at: workspace.root, names: ["one.md", "two.md"])
         browser.fileView.select(urls: [files[0]])
         controller.togglePreviewPane(nil)
-        check("the pane opens on the selected file", controller.previewPanel?.titleForTesting == "one.md",
-              controller.previewPanel?.titleForTesting ?? "nil")
+        check("the pane opens on the selected file", controller.preview.panel?.header.titleLabel.stringValue == "one.md",
+              controller.preview.panel?.header.titleLabel.stringValue ?? "nil")
         controller.togglePreviewPane(nil)
         browser.fileView.select(urls: files)
-        check("two files are selected while the pane is hidden", browser.infoTargets.count == 2 && !controller.isPreviewVisible)
+        check("two files are selected while the pane is hidden", browser.infoTargets.count == 2 && !controller.preview.isVisible)
         controller.togglePreviewPane(nil)
         check("the pane reopens empty for several items, not on the earlier file",
-              controller.previewPanel?.isEmptyStateVisibleForTesting == true && controller.previewPanel?.titleForTesting == "Preview",
-              controller.previewPanel?.titleForTesting ?? "nil")
+              controller.preview.panel?.emptyLabel.isHidden == false && controller.preview.panel?.header.titleLabel.stringValue == "Preview",
+              controller.preview.panel?.header.titleLabel.stringValue ?? "nil")
     }
 
     /// A pane that does not survive a quit is not a pane that "stays open".
@@ -172,7 +134,7 @@ enum PreviewPaneSmokeTests: SmokeSuite {
             previewVisible: true, previewWidth: 412)
         guard let data = try? JSONEncoder().encode(state),
               let back = try? JSONDecoder().decode(WorkspaceWindowState.self, from: data) else {
-            check("window state round-trips", false); return
+            fail("window state round-trips")
         }
         check("the pane's visibility survives a session round trip", back.previewVisible)
         check("the pane's width survives a session round trip", back.previewWidth == 412, "\(back.previewWidth)")

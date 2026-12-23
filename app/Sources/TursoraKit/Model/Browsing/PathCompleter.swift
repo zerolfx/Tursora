@@ -18,20 +18,19 @@ enum PathCompleter {
     }
 
     private static func directory(at url: URL, workspace: ArchiveWorkspace) -> URL? {
-        if AppPreferences.experimentalZIPBrowsingEnabled || workspace.session(for: url) != nil,
-           let archive = workspace.archiveURL(containing: url) {
-            if workspace.session(for: url) == nil {
-                return archive.path == url.path ? archive : nil
-            }
+        switch workspace.locate(url) {
+        case .mounted(let mounted):
             // From the table of contents alone: this runs on every keystroke
             // and on every drag update over the tab bar, so it must never
             // extract anything.
-            guard workspace.isNavigableFolder(url) else { return nil }
-            return workspace.logicalURL(for: url)
+            return mounted.isNavigableFolder ? mounted.logicalURL : nil
+        case .unmounted(let archive) where AppPreferences.shared.experimentalZIPBrowsingEnabled:
+            return archive.path == url.path ? archive : nil
+        case .outside, .unmounted:
+            var isDir: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue else { return nil }
+            return url
         }
-        var isDir: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue else { return nil }
-        return url
     }
 
     /// Address submission may name an unprepared ZIP child. The browser must
@@ -39,10 +38,9 @@ enum PathCompleter {
     static func resolveNavigationLocation(_ text: String, cwd: URL, home: URL, workspace: ArchiveWorkspace = .shared) -> URL? {
         if let directory = resolveDirectory(text, cwd: cwd, home: home, workspace: workspace) { return directory }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard AppPreferences.experimentalZIPBrowsingEnabled, !trimmed.isEmpty else { return nil }
+        guard AppPreferences.shared.experimentalZIPBrowsingEnabled, !trimmed.isEmpty else { return nil }
         let candidate = candidateURL(trimmed, cwd: cwd, home: home)
-        guard workspace.session(for: candidate) == nil,
-              workspace.archiveURL(containing: candidate) != nil else { return nil }
+        guard case .unmounted = workspace.locate(candidate) else { return nil }
         return candidate
     }
 
@@ -68,11 +66,11 @@ enum PathCompleter {
     /// A caller on the main thread passes `includeLinks: false`. That costs one
     /// read of the folder's own names, and never a look at what a link leads
     /// to, which could wait on a volume that no longer answers.
-    static func completions(for text: String, cwd: URL, home: URL, includeHidden: Bool = false,
-                            includeLinks: Bool = true, workspace: ArchiveWorkspace = .shared) -> [String] {
+    static func completions(for text: String, cwd: URL, home: URL, includeLinks: Bool = true,
+                            workspace: ArchiveWorkspace = .shared) -> [String] {
         let (dirText, partial) = splitLastComponent(text)
         let entries = directoryEntries(for: DirectoryQuery(directoryText: dirText, cwd: cwd, home: home), workspace: workspace)
-        return completions(in: includeLinks ? entries : entries.filter { $0.link == nil }, partial: partial, includeHidden: includeHidden)
+        return completions(in: includeLinks ? entries : entries.filter { $0.link == nil }, partial: partial)
     }
 
     /// The directory, rather than the prefix being typed, is the cache key.
@@ -100,7 +98,7 @@ enum PathCompleter {
             guard let resolved = resolveDirectory(query.directoryText, cwd: query.cwd, home: query.home, workspace: workspace) else { return [] }
             dir = resolved
         }
-        if workspace.session(for: dir) != nil {
+        if workspace.locate(dir).isMounted {
             let provider = ArchiveFileProvider(base: LocalFileProvider(), workspace: workspace)
             guard let items = try? provider.listDirectory(dir) else { return [] }
             return items.filter(\.isNavigable).map { DirectoryEntry(name: $0.name, isHidden: $0.isHidden) }
@@ -121,9 +119,8 @@ enum PathCompleter {
     /// Whether opening a link browses a folder. Waits for the target's volume.
     fileprivate static func leadsToFolder(_ link: URL) -> Bool {
         // Not `resolvingSymlinksInPath`, which gives back "/tmp", itself a link.
-        guard let path = realpath(link.path, nil) else { return false }
-        defer { free(path) }
-        let values = try? URL(fileURLWithPath: String(cString: path)).resourceValues(forKeys: [.isDirectoryKey, .isPackageKey])
+        guard let path = link.path.realPath else { return false }
+        let values = try? URL(fileURLWithPath: path).resourceValues(forKeys: [.isDirectoryKey, .isPackageKey])
         return values?.isDirectory == true && values?.isPackage != true
     }
 
@@ -136,9 +133,9 @@ enum PathCompleter {
     /// on a volume that no longer answers. `isFolder` gives nil for such a link.
     /// It is then offered only when typed in full: opening it is what was asked,
     /// and a longer-named sibling is not.
-    static func completions(in entries: [DirectoryEntry], partial: String, includeHidden: Bool = false,
+    static func completions(in entries: [DirectoryEntry], partial: String,
                             isFolder: (URL) -> Bool? = LinkTargets.shared.leadsToFolder) -> [String] {
-        let wantHidden = includeHidden || partial.hasPrefix(".")
+        let wantHidden = partial.hasPrefix(".")
         let prefix = partial.lowercased()
         return entries.filter {
             let name = $0.name.lowercased()

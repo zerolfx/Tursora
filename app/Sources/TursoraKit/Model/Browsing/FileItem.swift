@@ -98,7 +98,7 @@ struct FileItem {
 
     /// A presentation preference only; identity, filtering and rename retain the full name.
     var displayName: String {
-        guard !AppPreferences.showFileExtensions, !isNavigable else { return name }
+        guard !AppPreferences.shared.showFileExtensions, !isNavigable else { return name }
         let base = (name as NSString).deletingPathExtension
         return base.isEmpty ? name : base
     }

@@ -13,31 +13,32 @@ struct ArchiveMemberSpelling: Hashable {
     let escaped: String
 }
 
-/// The pure half of running bsdtar: the argument list, and what a run's log
-/// says about each member. Measured, not assumed — see
+/// One bsdtar run's raw result. Nothing is interpreted here: success is
+/// decided per member from the log (`ArchiveToolVerdict`), never from the exit
+/// status alone, which is archive-wide, and never from `fileExists`.
+struct ArchiveToolRun {
+    let status: Int32
+    let log: String
+}
+
+/// Running bsdtar: the argument list, and the process itself. What the
+/// arguments do was measured, not assumed — see
 /// docs/research/lazy-zip-browsing.md.
 enum ArchiveTool {
-    /// Selecting a directory's direct files in one run: include the directory,
-    /// exclude everything two levels below it, and exclude any child that must
-    /// never be asked for. The archive root has no include at all; an empty
-    /// include is refused ("pattern is empty"), and `*/*` alone selects the
-    /// top-level files.
-    struct DirectorySelection: Equatable {
-        var include: String?
-        var excludes: [String]
-    }
-
     /// Order is load-bearing and was measured: bsdtar stops reading options at
     /// the first positional pattern, so a pattern followed by `--exclude` makes
     /// `--exclude` itself a pattern — and the include then pulls the directory's
     /// **whole subtree**, packages and all. Options first, then every exclude,
-    /// then the member list, then `--`, then the includes. `-v` is always on:
-    /// the log is how members are told apart (D95).
+    /// then the member list, then `--`, then the includes. `-v` is on: the log
+    /// is how members are told apart (D95), and how Extract reports progress.
+    /// Only where the log is read for complaints alone is it off.
     static func extractionArguments(source: URL, output: URL, noRecursion: Bool,
                                     memberList: URL? = nil, excludes: [String] = [],
-                                    includes: [String] = [], passphrase: String = UUID().uuidString) -> [String] {
-        var arguments = ["-x", "-v"]
-        // `-n` for a leaf: without it `clash` also tries `clash/inside.txt`.
+                                    includes: [String] = [], verbose: Bool = true,
+                                    passphrase: String = UUID().uuidString) -> [String] {
+        var arguments = verbose ? ["-x", "-v"] : ["-x"]
+        // `-n` for a leaf: without it `clash` also tries `clash/inside.txt`,
+        // and reports an error for it.
         // Never for a directory or package — an unrecorded directory is then
         // "Not found in archive". Never `-q`: it stops at the first match.
         if noRecursion { arguments.append("-n") }
@@ -49,17 +50,109 @@ enum ArchiveTool {
         // Anchored: without `^` a pattern matches after any `/` too, so
         // leaving out `p/A.txt` also lost `p/old/p/A.txt` (measured).
         for exclude in excludes { arguments += ["--exclude", "^" + exclude] }
+        // A file, never argv: ARG_MAX is 1 MiB, and a folder can hold more
+        // names than that.
         if let memberList { arguments += ["-T", memberList.path] }
         if !includes.isEmpty { arguments += ["--"] + includes }
         return arguments
     }
 
-    /// The selection that takes exactly a directory's direct files.
-    static func directSelection(of escapedDirectory: String?, excluding extra: [String] = []) -> DirectorySelection {
-        guard let directory = escapedDirectory, !directory.isEmpty else {
-            return DirectorySelection(include: nil, excludes: ["*/*"] + extra)
+    static func writeMemberList(_ members: [String], to list: URL) throws {
+        try Data((members.joined(separator: "\n") + "\n").utf8).write(to: list)
+    }
+
+    // MARK: - The process
+
+    static let bsdtar = "/usr/bin/tar"
+    /// How long Compress, Extract and a mount give a cancelled tool to stop by itself.
+    static let terminationGrace: TimeInterval = 0.5
+
+    /// One extraction from a mounted ZIP.
+    typealias Runner = (_ arguments: [String], _ scratch: URL, _ cancellation: ArchiveCancellation) throws -> ArchiveToolRun
+
+    /// What a session mounted from now on extracts with. A variable so that the
+    /// suite can count runs — "eight concurrent requests cause one run" is a
+    /// claim about this seam — and hold one mid-flight; production never
+    /// changes it.
+    static var runner: Runner = { arguments, scratch, cancellation in
+        let log = scratch.appendingPathComponent("tool-\(UUID().uuidString).log")
+        defer { try? FileManager.default.removeItem(at: log) }
+        // A closing session's drain kills a tool that ignores the cancellation (D96).
+        let status = try run(bsdtar, arguments, log: log, cancellation: cancellation)
+        return ArchiveToolRun(status: status, log: try text(of: log, upTo: maximumLogBytes))
+    }
+
+    /// A log larger than this is truncated: a batch over a very large folder
+    /// names every entry once, and the verdict needs every line it can get.
+    private static let maximumLogBytes = 16 * 1024 * 1024
+    /// How much of a tool's error output is kept for the user.
+    static let maximumComplaintBytes = 64 * 1024
+
+    /// Runs a tool to its end, whichever way that comes, and returns its exit
+    /// status, or -1 when a signal ended it. Its standard output goes to
+    /// `output`, or nowhere, and its standard error to `log`. A cancelled tool
+    /// is killed `killAfter` seconds later if it is still there. `whileRunning`
+    /// is called every `pollInterval`, on this thread.
+    static func run(_ tool: String, _ arguments: [String], output: URL? = nil, log: URL,
+                    cancellation: ArchiveCancellation = ArchiveCancellation(), killAfter: TimeInterval? = nil,
+                    pollInterval: TimeInterval = 0.02, whileRunning: (() -> Void)? = nil) throws -> Int32 {
+        // Regular files, never pipes: a full pipe would deadlock waitUntilExit().
+        func handle(_ url: URL) throws -> FileHandle {
+            FileManager.default.createFile(atPath: url.path, contents: nil)
+            return try FileHandle(forWritingTo: url)
         }
-        return DirectorySelection(include: directory, excludes: [directory + "/*/*"] + extra)
+        let errors = try handle(log)
+        defer { try? errors.close() }
+        let written = try output.map(handle)
+        defer { try? written?.close() }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: tool)
+        process.arguments = arguments
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = written ?? FileHandle.nullDevice
+        process.standardError = errors
+        // Ignore inherited tool-specific switches such as TAR_READER_OPTIONS.
+        // LANG also fixes the date column count the listing's parser depends on.
+        process.environment = ["PATH": "/usr/bin:/bin", "LANG": "en_US.UTF-8"]
+        try cancellation.runProcess(process)
+        defer { cancellation.finishProcess(process) }
+        if killAfter != nil || whileRunning != nil {
+            var cancelledAt: Date?
+            while process.isRunning {
+                if let killAfter, cancellation.isCancelled {
+                    let start = cancelledAt ?? Date()
+                    cancelledAt = start
+                    if Date().timeIntervalSince(start) >= killAfter { cancellation.kill() }
+                }
+                whileRunning?()
+                Thread.sleep(forTimeInterval: pollInterval)
+            }
+        }
+        process.waitUntilExit()
+        return process.terminationReason == .exit ? process.terminationStatus : -1
+    }
+
+    /// The same for a tool whose failure is a failure of the whole operation,
+    /// reported in the tool's own words. `scratch` holds its log, and goes
+    /// with it.
+    static func runOrFail(_ tool: String, _ arguments: [String], scratch: URL, cancellation: ArchiveCancellation) throws {
+        let log = scratch.appendingPathComponent("tool-errors.txt")
+        let status = try run(tool, arguments, log: log, cancellation: cancellation, killAfter: terminationGrace)
+        try cancellation.checkCancellation()
+        guard status == 0 else { throw ArchiveError.commandFailed(complaint(in: log, upTo: maximumComplaintBytes)) }
+    }
+
+    /// What a tool wrote to its log, or nil when it said nothing.
+    static func complaint(in log: URL, upTo limit: Int) -> String? {
+        let text = (try? text(of: log, upTo: limit))?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return text?.isEmpty == false ? text : nil
+    }
+
+    private static func text(of log: URL, upTo limit: Int) throws -> String {
+        let reader = try FileHandle(forReadingFrom: log)
+        defer { try? reader.close() }
+        // The limit can fall inside a character, so not a strict decode.
+        return String(decoding: (try? reader.read(upToCount: limit)) ?? Data(), as: UTF8.self)
     }
 }
 
@@ -107,9 +200,7 @@ struct ArchiveToolVerdict: Equatable {
         let packageSet = Set(packages)
 
         func exactOwner(_ name: String) -> String? { announced[trimSlash(name)] }
-        func packageOwner(_ name: String) -> String? {
-            packageSet.first { name == $0 || name.hasPrefix($0 + "/") }
-        }
+        func packageOwner(_ name: String) -> String? { packageSet.first(where: name.isPath(atOrInside:)) }
 
         for rawLine in log.split(separator: "\n", omittingEmptySubsequences: true) {
             let line = String(rawLine)
@@ -179,7 +270,7 @@ struct ArchiveToolVerdict: Equatable {
     /// bsdtar removes a leading `/` and a drive letter before it reports.
     private static func strippedPrefix(_ raw: String) -> String {
         var text = raw
-        if ArchiveTree.hasDrivePrefix(text) { text = String(text.dropFirst(2)) }
+        if ArchiveMemberName.hasDrivePrefix(text) { text = String(text.dropFirst(2)) }
         while text.hasPrefix("/") { text.removeFirst() }
         return text
     }

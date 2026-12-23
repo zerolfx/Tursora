@@ -4,32 +4,26 @@ import Darwin
 
 /// Deterministic cancellation and cleanup checks, independent of browser UI.
 enum ArchivePreparationSmokeTests: SmokeSuite {
-    static func run(completion: @escaping () -> Void) {
-        Task { @MainActor in
-            let manager = FileManager.default
-            let fixture = manager.temporaryDirectory.appendingPathComponent("tursora-zip-preparation-\(UUID().uuidString)")
-            defer { try? manager.removeItem(at: fixture) }
-            do {
-                print("== ZIP preparation cancellation ==")
-                let source = fixture.appendingPathComponent("Source")
-                try manager.createDirectory(at: source, withIntermediateDirectories: true)
-                try Data("keep".utf8).write(to: source.appendingPathComponent("keep.txt"))
-                try Data("vanish".utf8).write(to: source.appendingPathComponent("vanish.txt"))
-                try manager.createSymbolicLink(atPath: source.appendingPathComponent("vanish-link").path,
-                                               withDestinationPath: "keep.txt")
-                let archive = try await SmokeFixtures.compress([source], to: fixture)
-                let bytes = try Data(contentsOf: archive)
-                try await subscriptionChecks(archive: archive, fixture: fixture)
-                try await cancellationChecks(archive: archive)
-                try await entryChecks(archive: archive)
-                await processChecks()
-                check("ZIP cancellation never changes the source archive", (try? Data(contentsOf: archive)) == bytes)
-                check("ZIP cancellation and entry races leave original files untouched",
-                      (try? String(contentsOf: source.appendingPathComponent("keep.txt"))) == "keep"
-                      && (try? String(contentsOf: source.appendingPathComponent("vanish.txt"))) == "vanish")
-                completion()
-            } catch { check("ZIP preparation fixture completes", false, error.localizedDescription) }
-        }
+    static let name = "Archive preparation"
+
+    @MainActor static func run() async throws {
+        let manager = FileManager.default
+        let fixture = try SmokeFixtures.temporaryDirectory("archive-preparation")
+        defer { try? manager.removeItem(at: fixture) }
+        let source = fixture.appendingPathComponent("Source")
+        try manager.createDirectory(at: source, withIntermediateDirectories: false)
+        try Data("keep".utf8).write(to: source.appendingPathComponent("keep.txt"))
+        try Data("vanish".utf8).write(to: source.appendingPathComponent("vanish.txt"))
+        try manager.createSymbolicLink(atPath: source.appendingPathComponent("vanish-link").path, withDestinationPath: "keep.txt")
+        let archive = try await SmokeFixtures.compress([source], to: fixture)
+        let bytes = try Data(contentsOf: archive)
+        try await subscriptionChecks(archive: archive, fixture: fixture)
+        try await cancellationChecks(archive: archive)
+        try await entryChecks(archive: archive)
+        await processChecks()
+        check("ZIP cancellation never changes the source archive", (try? Data(contentsOf: archive)) == bytes)
+        check("ZIP cancellation and entry races leave original files untouched",
+              source.appendingPathComponent("keep.txt").fileText == "keep" && source.appendingPathComponent("vanish.txt").fileText == "vanish")
     }
 
     @MainActor private static func subscriptionChecks(archive: URL, fixture: URL) async throws {
@@ -84,7 +78,9 @@ enum ArchivePreparationSmokeTests: SmokeSuite {
         let oldResult = try await prepare(archive, logical: retryURL)
         let newResult = try await prepare(archive, logical: retryURL)
         harness.jobs[2].completion(.success(oldResult))
-        await waitUntil("stale successful ZIP preparation is cleaned") { oldResult.isClosed && !FileManager.default.fileExists(atPath: oldResult.storageURL.path) }
+        await waitUntil("stale successful ZIP preparation is cleaned") {
+            oldResult.isClosed && !FileManager.default.fileExists(atPath: oldResult.storageURL.path)
+        }
         check("an old job cannot publish into or finish the replacement job",
               abandonedCalls == 0 && retryCalls == 0 && workspace.session(for: retryURL) == nil
               && workspace.hasPendingPreparation(for: retryURL))
@@ -95,7 +91,7 @@ enum ArchivePreparationSmokeTests: SmokeSuite {
         let shutdownURL = fixture.appendingPathComponent("Shutdown.zip")
         var stoppedCalls = 0, shutdowns = 0
         _ = workspace.prepare(archive: shutdownURL) { result in
-            if case .failure(let error) = result, case ArchiveBrowsingSession.SessionError.closed = error { stoppedCalls += 1 }
+            if case .failure(let error) = result, case ArchiveError.closed = error { stoppedCalls += 1 }
         }
         workspace.shutdownAll { shutdowns += 1 }
         workspace.shutdownAll { shutdowns += 1 }
@@ -121,7 +117,7 @@ enum ArchivePreparationSmokeTests: SmokeSuite {
     }
 
     @MainActor private static func cancellationChecks(archive: URL) async throws {
-        let cancelled = ArchivePreparationCancellation()
+        let cancelled = ArchiveCancellation()
         cancelled.cancel()
         let beforeStart: Result<ArchiveBrowsingSession, Error> = await withCheckedContinuation { continuation in
             ArchiveBrowsingSession.prepare(archive: archive, cancellation: cancelled) { continuation.resume(returning: $0) }
@@ -131,7 +127,7 @@ enum ArchivePreparationSmokeTests: SmokeSuite {
         for stage in ["before extraction", "before publication"] {
             let gate = WorkerGate()
             let storage = LockedBox<URL?>(nil)
-            let token = ArchivePreparationCancellation { checkpoint in
+            let token = ArchiveCancellation { checkpoint in
                 switch checkpoint {
                 case .storageCreated(let url): storage.value = url
                 case .beforeExtraction: if stage == "before extraction" { gate.arriveAndWait() }
@@ -155,7 +151,7 @@ enum ArchivePreparationSmokeTests: SmokeSuite {
         let gate = WorkerGate()
         let storage = LockedBox<URL?>(nil)
         let workspace = ArchiveWorkspace { source, logical, completion in
-            let token = ArchivePreparationCancellation { checkpoint in
+            let token = ArchiveCancellation { checkpoint in
                 if case .storageCreated(let url) = checkpoint { storage.value = url }
                 if case .beforeExtraction = checkpoint { gate.arriveAndWait() }
             }
@@ -179,26 +175,32 @@ enum ArchivePreparationSmokeTests: SmokeSuite {
         defer { session.close() }
         let root = session.rootURL.appendingPathComponent("Source")
         // Rows come from the table of contents; the one disk read left is
-        // where a symbolic link leads, and the hook runs before exactly that.
-        var hooked: [String] = []
-        let entries = try session.entries(in: root) { url in
-            hooked.append(url.lastPathComponent)
-            if url.lastPathComponent == "vanish-link" { try FileManager.default.removeItem(at: url) }
-        }
-        check("the entry hook runs for link rows only, before their target is read", hooked == ["vanish-link"], "\(hooked)")
+        // where a symbolic link leads.
+        func rows() throws -> [String] { try session.entries(in: root).map { "\($0.name) \($0.canAccess)" } }
+        let withoutLink = ["keep.txt true", "vanish-link false", "vanish.txt true"]
+        try require("the fixture's link leads to a file", rows().contains("vanish-link true"))
+        chmod(root.path, 0)
+        let unreadable = try rows()
+        chmod(root.path, 0o700)
+        check("a link in a folder that cannot be read leads nowhere, without blanking the directory",
+              unreadable == withoutLink, "\(unreadable)")
+        try FileManager.default.removeItem(at: root.appendingPathComponent("vanish-link"))
+        let vanished = try rows()
         check("a link removed before its target is read leads nowhere, without blanking the directory",
-              entries.map(\.name) == ["keep.txt", "vanish-link", "vanish.txt"]
-              && entries.first { $0.name == "vanish-link" }?.canAccess == false
-              && entries.first { $0.name == "keep.txt" }?.canAccess == true,
-              "\(entries.map { "\($0.name) \($0.canAccess)" })")
-        var permissionError = false
-        do { _ = try session.entries(in: root) { _ in throw POSIXError(.EACCES) } }
-        catch { permissionError = (error as NSError).domain == NSPOSIXErrorDomain && (error as NSError).code == EACCES }
-        check("ZIP listing continues to report errors other than a vanished link", permissionError)
+              vanished == withoutLink, "\(vanished)")
+
+        func refusal(_ folder: URL) -> String {
+            do { return "\(try session.entries(in: folder).count) rows" } catch { return error.localizedDescription }
+        }
+        var refusals = ["keep.txt", "absent"].map { refusal(root.appendingPathComponent($0)) }
+        session.close()
+        refusals.append(refusal(root))
+        check("ZIP listing continues to report errors other than a vanished link",
+              refusals == [ArchiveError.notDirectory, .notDirectory, .closed].map(\.localizedDescription), "\(refusals)")
     }
 
     @MainActor private static func processChecks() async {
-        let token = ArchivePreparationCancellation()
+        let token = ArchiveCancellation()
         let gate = WorkerGate()
         let result = LockedBox<Bool?>(nil)
         let child = Process()
@@ -231,19 +233,19 @@ enum ArchivePreparationSmokeTests: SmokeSuite {
     }
 
     private static func isCancellation(_ result: Result<ArchiveBrowsingSession, Error>) -> Bool {
-        if case .failure(let error) = result, case ArchiveBrowsingSession.SessionError.cancelled = error { return true }
+        if case .failure(let error) = result, case ArchiveError.cancelled = error { return true }
         return false
     }
 
     private final class PreparationHarness {
         struct Job {
-            let cancellation: ArchivePreparationCancellation
+            let cancellation: ArchiveCancellation
             let completion: (Result<ArchiveBrowsingSession, Error>) -> Void
         }
         var jobs: [Job] = []
         func start(_ source: URL, _ logical: URL,
-                   _ completion: @escaping (Result<ArchiveBrowsingSession, Error>) -> Void) -> ArchivePreparationCancellation {
-            let token = ArchivePreparationCancellation()
+                   _ completion: @escaping (Result<ArchiveBrowsingSession, Error>) -> Void) -> ArchiveCancellation {
+            let token = ArchiveCancellation()
             jobs.append(Job(cancellation: token, completion: completion))
             return token
         }

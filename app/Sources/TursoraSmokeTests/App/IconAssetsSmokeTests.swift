@@ -5,9 +5,10 @@ import ImageIO
 /// A legacy ICNS bundle displays its own alpha silhouette. macOS does not
 /// provide the rounded mask that would hide an opaque square master image.
 enum IconAssetsSmokeTests: SmokeSuite {
+    static let name = "Icon assets"
     static let checkPrefix = "app icon: "
-    static func run() {
-        print("== app icon assets ==")
+
+    @MainActor static func run() async throws {
         let resources = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()
@@ -15,9 +16,7 @@ enum IconAssetsSmokeTests: SmokeSuite {
         let masterURL = resources.appendingPathComponent("AppIcon.png")
         guard let masterSource = CGImageSourceCreateWithURL(masterURL as CFURL, nil),
               let master = CGImageSourceCreateImageAtIndex(masterSource, 0, nil),
-              let alpha = alphaPlane(of: master) else {
-            check("master decodes with readable alpha", false); return
-        }
+              let alpha = alphaPlane(of: master) else { fail("master decodes with readable alpha") }
         let width = master.width
         let height = master.height
         check("master is 1024 pixels square", width == 1024 && height == 1024)
@@ -53,16 +52,12 @@ enum IconAssetsSmokeTests: SmokeSuite {
               "partial alpha pixels=\(partialAlphaCount)")
 
         let familyURL = resources.appendingPathComponent("AppIcon.icns")
-        guard let family = CGImageSourceCreateWithURL(familyURL as CFURL, nil) else {
-            check("ICNS family decodes", false); return
-        }
+        guard let family = CGImageSourceCreateWithURL(familyURL as CFURL, nil) else { fail("ICNS family decodes") }
         let count = CGImageSourceGetCount(family)
         var sizes = Set<Int>()
         for index in 0..<count {
             guard let image = CGImageSourceCreateImageAtIndex(family, index, nil),
-                  let alpha = alphaPlane(of: image) else {
-                check("ICNS representation \(index) decodes with readable alpha", false); return
-            }
+                  let alpha = alphaPlane(of: image) else { fail("ICNS representation \(index) decodes with readable alpha") }
             let width = image.width, height = image.height
             check("ICNS representation \(index) is a decoded square", width == height && width > 0)
             sizes.insert(width)

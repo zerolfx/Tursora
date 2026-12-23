@@ -8,10 +8,10 @@ import AppKit
 /// semantics only and a styling pass that quietly stops working would still
 /// produce a string that reads correctly in a log.
 enum MarkdownRendererSmokeTests: SmokeSuite {
-    static var checkPrefix: String { "markdown: " }
+    static let name = "Markdown rendering"
+    static let checkPrefix = "markdown: "
 
     static func run() {
-        print("== markdown rendering ==")
         separators()
         headings()
         inlineTraits()
@@ -38,11 +38,7 @@ enum MarkdownRendererSmokeTests: SmokeSuite {
     private static func headings() {
         let theme = MarkdownRenderer.Theme.default
         let out = MarkdownRenderer.render("# One\n\n###### Six\n\nbody\n")
-        func size(of needle: String) -> CGFloat? {
-            let range = (out.string as NSString).range(of: needle)
-            guard range.location != NSNotFound else { return nil }
-            return (out.attribute(.font, at: range.location, effectiveRange: nil) as? NSFont)?.pointSize
-        }
+        func size(of needle: String) -> CGFloat? { font(of: needle, in: out)?.pointSize }
         check("a level 1 heading is the largest size", size(of: "One") == theme.headingSizes[0], "\(String(describing: size(of: "One")))")
         check("a level 6 heading is the smallest", size(of: "Six") == theme.headingSizes[5], "\(String(describing: size(of: "Six")))")
         check("body text is body size", size(of: "body") == theme.bodySize, "\(String(describing: size(of: "body")))")
@@ -51,22 +47,14 @@ enum MarkdownRendererSmokeTests: SmokeSuite {
 
     private static func inlineTraits() {
         let out = MarkdownRenderer.render("plain **bold** *italic* `code` ~~gone~~\n")
-        func font(_ needle: String) -> NSFont? {
-            let range = (out.string as NSString).range(of: needle)
-            guard range.location != NSNotFound else { return nil }
-            return out.attribute(.font, at: range.location, effectiveRange: nil) as? NSFont
-        }
-        let manager = NSFontManager.shared
-        check("bold is bold", font("bold").map { manager.traits(of: $0).contains(.boldFontMask) } ?? false)
-        check("italic is italic", font("italic").map { manager.traits(of: $0).contains(.italicFontMask) } ?? false)
+        check("bold is bold", hasTrait(.boldFontMask, "bold", in: out) == true)
+        check("italic is italic", hasTrait(.italicFontMask, "italic", in: out) == true)
         check("inline code is monospaced",
-              font("code").map { $0.fontName != NSFont.systemFont(ofSize: 13).fontName } ?? false,
-              font("code")?.fontName ?? "nil")
-        let range = (out.string as NSString).range(of: "gone")
-        check("strikethrough is marked", range.location != NSNotFound
-              && out.attribute(.strikethroughStyle, at: range.location, effectiveRange: nil) != nil)
+              font(of: "code", in: out).map { $0.fontName != NSFont.systemFont(ofSize: 13).fontName } ?? false,
+              font(of: "code", in: out)?.fontName ?? "nil")
+        check("strikethrough is marked", attribute(.strikethroughStyle, of: "gone", in: out) != nil)
         check("plain text carries no traits",
-              font("plain").map { !manager.traits(of: $0).contains(.boldFontMask) } ?? false)
+              hasTrait(.boldFontMask, "plain", in: out) == false)
     }
 
     private static func lists() {
@@ -76,8 +64,7 @@ enum MarkdownRendererSmokeTests: SmokeSuite {
         let numbers = MarkdownRenderer.render("1. first\n2. second\n")
         check("an ordered list numbers from its own ordinals",
               numbers.string.contains("1.") && numbers.string.contains("2."), numbers.string.debugDescription)
-        let range = (bullets.string as NSString).range(of: "alpha")
-        let style = bullets.attribute(.paragraphStyle, at: range.location, effectiveRange: nil) as? NSParagraphStyle
+        let style = paragraph(of: "alpha", in: bullets)
         check("a list item is indented", (style?.headIndent ?? 0) > 0, "\(style?.headIndent ?? -1)")
 
         // Nesting is where a marker goes wrong quietly. `components` runs
@@ -95,12 +82,8 @@ enum MarkdownRendererSmokeTests: SmokeSuite {
         check("and the numbered step keeps its own number",
               mixed.string.contains("1.\tClone"), mixed.string.debugDescription)
         let deeper = MarkdownRenderer.render("- outer\n  - inner\n")
-        let innerRange = (deeper.string as NSString).range(of: "inner")
-        let outerRange = (deeper.string as NSString).range(of: "outer")
-        let innerIndent = (deeper.attribute(.paragraphStyle, at: innerRange.location, effectiveRange: nil)
-            as? NSParagraphStyle)?.headIndent ?? 0
-        let outerIndent = (deeper.attribute(.paragraphStyle, at: outerRange.location, effectiveRange: nil)
-            as? NSParagraphStyle)?.headIndent ?? 0
+        let innerIndent = paragraph(of: "inner", in: deeper)?.headIndent ?? 0
+        let outerIndent = paragraph(of: "outer", in: deeper)?.headIndent ?? 0
         check("a deeper level indents further", innerIndent > outerIndent, "\(outerIndent) -> \(innerIndent)")
 
         // One item, two blocks: the marker belongs to the first only.
@@ -113,76 +96,60 @@ enum MarkdownRendererSmokeTests: SmokeSuite {
         let resumed = MarkdownRenderer.render("1. Step one:\n   - detail\n\n   More text.\n2. Step two\n")
         check("text after a nested list does not repeat the item's number",
               resumed.string == "1.\tStep one:\n•\tdetail\nMore text.\n2.\tStep two", resumed.string.debugDescription)
-        let resumedRange = (resumed.string as NSString).range(of: "More text.")
-        let resumedStyle = resumed.attribute(.paragraphStyle, at: resumedRange.location, effectiveRange: nil) as? NSParagraphStyle
+        let resumedStyle = paragraph(of: "More text.", in: resumed)
         check("and lines up under the item's text", resumedStyle?.firstLineHeadIndent == resumedStyle?.headIndent
               && (resumedStyle?.headIndent ?? 0) > 0, "\(resumedStyle?.firstLineHeadIndent ?? -1)")
         let resumedBullet = MarkdownRenderer.render("- outer\n  - inner\n\n  more\n- last\n")
         check("nor its bullet", resumedBullet.string.components(separatedBy: "•").count == 4, resumedBullet.string.debugDescription)
     }
 
-    /// Block styling used to be applied over the whole block after the inline
-    /// work, which erased it: inline code in a heading lost its monospace, and
-    /// a link in a block quote lost its colour.
+    /// Block styling laid over a whole block erases the inline work: inline
+    /// code in a heading loses its monospace, a link in a block quote its colour.
     private static func inlineSurvivesBlockStyle() {
         let heading = MarkdownRenderer.render("### Use the `--verbose` flag\n")
         let theme = MarkdownRenderer.Theme.default
-        func font(_ s: NSAttributedString, _ needle: String) -> NSFont? {
-            let r = (s.string as NSString).range(of: needle)
-            guard r.location != NSNotFound else { return nil }
-            return s.attribute(.font, at: r.location, effectiveRange: nil) as? NSFont
-        }
-        let code = font(heading, "--verbose")
-        let words = font(heading, "Use")
+        let code = font(of: "--verbose", in: heading)
+        let words = font(of: "Use", in: heading)
         check("inline code inside a heading keeps a monospaced face",
               code?.fontName != words?.fontName, "\(code?.fontName ?? "nil") vs \(words?.fontName ?? "nil")")
         check("and keeps the heading's size rather than shrinking to body",
               code?.pointSize == theme.headingSizes[2], "\(code?.pointSize ?? -1)")
 
         let quoted = MarkdownRenderer.render("> see [the docs](https://example.invalid)\n")
-        let r = (quoted.string as NSString).range(of: "the docs")
+        func colour(of needle: String) -> NSColor? { attribute(.foregroundColor, of: needle, in: quoted) as? NSColor }
         check("a link inside a block quote keeps the link colour",
-              quoted.attribute(.foregroundColor, at: r.location, effectiveRange: nil) as? NSColor == .linkColor,
-              "\(String(describing: quoted.attribute(.foregroundColor, at: r.location, effectiveRange: nil)))")
-        let plainRange = (quoted.string as NSString).range(of: "see")
-        check("but the quote's own text stays secondary",
-              quoted.attribute(.foregroundColor, at: plainRange.location, effectiveRange: nil) as? NSColor
-                  == .secondaryLabelColor)
+              colour(of: "the docs") == .linkColor, "\(String(describing: colour(of: "the docs")))")
+        check("but the quote's own text stays secondary", colour(of: "see") == .secondaryLabelColor)
 
         let emphasised = MarkdownRenderer.render("## *Why* it matters\n")
-        check("emphasis inside a heading survives",
-              font(emphasised, "Why").map { NSFontManager.shared.traits(of: $0).contains(.italicFontMask) } ?? false)
-        check("and the heading size still applies to it",
-              font(emphasised, "Why")?.pointSize == theme.headingSizes[1],
-              "\(font(emphasised, "Why")?.pointSize ?? -1)")
+        let why = font(of: "Why", in: emphasised)
+        check("emphasis inside a heading survives", hasTrait(.italicFontMask, "Why", in: emphasised) == true)
+        check("and the heading size still applies to it", why?.pointSize == theme.headingSizes[1], "\(why?.pointSize ?? -1)")
 
         let header = MarkdownRenderer.render("| `--flag` | *Meaning* | Plain |\n|---|---|---|\n| a | b | c |\n")
-        let plain = font(header, "Plain")
+        let plain = font(of: "Plain", in: header)
         check("a plain table header is semibold",
               plain?.fontName == NSFont.systemFont(ofSize: theme.bodySize, weight: .semibold).fontName, plain?.fontName ?? "nil")
         check("inline code in a table header keeps a monospaced face",
-              font(header, "--flag")?.isFixedPitch == true, font(header, "--flag")?.fontName ?? "nil")
-        check("emphasis in a table header survives",
-              font(header, "Meaning").map { NSFontManager.shared.traits(of: $0).contains(.italicFontMask) } ?? false,
-              font(header, "Meaning")?.fontName ?? "nil")
+              font(of: "--flag", in: header)?.isFixedPitch == true, font(of: "--flag", in: header)?.fontName ?? "nil")
+        check("emphasis in a table header survives", hasTrait(.italicFontMask, "Meaning", in: header) == true,
+              font(of: "Meaning", in: header)?.fontName ?? "nil")
     }
 
     private static func codeAndQuote() {
         let out = MarkdownRenderer.render("```swift\nlet x = 1\nlet y = 2\n```\n")
         check("a fenced block keeps its own newlines",
               out.string.contains("let x = 1\nlet y = 2"), out.string.debugDescription)
-        let range = (out.string as NSString).range(of: "let x")
-        let font = out.attribute(.font, at: range.location, effectiveRange: nil) as? NSFont
+        let codeFont = font(of: "let x", in: out)
         check("a fenced block is monospaced",
-              font?.fontName != NSFont.systemFont(ofSize: 13).fontName, font?.fontName ?? "nil")
+              codeFont?.fontName != NSFont.systemFont(ofSize: 13).fontName, codeFont?.fontName ?? "nil")
         let quote = MarkdownRenderer.render("> quoted\n")
-        let qRange = (quote.string as NSString).range(of: "quoted")
-        let qStyle = quote.attribute(.paragraphStyle, at: qRange.location, effectiveRange: nil) as? NSParagraphStyle
-        check("a block quote is indented", (qStyle?.headIndent ?? 0) > 0, "\(qStyle?.headIndent ?? -1)")
+        let quoteStyle = paragraph(of: "quoted", in: quote)
+        check("a block quote is indented", (quoteStyle?.headIndent ?? 0) > 0, "\(quoteStyle?.headIndent ?? -1)")
 
         // Every line of a fenced block is its own paragraph to TextKit, so
         // block spacing would open a gap between each line of the sample.
-        let codeStyle = out.attribute(.paragraphStyle, at: range.location, effectiveRange: nil) as? NSParagraphStyle
+        let codeStyle = paragraph(of: "let x", in: out)
         check("a fenced block has no spacing between its lines",
               codeStyle?.paragraphSpacing == 0, "\(codeStyle?.paragraphSpacing ?? -1)")
     }
@@ -260,12 +227,9 @@ enum MarkdownRendererSmokeTests: SmokeSuite {
         let bounded = MarkdownRenderer.render(sparse).length
         check("a table that is nearly all blank is not filled in without limit", bounded < 60_000, "\(bounded)")
 
-        let cellA = (out.string as NSString).range(of: "A")
-        let alignment = (out.attribute(.paragraphStyle, at: cellA.location, effectiveRange: nil) as? NSParagraphStyle)?.alignment
-        check("a left-aligned column is left aligned", alignment == .left, "\(String(describing: alignment))")
-        let cellB = (out.string as NSString).range(of: "B")
-        let right = (out.attribute(.paragraphStyle, at: cellB.location, effectiveRange: nil) as? NSParagraphStyle)?.alignment
-        check("a right-aligned column is right aligned", right == .right, "\(String(describing: right))")
+        func alignment(of needle: String) -> NSTextAlignment? { paragraph(of: needle, in: out)?.alignment }
+        check("a left-aligned column is left aligned", alignment(of: "A") == .left, "\(String(describing: alignment(of: "A")))")
+        check("a right-aligned column is right aligned", alignment(of: "B") == .right, "\(String(describing: alignment(of: "B")))")
     }
 
     /// The cases that crash or mis-style a naive styling pass.
@@ -284,15 +248,35 @@ enum MarkdownRendererSmokeTests: SmokeSuite {
         // A link's target is resolved but nothing is opened here; the view
         // decides. What matters is that the attribute exists to decide on.
         let linked = MarkdownRenderer.render("[text](./other.md)", baseURL: URL(fileURLWithPath: "/tmp/"))
-        let range = (linked.string as NSString).range(of: "text")
+        let target = attribute(.link, of: "text", in: linked)
         check("a relative link resolves against the base URL",
-              (linked.attribute(.link, at: range.location, effectiveRange: nil) as? URL)?.path == "/tmp/other.md",
-              "\(String(describing: linked.attribute(.link, at: range.location, effectiveRange: nil)))")
+              (target as? URL)?.path == "/tmp/other.md", "\(String(describing: target))")
 
         // An oversized document is truncated rather than laid out whole.
         let huge = String(repeating: "word ", count: MarkdownRenderer.maxSourceCharacters)
         check("an oversized document is bounded",
               MarkdownRenderer.render(huge).length <= MarkdownRenderer.maxSourceCharacters,
               "\(MarkdownRenderer.render(huge).length)")
+    }
+
+    // MARK: - What the text carries where `needle` first appears
+
+    private static func attribute(_ key: NSAttributedString.Key, of needle: String, in text: NSAttributedString) -> Any? {
+        let range = (text.string as NSString).range(of: needle)
+        guard range.location != NSNotFound else { return nil }
+        return text.attribute(key, at: range.location, effectiveRange: nil)
+    }
+
+    private static func font(of needle: String, in text: NSAttributedString) -> NSFont? {
+        attribute(.font, of: needle, in: text) as? NSFont
+    }
+
+    private static func paragraph(of needle: String, in text: NSAttributedString) -> NSParagraphStyle? {
+        attribute(.paragraphStyle, of: needle, in: text) as? NSParagraphStyle
+    }
+
+    /// nil when the text has no such words, or no font there.
+    private static func hasTrait(_ trait: NSFontTraitMask, _ needle: String, in text: NSAttributedString) -> Bool? {
+        font(of: needle, in: text).map { NSFontManager.shared.traits(of: $0).contains(trait) }
     }
 }

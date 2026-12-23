@@ -7,56 +7,33 @@ import AppKit
 /// the disabled reasons, Empty Trash through the injected confirmation hook,
 /// and the refused-listing banner.
 ///
-/// Every check runs against an injected fixture trash
-/// (`TrashLocation.userTrashOverride`), so no check lists, moves into or
-/// empties the real `~/.Trash`.
-enum TrashSmokeTests: SmokeSuite {
-    static let checkPrefix = "trash: "
+/// Every check runs against a `TrashFixture`, never the real `~/.Trash`.
+@MainActor
+enum TrashSmokeTests: FileSuite {
+    nonisolated static let name = "Trash"
+    nonisolated static let checkPrefix = "trash: "
 
-    static func run(completion: @escaping () -> Void) {
-        Task { @MainActor in
-            // Canonical from the start, so every fixture path is spelled the
-            // way TrashLocation spells it.
-            let fixture = URL(fileURLWithPath: TrashLocation.canonicalPath(
-                FileManager.default.temporaryDirectory
-                    .appendingPathComponent("tursora-trash-" + UUID().uuidString)))
-            defer {
-                TrashLocation.userTrashOverride = nil
-                BrowserViewController.emptyTrashConfirmation = nil
-                BrowserViewController.deleteConfirmation = nil
-                try? FileManager.default.removeItem(at: fixture)
-            }
-            do {
-                print("== trash ==")
-                try FileManager.default.createDirectory(at: fixture, withIntermediateDirectories: true)
-                pureLocations(in: fixture)
-                pureWording()
-                menuBinding()
-                purePutBackRules()
-                try journalFile(in: fixture)
-                try linkOrigins(in: fixture)
-                for mode: ViewMode in [.details, .icons] {
-                    try await paneFlow(mode: mode, in: fixture)
-                }
-                for mode in ViewMode.allCases { try await contextTargets(mode: mode, in: fixture) }
-                try await dropsOnTrash(in: fixture)
-                try await emptyTrashSurvivors(in: fixture)
-                try await closedTabPutBack(in: fixture)
-                try await accessBanner(in: fixture)
-                TrashLocation.userTrashOverride = nil
-                completion()
-            } catch {
-                TrashLocation.userTrashOverride = nil
-                check("fixtures complete", false, error.localizedDescription)
-            }
-        }
+    static func run() async throws {
+        try pureLocations()
+        pureWording()
+        menuBinding()
+        purePutBackRules()
+        try journalFile()
+        try linkOrigins()
+        for mode: ViewMode in [.details, .icons] { try await paneFlow(mode: mode) }
+        for mode in ViewMode.allCases { try await contextTargets(mode: mode) }
+        try await dropsOnTrash()
+        try await emptyTrashSurvivors()
+        try await closedTabPutBack()
+        try await accessBanner()
     }
 
     // MARK: - Pure: where the Trash is
 
-    private static func pureLocations(in fixture: URL) {
-        let trash = fixture.appendingPathComponent("pure-trash")
-        let other = fixture.appendingPathComponent("pure-trash-elsewhere")
+    private static func pureLocations() throws {
+        let fixture = try TrashFixture("trash-locations")
+        defer { fixture.remove() }
+        let trash = fixture.trash, other = fixture.root.appendingPathComponent("Trash elsewhere")
 
         check("canonical path drops a trailing slash",
               TrashLocation.canonicalPath(URL(fileURLWithPath: "/var/tmp/", isDirectory: true))
@@ -70,33 +47,22 @@ enum TrashSmokeTests: SmokeSuite {
         check("canonical path removes dot segments",
               TrashLocation.canonicalPath(URL(fileURLWithPath: "/private/tmp/a/./b")) == "/private/tmp/a/b")
 
-        let roots = [trash]
-        check("the trash root is a trash directory", TrashLocation.isTrashDirectory(trash, roots: roots))
+        check("the trash root is a trash directory", TrashLocation.isTrashDirectory(trash))
         check("a folder inside the trash is not the trash directory itself",
-              !TrashLocation.isTrashDirectory(trash.appendingPathComponent("inner"), roots: roots))
-        check("the root contains itself",
-              TrashLocation.trashRoot(containing: trash, roots: roots)?.path == trash.path)
-        check("a descendant resolves to its root",
-              TrashLocation.trashRoot(containing: trash.appendingPathComponent("inner/leaf.txt"), roots: roots)?.path == trash.path)
-        check("a sibling sharing the path prefix is outside the trash",
-              TrashLocation.trashRoot(containing: other, roots: roots) == nil)
-        check("an unrelated folder is outside the trash",
-              TrashLocation.trashRoot(containing: fixture, roots: roots) == nil)
-        check("no roots means nothing is in the trash",
-              TrashLocation.trashRoot(containing: trash, roots: []) == nil)
+              !TrashLocation.isTrashDirectory(trash.appendingPathComponent("inner")))
+        check("the root contains itself", TrashLocation.isInTrash(trash))
+        check("a descendant resolves to its root", TrashLocation.isInTrash(trash.appendingPathComponent("inner/leaf.txt")))
+        check("a sibling sharing the path prefix is outside the trash", !TrashLocation.isInTrash(other))
+        check("an unrelated folder is outside the trash", !TrashLocation.isInTrash(fixture.root))
 
-        let saved = TrashLocation.userTrashOverride
-        TrashLocation.userTrashOverride = trash
         check("the override replaces the user trash", TrashLocation.userTrash()?.path == trash.standardizedFileURL.path)
-        check("knownRoots follows the override", TrashLocation.knownRoots().map(\.path) == [trash.standardizedFileURL.path])
-        check("a volume trash follows the override too",
-              TrashLocation.volumeTrash(containing: fixture)?.path == trash.standardizedFileURL.path)
-        check("isInTrash uses the override roots", TrashLocation.isInTrash(trash.appendingPathComponent("x")) && !TrashLocation.isInTrash(fixture))
         TrashLocation.userTrashOverride = nil
+        check("membership follows the override", !TrashLocation.isTrashDirectory(trash) && !TrashLocation.isInTrash(trash))
         check("without an override the user trash is ~/.Trash",
               TrashLocation.userTrash()?.lastPathComponent == ".Trash",
               TrashLocation.userTrash()?.path ?? "nil")
-        TrashLocation.userTrashOverride = saved
+        check("the path compared without looking the Trash up is the same one",
+              TrashLocation.userTrash()?.path == TrashLocation.userTrashPath().path, TrashLocation.userTrashPath().path)
 
         check("EACCES is a permission failure",
               TrashLocation.isPermissionDenied(NSError(domain: NSPOSIXErrorDomain, code: Int(EACCES))))
@@ -118,9 +84,9 @@ enum TrashSmokeTests: SmokeSuite {
     /// NSMenu ignores Shift for a ⌫ key equivalent, so Empty Trash ships unbound
     /// (D74). Probed with a standalone AppKit program; kept here so the reason
     /// fails loudly if someone gives the destructive command a shortcut again.
-    @MainActor private static func menuBinding() {
-        guard let menu = NSApp.mainMenu, let empty = findItem("menu.emptyTrash", in: menu) else {
-            check("the Empty Trash menu item exists", false); return
+    private static func menuBinding() {
+        guard let empty = NSApp.mainMenu?.firstItem(action: #selector(BrowserViewController.emptyTrash(_:))) else {
+            fail("the Empty Trash menu item exists")
         }
         check("Empty Trash ships without a key equivalent", empty.keyEquivalent.isEmpty,
               "keyEquivalent=\(empty.keyEquivalent.unicodeScalars.map { "U+\(String($0.value, radix: 16))" }.joined())")
@@ -136,14 +102,6 @@ enum TrashSmokeTests: SmokeSuite {
         check("AppKit still ignores Shift for a Backspace key equivalent",
               probe.performKeyEquivalent(with: plainBackspace),
               "if this fails AppKit changed and D74 can be revisited")
-    }
-
-    @MainActor private static func findItem(_ id: String, in menu: NSMenu) -> NSMenuItem? {
-        for item in menu.items {
-            if item.identifier?.rawValue == id { return item }
-            if let submenu = item.submenu, let found = findItem(id, in: submenu) { return found }
-        }
-        return nil
     }
 
     /// Finder's own strings, from Localizable (see docs/research/trash.md).
@@ -192,128 +150,106 @@ enum TrashSmokeTests: SmokeSuite {
 
     // MARK: - The journal file
 
-    private static func journalFile(in fixture: URL) throws {
+    private static func journalFile() throws {
         let fm = FileManager.default
-        let root = fixture.appendingPathComponent("journal")
-        let trash = root.appendingPathComponent("Trash")
-        let origin = root.appendingPathComponent("origin")
-        try fm.createDirectory(at: trash, withIntermediateDirectories: true)
-        try fm.createDirectory(at: origin, withIntermediateDirectories: true)
-        let file = root.appendingPathComponent("TrashOrigins.json")
+        let fixture = try TrashFixture("trash-journal")
+        defer { fixture.remove() }
+        let origin = fixture.origin, trash = fixture.trash
+        let file = fixture.root.appendingPathComponent("TrashOrigins.json")
         let journal = TrashOrigins(fileURL: file)
-        check("a fresh journal is empty and writes nothing", journal.count == 0 && !fm.fileExists(atPath: file.path))
+        check("a fresh journal is empty and writes nothing", journal.entries.count == 0 && !exists(file))
 
-        let trashedA = trash.appendingPathComponent("a.txt")
-        let trashedB = trash.appendingPathComponent("b.txt")
-        try Data("a".utf8).write(to: trashedA)
-        try Data("b".utf8).write(to: trashedB)
+        let trashedA = try fixture.file("Trash/a.txt"), trashedB = try fixture.file("Trash/b.txt")
         journal.record([(original: origin.appendingPathComponent("a.txt"), trashed: trashedA),
                         (original: origin.appendingPathComponent("b.txt"), trashed: trashedB)])
-        check("recording keeps one entry per trashed item", journal.count == 2)
+        check("recording keeps one entry per trashed item", journal.entries.count == 2)
         check("the journal answers with the original path",
               journal.origin(ofTrashed: trashedA)?.path == origin.appendingPathComponent("a.txt").path,
               journal.origin(ofTrashed: trashedA)?.path ?? "nil")
         check("an item Tursora never trashed has no origin",
               journal.origin(ofTrashed: trash.appendingPathComponent("stranger.txt")) == nil)
-        check("the journal is written atomically to its injected file",
-              fm.fileExists(atPath: file.path) && journal.lastWriteError == nil)
+        check("the journal is written to its injected file", exists(file))
 
         let reloaded = TrashOrigins(fileURL: file)
         check("a new instance reads the same entries back",
-              reloaded.count == 2 && reloaded.origin(ofTrashed: trashedB)?.lastPathComponent == "b.txt")
+              reloaded.entries.count == 2 && reloaded.origin(ofTrashed: trashedB)?.lastPathComponent == "b.txt")
         check("entries sort newest first and carry both paths",
               Set(reloaded.entries.map(\.trashedPath))
               == Set([TrashLocation.canonicalPath(trashedA), TrashLocation.canonicalPath(trashedB)]))
 
         check("a live parent with a free name is available",
               journal.putBack(for: trashedA) == .available(origin.appendingPathComponent("a.txt")))
-        try Data("taken".utf8).write(to: origin.appendingPathComponent("b.txt"))
+        try fixture.file("origin/b.txt")
         check("an occupied original path is refused",
               journal.putBack(for: trashedB) == .nameTaken(origin.appendingPathComponent("b.txt")))
         check("an item with no entry is refused as unknown",
               journal.putBack(for: trash.appendingPathComponent("stranger.txt")) == .unknownOrigin)
 
         journal.forget([trashedA])
-        check("forgetting one entry leaves the other", journal.count == 1 && journal.origin(ofTrashed: trashedA) == nil)
+        check("forgetting one entry leaves the other", journal.entries.count == 1 && journal.origin(ofTrashed: trashedA) == nil)
 
         journal.record([(original: origin.appendingPathComponent("a.txt"), trashed: trashedA)])
         try fm.removeItem(at: trashedA)
-        check("pruning drops entries whose trashed item is gone",
-              journal.pruneMissing(under: trash) == 1 && journal.origin(ofTrashed: trashedA) == nil)
-        check("pruning again reports nothing to do", journal.pruneMissing(under: trash) == 0)
+        journal.pruneMissing(under: trash)
+        check("pruning drops entries whose trashed item is gone", journal.entries.map(\.trashedPath) == [TrashLocation.canonicalPath(trashedB)])
 
         try fm.removeItem(at: trashedB)
         journal.pruneMissing(under: trash)
-        check("emptying the trash forgets every entry under it", journal.count == 0)
+        check("emptying the trash forgets every entry under it", journal.entries.count == 0)
 
-        let limitJournal = TrashOrigins(fileURL: root.appendingPathComponent("limit.json"))
+        let limitJournal = TrashOrigins(fileURL: fixture.root.appendingPathComponent("limit.json"))
         let overflow = TrashOrigins.entryLimit + 10
         limitJournal.record((0..<overflow).map {
             (original: origin.appendingPathComponent("o\($0)"), trashed: trash.appendingPathComponent("t\($0)"))
         })
-        check("the journal never grows past its entry limit", limitJournal.count == TrashOrigins.entryLimit,
-              "\(limitJournal.count)")
+        check("the journal never grows past its entry limit", limitJournal.entries.count == TrashOrigins.entryLimit,
+              "\(limitJournal.entries.count)")
     }
 
     /// A symbolic link in the Trash is the item that was trashed. Two links to
     /// one target, or a link beside its target, are separate items.
-    private static func linkOrigins(in fixture: URL) throws {
+    private static func linkOrigins() throws {
         let fm = FileManager.default
-        let root = fixture.appendingPathComponent("links")
-        let trash = root.appendingPathComponent("Trash")
-        for name in ["Trash", "A", "B"] { try fm.createDirectory(at: root.appendingPathComponent(name), withIntermediateDirectories: true) }
-        let target = root.appendingPathComponent("target.txt")
-        let links = [root.appendingPathComponent("A/l1"), root.appendingPathComponent("B/l2")]
-        let real = root.appendingPathComponent("A/real.txt"), beside = root.appendingPathComponent("A/zlink.txt")
-        try Data("target".utf8).write(to: target)
+        let fixture = try TrashFixture("trash-links")
+        defer { fixture.remove() }
+        let target = try fixture.file("target.txt"), real = try fixture.file("A/real.txt")
+        let links = [try fixture.folder("A").appendingPathComponent("l1"), try fixture.folder("B").appendingPathComponent("l2")]
+        let beside = fixture.root.appendingPathComponent("A/zlink.txt")
         for link in links { try fm.createSymbolicLink(at: link, withDestinationURL: target) }
-        try Data("real".utf8).write(to: real)
         try fm.createSymbolicLink(atPath: beside.path, withDestinationPath: "real.txt")
-        TrashLocation.userTrashOverride = trash
-        defer { TrashLocation.userTrashOverride = nil }
 
-        let journal = TrashOrigins(fileURL: root.appendingPathComponent("TrashOrigins.json"))
-        let moved = FileOperations.trash(links + [real, beside]).moved
+        let journal = TrashOrigins(fileURL: fixture.root.appendingPathComponent("TrashOrigins.json"))
+        guard case .trashed(let moved) = FileOperations.trash(links + [real, beside]).change else { fail("the links are trashed") }
         journal.record(moved)
         func verdicts() -> [String] { moved.map { journal.putBack(for: $0.trashed).destination?.path ?? "none" } }
         let expected = (links + [real, beside]).map(\.path)
-        check("each trashed link keeps its own entry", journal.count == 4, "\(journal.entries.map(\.trashedPath))")
+        check("each trashed link keeps its own entry", journal.entries.count == 4, "\(journal.entries.map(\.trashedPath))")
         check("each link and its target go back to their own paths", verdicts() == expected, "\(verdicts())")
         try fm.removeItem(at: target)
+        journal.pruneMissing(under: fixture.trash)
         check("a link keeps its origin when its target is gone",
-              journal.pruneMissing(under: trash) == 0 && verdicts() == expected, "\(verdicts())")
+              verdicts() == expected, "\(verdicts())")
         journal.forget([moved[0].trashed])
-        check("forgetting a link forgets nothing else", journal.count == 3 && journal.origin(ofTrashed: moved[0].trashed) == nil
+        check("forgetting a link forgets nothing else", journal.entries.count == 3 && journal.origin(ofTrashed: moved[0].trashed) == nil
               && Array(verdicts().dropFirst()) == Array(expected.dropFirst()), "\(verdicts())")
     }
 
     // MARK: - The pane, in both views
 
-    @MainActor private static func paneFlow(mode: ViewMode, in fixture: URL) async throws {
-        let fm = FileManager.default
-        let root = fixture.appendingPathComponent("pane-\(mode)")
-        let trash = root.appendingPathComponent("Trash")
-        let origin = root.appendingPathComponent("origin")
-        let keep = root.appendingPathComponent("keep")
-        for url in [trash, origin, keep] { try fm.createDirectory(at: url, withIntermediateDirectories: true) }
-        for name in ["a.txt", "b.txt"] { try Data(name.utf8).write(to: origin.appendingPathComponent(name)) }
-        try Data("c".utf8).write(to: keep.appendingPathComponent("c.txt"))
+    private static func paneFlow(mode: ViewMode) async throws {
+        let fixture = try TrashFixture("trash-pane")
+        defer { fixture.remove() }
+        let origin = fixture.origin, trash = fixture.trash, keep = try fixture.folder("keep")
+        let originalA = try fixture.file("origin/a.txt"), originalB = try fixture.file("origin/b.txt")
+        let originalC = try fixture.file("keep/c.txt")
+        let trashedA = trash.appendingPathComponent("a.txt"), trashedB = trash.appendingPathComponent("b.txt")
+        let trashedC = trash.appendingPathComponent("c.txt")
         // Trashed outside Tursora: no journal entry, so no Put Back.
-        try Data("stranger".utf8).write(to: trash.appendingPathComponent("stranger.txt"))
+        let stranger = try fixture.file("Trash/stranger.txt")
 
-        TrashLocation.userTrashOverride = trash
-        defer { TrashLocation.userTrashOverride = nil }
-
-        let store = DirectoryViewPropertiesStore(fileURL: root.appendingPathComponent("views.json"))
-        let wc = MainWindowController(provider: LocalFileProvider(), places: PlacesModel(), initialURL: origin,
-                                      viewPropertiesStore: store)
-        defer { wc.close(); try? store.flush() }
-        wc.window?.setContentSize(NSSize(width: 1000, height: 640))
-        wc.window?.center()
-        wc.window?.makeKeyAndOrderFront(nil)
+        let wc = fixture.workspace.openWindow(at: origin, key: true)
         let browser = wc.browser
-        await listed(browser, at: origin)
-        await waitUntil("\(mode) the origin listing arrives") { browser.model.items.count == 2 }
+        await listed(browser, at: origin, names: ["a.txt", "b.txt"])
         browser.setViewMode(mode)
 
         // The sidebar offers the Trash at the end of Locations.
@@ -328,40 +264,26 @@ enum TrashSmokeTests: SmokeSuite {
         // 1. Trash two files through the browser; the journal records both.
         browser.fileView.select(names: ["a.txt", "b.txt"])
         browser.moveToTrash(nil)
-        await waitUntil("\(mode) both files reach the fixture trash") {
-            fm.fileExists(atPath: trash.appendingPathComponent("a.txt").path)
-                && fm.fileExists(atPath: trash.appendingPathComponent("b.txt").path)
-        }
+        await waitUntil("\(mode) both files reach the fixture trash") { exists(trashedA) && exists(trashedB) }
         check("\(mode): trashing moved both files into the injected trash",
               names(in: origin).isEmpty && Set(names(in: trash)).isSuperset(of: ["a.txt", "b.txt"]),
               "\(names(in: trash))")
         check("\(mode): the journal recorded both origins",
-              TrashOrigins.shared.origin(ofTrashed: trash.appendingPathComponent("a.txt"))?.path
-              == origin.appendingPathComponent("a.txt").path
-              && TrashOrigins.shared.origin(ofTrashed: trash.appendingPathComponent("b.txt"))?.path
-              == origin.appendingPathComponent("b.txt").path)
+              fixture.recordedOrigin(of: "a.txt") == originalA.path && fixture.recordedOrigin(of: "b.txt") == originalB.path)
 
         // A file whose original name is taken again once it is restored.
         let keepBrowser = wc.tabs.newTab(at: keep, activate: false)
-        await listed(keepBrowser, at: keep)
-        await waitUntil("\(mode) the second tab's listing arrives") { keepBrowser.model.items.count == 1 }
+        await listed(keepBrowser, at: keep, names: ["c.txt"])
         keepBrowser.fileView.select(names: ["c.txt"])
         keepBrowser.moveToTrash(nil)
-        await waitUntil("\(mode) the second tab's file reaches the trash") {
-            fm.fileExists(atPath: trash.appendingPathComponent("c.txt").path)
-        }
-        try Data("new c".utf8).write(to: keep.appendingPathComponent("c.txt"))
-        check("\(mode): a second tab trashes into the same journal",
-              TrashOrigins.shared.origin(ofTrashed: trash.appendingPathComponent("c.txt"))?.path
-              == keep.appendingPathComponent("c.txt").path)
+        await waitUntil("\(mode) the second tab's file reaches the trash") { exists(trashedC) }
+        try fixture.file("keep/c.txt", "new c")
+        check("\(mode): a second tab trashes into the same journal", fixture.recordedOrigin(of: "c.txt") == originalC.path)
 
         // 2. Browse the trash: an ordinary listing, with its own status context.
-        browser.navigate(to: trash)
-        await listed(browser, at: trash)
-        await waitUntil("\(mode) the trash listing arrives",
-                        detail: { "\(browser.model.items.map(\.name))" }) { browser.model.items.count == 4 }
+        await navigate(browser, to: trash, names: ["a.txt", "b.txt", "c.txt", "stranger.txt"])
         check("\(mode): the pane knows it is in the Trash",
-              browser.isBrowsingTrash && browser.currentTrashRoot?.path == trash.standardizedFileURL.path)
+              browser.isBrowsingTrash && browser.currentURL.map(TrashLocation.isInTrash) == true)
         check("\(mode): the trash lists its items",
               Set(browser.model.items.map(\.name)) == ["a.txt", "b.txt", "c.txt", "stranger.txt"],
               "\(browser.model.items.map(\.name))")
@@ -370,8 +292,7 @@ enum TrashSmokeTests: SmokeSuite {
 
         // Split pane, filter and grouping all keep working.
         let peer = wc.tabs.currentPage.split(with: trash)
-        await listed(peer, at: trash)
-        await waitUntil("\(mode) the other pane lists the trash") { peer.model.items.count == 4 }
+        await listed(peer, at: trash, names: ["a.txt", "b.txt", "c.txt", "stranger.txt"])
         check("\(mode): the other pane also reports the Trash", peer.isBrowsingTrash)
         wc.tabs.currentPage.activate(browser)
         browser.nameFilter = "*.txt"
@@ -384,19 +305,19 @@ enum TrashSmokeTests: SmokeSuite {
         browser.fileView.select(names: ["a.txt"])
         await waitUntil("\(mode) the trashed item is selected") { browser.fileView.selectedItems.map(\.name) == ["a.txt"] }
         func validates(_ selector: Selector) -> Bool {
-            browser.validateMenuItem(NSMenuItem(title: "", action: selector, keyEquivalent: ""))
+            browser.validateMenuItem(menuItem(selector))
         }
         check("\(mode): New Folder, Paste and Compress are refused in the Trash",
               !browser.canModifyCurrentLocation && !validates(#selector(BrowserViewController.paste(_:)))
-              && !validates(#selector(BrowserViewController.compressSelection(_:)))
-              && !wc.validateMenuItem(NSMenuItem(title: "", action: #selector(MainWindowController.newFolder(_:)), keyEquivalent: "")))
+              && !validates(#selector(MainWindowController.compressSelection(_:)))
+              && !wc.validateMenuItem(menuItem(#selector(MainWindowController.newFolder(_:)))))
         check("\(mode): Rename, Duplicate, Cut and Move to Trash are refused",
               !validates(#selector(BrowserViewController.renameSelection(_:)))
               && !validates(#selector(BrowserViewController.duplicate(_:)))
               && !validates(#selector(BrowserViewController.cut(_:)))
               && !validates(#selector(BrowserViewController.moveToTrash(_:))))
-        func offers(_ action: MainMenu.FileAction) -> Bool {
-            let item = NSMenuItem(title: "", action: #selector(MainWindowController.performFileAction(_:)), keyEquivalent: "")
+        func offers(_ action: FileCommand) -> Bool {
+            let item = menuItem(#selector(MainWindowController.performFileAction(_:)))
             item.representedObject = action.rawValue
             return wc.validateMenuItem(item)
         }
@@ -404,15 +325,15 @@ enum TrashSmokeTests: SmokeSuite {
               !offers(.rename) && !offers(.duplicate) && !offers(.trash) && offers(.copy) && offers(.getInfo),
               "rename=\(offers(.rename)) duplicate=\(offers(.duplicate)) trash=\(offers(.trash))")
         check("\(mode): the command palette refuses Rename in the Trash",
-              !CommandPaletteRunner.contextualEnabled(ShortcutCatalog.renameID, in: wc))
+              !KeyCommand.rename.isEnabled(wc))
         check("\(mode): Copy, Quick Look, Get Info and Delete Immediately stay available",
               validates(#selector(BrowserViewController.copy(_:)))
               && validates(#selector(BrowserViewController.quickLook(_:)))
               && validates(#selector(BrowserViewController.deletePermanently(_:)))
-              && wc.validateMenuItem(NSMenuItem(title: "", action: #selector(MainWindowController.getInfo(_:)), keyEquivalent: "")))
+              && wc.validateMenuItem(menuItem(#selector(MainWindowController.getInfo(_:)))))
         check("\(mode): the view refuses to start an inline rename", !browser.fileView.allowsRenaming)
         check("\(mode): New Folder is refused in the Trash", browser.newFolder() == nil)
-        check("\(mode): a refused New Folder arms no inline edit", !browser.hasPendingRename && !browser.fileView.isRenaming)
+        check("\(mode): a refused New Folder arms no inline edit", !browser.newItemRenamer.isPending && !browser.fileView.isRenaming)
         browser.duplicate(nil)
         check("\(mode): the refused commands changed nothing on disk",
               Set(names(in: trash)) == ["a.txt", "b.txt", "c.txt", "stranger.txt"], "\(names(in: trash))")
@@ -434,52 +355,42 @@ enum TrashSmokeTests: SmokeSuite {
 
         // 5. Put Back, with undo and redo.
         check("\(mode): Put Back is enabled for a recorded item",
-              browser.putBackEnablement(for: [trash.appendingPathComponent("a.txt")]).enabled)
+              browser.putBackEnablement(for: [trashedA]).enabled)
         browser.putBackSelection(nil)
-        await waitUntil("\(mode) a.txt returns to its original folder") {
-            fm.fileExists(atPath: origin.appendingPathComponent("a.txt").path)
-        }
+        await waitUntil("\(mode) a.txt returns to its original folder") { exists(originalA) }
         check("\(mode): Put Back restored the item to its original path",
-              names(in: origin) == ["a.txt"] && !fm.fileExists(atPath: trash.appendingPathComponent("a.txt").path),
+              names(in: origin) == ["a.txt"] && !exists(trashedA),
               "\(names(in: origin)) / \(names(in: trash))")
-        check("\(mode): the journal entry is gone once the item is back",
-              TrashOrigins.shared.origin(ofTrashed: trash.appendingPathComponent("a.txt")) == nil)
+        check("\(mode): the journal entry is gone once the item is back", fixture.recordedOrigin(of: "a.txt") == nil)
 
-        guard let undo = wc.window?.undoManager else { check("\(mode): the window has an undo manager", false); return }
+        guard let undo = wc.window?.undoManager else { fail("\(mode): the window has an undo manager") }
         check("\(mode): undo names the operation Put Back", undo.canUndo && undo.undoActionName == "Put Back",
               undo.undoActionName)
         undo.undo()
-        await waitUntil("\(mode) undo returns a.txt to the trash") {
-            fm.fileExists(atPath: trash.appendingPathComponent("a.txt").path)
-        }
+        await waitUntil("\(mode) undo returns a.txt to the trash") { exists(trashedA) }
         check("\(mode): ⌘Z puts the item back in the Trash at the same path",
-              names(in: origin).isEmpty && fm.fileExists(atPath: trash.appendingPathComponent("a.txt").path))
-        check("\(mode): undo restores the journal entry",
-              TrashOrigins.shared.origin(ofTrashed: trash.appendingPathComponent("a.txt"))?.path
-              == origin.appendingPathComponent("a.txt").path)
+              names(in: origin).isEmpty && exists(trashedA))
+        check("\(mode): undo restores the journal entry", fixture.recordedOrigin(of: "a.txt") == originalA.path)
         check("\(mode): redo is available", undo.canRedo)
         undo.redo()
-        await waitUntil("\(mode) redo restores a.txt again") {
-            fm.fileExists(atPath: origin.appendingPathComponent("a.txt").path)
-        }
+        await waitUntil("\(mode) redo restores a.txt again") { exists(originalA) }
         check("\(mode): redo puts the item back again and drops the entry",
-              names(in: origin) == ["a.txt"]
-              && TrashOrigins.shared.origin(ofTrashed: trash.appendingPathComponent("a.txt")) == nil)
+              names(in: origin) == ["a.txt"] && fixture.recordedOrigin(of: "a.txt") == nil)
 
         // 6. The three reasons Put Back is disabled.
         await waitUntil("\(mode) the trash listing settles after the restore") { browser.model.items.count == 3 }
         browser.fileView.select(names: ["stranger.txt"])
         await waitUntil("\(mode) the stranger is selected") { browser.fileView.selectedItems.map(\.name) == ["stranger.txt"] }
-        let unknown = browser.putBackEnablement(for: [trash.appendingPathComponent("stranger.txt")])
+        let unknown = browser.putBackEnablement(for: [stranger])
         check("\(mode): an item Tursora never trashed has Put Back disabled with a reason",
               !unknown.enabled && unknown.tooltip?.contains("Only items Tursora moved to the Trash") == true,
               unknown.tooltip ?? "nil")
-        let taken = browser.putBackEnablement(for: [trash.appendingPathComponent("c.txt")])
+        let taken = browser.putBackEnablement(for: [trashedC])
         check("\(mode): a retaken name disables Put Back with its own reason",
               !taken.enabled && taken.tooltip?.contains("already in the folder it came from") == true,
               taken.tooltip ?? "nil")
-        try fm.removeItem(at: origin)
-        let orphan = browser.putBackEnablement(for: [trash.appendingPathComponent("b.txt")])
+        try FileManager.default.removeItem(at: origin)
+        let orphan = browser.putBackEnablement(for: [trashedB])
         check("\(mode): a vanished original folder disables Put Back with its own reason",
               !orphan.enabled && orphan.tooltip?.contains("no longer exists") == true, orphan.tooltip ?? "nil")
         let disabledRow = browser.buildContextMenu(for: browser.fileView.selectedItems)
@@ -487,12 +398,11 @@ enum TrashSmokeTests: SmokeSuite {
         check("\(mode): the contextual Put Back row is disabled and carries the reason",
               disabledRow?.isEnabled == false && disabledRow?.toolTip?.isEmpty == false,
               disabledRow?.toolTip ?? "nil")
-        browser.putBack([trash.appendingPathComponent("b.txt")])
-        check("\(mode): a refused Put Back moves nothing",
-              fm.fileExists(atPath: trash.appendingPathComponent("b.txt").path))
+        browser.putBack([trashedB])
+        check("\(mode): a refused Put Back moves nothing", exists(trashedB))
 
         // 7. Empty Trash — Cancel first, then confirm.
-        let menuRow = NSMenuItem(title: "", action: #selector(BrowserViewController.emptyTrash(_:)), keyEquivalent: "")
+        let menuRow = menuItem(#selector(BrowserViewController.emptyTrash(_:)))
         check("\(mode): File ▸ Empty Trash… is enabled and uses Finder's wording",
               browser.validateMenuItem(menuRow) && menuRow.title == "Empty Trash…", menuRow.title)
         BrowserViewController.emptyTrashConfirmation = { _ in false }
@@ -501,57 +411,61 @@ enum TrashSmokeTests: SmokeSuite {
               Set(names(in: trash)) == ["b.txt", "c.txt", "stranger.txt"], "\(names(in: trash))")
         BrowserViewController.emptyTrashConfirmation = { _ in true }
         await emptied(browser)
-        await waitUntil("\(mode) the trash empties") { names(in: trash).isEmpty }
         check("\(mode): Empty Trash removed every top-level item", names(in: trash).isEmpty, "\(names(in: trash))")
         check("\(mode): Empty Trash forgot every journal entry under it",
-              TrashOrigins.shared.origin(ofTrashed: trash.appendingPathComponent("b.txt")) == nil
-              && TrashOrigins.shared.origin(ofTrashed: trash.appendingPathComponent("c.txt")) == nil)
+              fixture.recordedOrigin(of: "b.txt") == nil && fixture.recordedOrigin(of: "c.txt") == nil)
         await waitUntil("\(mode) the emptied trash shows no rows") { browser.model.items.isEmpty }
         check("\(mode): the pane shows the empty Trash and dims Empty Trash…",
               browser.model.items.isEmpty && !browser.canEmptyTrash)
-        BrowserViewController.emptyTrashConfirmation = nil
 
         // Leaving the Trash restores the ordinary rules.
-        try fm.createDirectory(at: origin, withIntermediateDirectories: true)
-        browser.navigate(to: origin)
-        await listed(browser, at: origin)
-        await waitUntil("\(mode) the plain folder listing arrives") { !browser.isBrowsingTrash }
+        try fixture.folder("origin")
+        await navigate(browser, to: origin)
         check("\(mode): leaving the Trash restores New Folder, renaming and the plain status bar",
               browser.canModifyCurrentLocation && browser.fileView.allowsRenaming && !browser.isBrowsingTrash
               && !browser.statusBar.statusText.contains("Trash"), browser.statusBar.statusText)
+
+        // The view a pane had in the Trash may be away when it leaves, and the
+        // next one may never have been there.
+        await navigate(browser, to: trash)
+        for other in ViewMode.allCases {
+            browser.setViewMode(other)
+            check("\(mode): switching to \(other) in the Trash refuses renaming too", !browser.fileView.allowsRenaming)
+        }
+        browser.setViewMode(mode)
+        // What a search from there finds is in the Trash too.
+        browser.startSearch(SearchRequest(rootURL: trash, name: "a"))
+        browser.zoom(by: 1)
+        check("\(mode): zooming the results of a search in the Trash refuses renaming too",
+              browser.isSearching && !browser.fileView.allowsRenaming)
+        await navigate(browser, to: origin)
+        for other in ViewMode.allCases {
+            browser.setViewMode(other)
+            check("\(mode): switching to \(other) outside the Trash can rename", browser.fileView.allowsRenaming)
+        }
     }
 
     /// A right-click outside the selection leaves the selection alone in the
     /// list and the columns, so a command has to use the clicked item.
-    @MainActor private static func contextTargets(mode: ViewMode, in fixture: URL) async throws {
-        let fm = FileManager.default
-        let root = fixture.appendingPathComponent("context-\(mode)")
-        let trash = root.appendingPathComponent("Trash"), origin = root.appendingPathComponent("origin")
-        for url in [trash, origin] { try fm.createDirectory(at: url, withIntermediateDirectories: true) }
+    private static func contextTargets(mode: ViewMode) async throws {
+        let fixture = try TrashFixture("trash-context")
+        defer { fixture.remove() }
+        let origin = fixture.origin, trash = fixture.trash
         let files = ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt", "f.txt"]
-        for name in files { try Data(name.utf8).write(to: origin.appendingPathComponent(name)) }
-        try fm.createDirectory(at: origin.appendingPathComponent("folder"), withIntermediateDirectories: true)
-        for name in ["A.txt", "B.txt", "C.txt"] { try Data(name.utf8).write(to: trash.appendingPathComponent(name)) }
-        TrashLocation.userTrashOverride = trash
-        defer { TrashLocation.userTrashOverride = nil; BrowserViewController.deleteConfirmation = nil }
-        let store = DirectoryViewPropertiesStore(fileURL: root.appendingPathComponent("views.json"))
-        let wc = MainWindowController(provider: LocalFileProvider(), places: PlacesModel(), initialURL: origin,
-                                      viewPropertiesStore: store)
-        defer { wc.close(); try? store.flush() }
-        wc.window?.setContentSize(NSSize(width: 1000, height: 640))
-        wc.window?.makeKeyAndOrderFront(nil)
-        let browser = wc.browser
-        await listed(browser, at: origin)
-        await waitUntil("\(mode) the files to trash are listed") { browser.model.items.count == files.count + 1 }
+        for name in files { try fixture.file("origin/\(name)") }
+        try fixture.folder("origin/folder")
+        for name in ["A.txt", "B.txt", "C.txt"] { try fixture.file("Trash/\(name)") }
+        let browser = fixture.workspace.openWindow(at: origin, key: true).browser
+        await listed(browser, at: origin, names: Set(files + ["folder"]))
         browser.setViewMode(mode)
 
         /// Builds the menu for `names` and performs one of its rows.
         func perform(_ title: String, on names: [String]) {
             let menu = browser.buildContextMenu(for: browser.model.items.filter { names.contains($0.name) })
             guard let row = menu.items.first(where: { $0.title == title }), let action = row.action else {
-                check("\(mode): the context menu has \(title)", false, menu.items.map(\.title).joined(separator: ",")); return
+                fail("\(mode): the context menu has \(title)", menu.items.map(\.title).joined(separator: ","))
             }
-            check("\(mode): \(title) is enabled for \(names.joined(separator: ", "))", browser.validateMenuItem(row))
+            check("\(mode): \(title) is enabled for \(names.joined(separator: ", "))", row.isEnabled)
             NSApp.sendAction(action, to: row.target, from: row)
         }
         func selection() -> [String] { browser.fileView.selectedItems.map(\.name).sorted() }
@@ -571,8 +485,7 @@ enum TrashSmokeTests: SmokeSuite {
             !names(in: origin).contains("folder") && browser.model.items.count == files.count - 1 && selection() == [next].compactMap { $0 }
         }
 
-        browser.navigate(to: trash)
-        await waitUntil("\(mode) the trash is listed") { Set(browser.model.items.map(\.name)) == ["A.txt", "B.txt", "C.txt", "d.txt", "folder"] }
+        await navigate(browser, to: trash, names: ["A.txt", "B.txt", "C.txt", "d.txt", "folder"])
         var asked: [[String]] = []
         BrowserViewController.deleteConfirmation = { asked.append($0.map(\.lastPathComponent).sorted()); return false }
         browser.fileView.select(names: ["A.txt"])
@@ -592,41 +505,24 @@ enum TrashSmokeTests: SmokeSuite {
     }
 
     /// Dropping on the Trash is Move to Trash, whichever view it lands on.
-    @MainActor private static func dropsOnTrash(in fixture: URL) async throws {
-        let fm = FileManager.default
-        let root = fixture.appendingPathComponent("drops")
-        let trash = root.appendingPathComponent("Trash"), origin = root.appendingPathComponent("origin")
-        let inner = trash.appendingPathComponent("inner")
-        for url in [origin, inner] { try fm.createDirectory(at: url, withIntermediateDirectories: true) }
-        func file(_ name: String) throws -> URL {
-            let url = origin.appendingPathComponent(name)
-            try Data(name.utf8).write(to: url)
-            return url
-        }
-        TrashLocation.userTrashOverride = trash
-        defer { TrashLocation.userTrashOverride = nil }
-        let store = DirectoryViewPropertiesStore(fileURL: root.appendingPathComponent("views.json"))
-        let wc = MainWindowController(provider: LocalFileProvider(), places: PlacesModel(), initialURL: origin,
-                                      viewPropertiesStore: store)
-        defer { wc.close(); try? store.flush() }
-        wc.window?.setContentSize(NSSize(width: 1000, height: 640))
-        wc.window?.makeKeyAndOrderFront(nil)
-        await listed(wc.browser, at: origin)
-        guard let undo = wc.window?.undoManager else { check("the drop window has an undo manager", false); return }
-        func originPath(_ name: String) -> String? {
-            TrashOrigins.shared.origin(ofTrashed: trash.appendingPathComponent(name))?.path
-        }
+    private static func dropsOnTrash() async throws {
+        let fixture = try TrashFixture("trash-drops")
+        defer { fixture.remove() }
+        let trash = fixture.trash, leaf = try fixture.file("Trash/inner/leaf.txt")
+        let wc = fixture.workspace.openWindow(at: fixture.origin, key: true)
+        await listed(wc.browser, at: fixture.origin)
+        guard let undo = wc.window?.undoManager else { fail("the drop window has an undo manager") }
 
-        let first = try file("first.txt")
-        wc.sidebar.onDropFiles?([first], trash, .move)
+        let first = try fixture.file("origin/first.txt")
+        wc.sidebar.actions.dropFiles([first], trash, .move)
         await expectEventually("a file dropped on the sidebar's Trash can be put back", timeout: 5,
-                               detail: { "\(names(in: trash)), origin \(originPath("first.txt") ?? "nil")" }) {
-            !fm.fileExists(atPath: first.path) && originPath("first.txt") == first.path
+                               detail: { "\(names(in: trash)), origin \(fixture.recordedOrigin(of: "first.txt") ?? "nil")" }) {
+            !exists(first) && fixture.recordedOrigin(of: "first.txt") == first.path
         }
         check("the drop is one Move to Trash", undo.undoActionName == "Move to Trash", undo.undoActionName)
         undo.undo()
         await expectEventually("undoing the drop restores the file and drops its entry", timeout: 5) {
-            fm.fileExists(atPath: first.path) && originPath("first.txt") == nil
+            exists(first) && fixture.recordedOrigin(of: "first.txt") == nil
         }
 
         // A pane that shows the Trash takes the drop too, in every view.
@@ -634,10 +530,10 @@ enum TrashSmokeTests: SmokeSuite {
         await listed(pane, at: trash)
         for mode in ViewMode.allCases {
             pane.setViewMode(mode)
-            let dropped = try file("dropped-\(mode).txt")
+            let dropped = try fixture.file("origin/dropped-\(mode).txt")
             pane.fileView.onDropFiles?([dropped], trash, .move)
             await expectEventually("\(mode): a drop into the listed Trash can be put back", timeout: 5) {
-                pane.model.items.contains { $0.name == dropped.lastPathComponent } && originPath(dropped.lastPathComponent) == dropped.path
+                pane.model.items.contains { $0.name == dropped.lastPathComponent } && fixture.recordedOrigin(of: dropped.lastPathComponent) == dropped.path
             }
             check("\(mode): Put Back is offered for the dropped file",
                   pane.putBackEnablement(for: [trash.appendingPathComponent(dropped.lastPathComponent)]).enabled)
@@ -645,55 +541,44 @@ enum TrashSmokeTests: SmokeSuite {
 
         // Moving out of a folder inside the Trash is not trashing, and ⌥ still
         // copies: a source may offer its file for copying only.
-        let leaf = inner.appendingPathComponent("leaf.txt")
-        try Data("leaf".utf8).write(to: leaf)
         pane.dropFiles([leaf], to: trash, op: .move)
-        await waitUntil("an item inside the Trash moves to its top") { fm.fileExists(atPath: trash.appendingPathComponent("leaf.txt").path) }
-        check("moving within the Trash records no origin", originPath("leaf.txt") == nil)
-        let copied = try file("copied.txt")
-        wc.sidebar.onDropFiles?([copied], trash, .copy)
-        await waitUntil("a copy reaches the Trash") { fm.fileExists(atPath: trash.appendingPathComponent("copied.txt").path) }
-        check("a copy dropped on the Trash leaves the original", fm.fileExists(atPath: copied.path) && originPath("copied.txt") == nil)
+        await waitUntil("an item inside the Trash moves to its top") { exists(trash.appendingPathComponent("leaf.txt")) }
+        check("moving within the Trash records no origin", fixture.recordedOrigin(of: "leaf.txt") == nil)
+        let copied = try fixture.file("origin/copied.txt")
+        wc.sidebar.actions.dropFiles([copied], trash, .copy)
+        await waitUntil("a copy reaches the Trash") { exists(trash.appendingPathComponent("copied.txt")) }
+        check("a copy dropped on the Trash leaves the original", exists(copied) && fixture.recordedOrigin(of: "copied.txt") == nil)
 
         // A name the Trash already holds needs no question, as with ⌘⌫.
-        try Data("already trashed".utf8).write(to: trash.appendingPathComponent("same.txt"))
-        let same = try file("same.txt")
-        wc.sidebar.onDropFiles?([same], trash, .move)
+        let taken = try fixture.file("Trash/same.txt", "already trashed")
+        let same = try fixture.file("origin/same.txt")
+        wc.sidebar.actions.dropFiles([same], trash, .move)
         await expectEventually("a taken name gets a free one in the Trash", timeout: 5, detail: { "\(names(in: trash))" }) {
-            !fm.fileExists(atPath: same.path) && originPath("same 2.txt") == same.path
+            !exists(same) && fixture.recordedOrigin(of: "same 2.txt") == same.path
         }
-        check("the item already in the Trash is untouched",
-              (try? String(contentsOf: trash.appendingPathComponent("same.txt"), encoding: .utf8)) == "already trashed")
+        check("the item already in the Trash is untouched", text(taken) == "already trashed")
     }
 
     /// An item Empty Trash could not erase is still in the Trash, and still
     /// has somewhere to go back to.
-    @MainActor private static func emptyTrashSurvivors(in fixture: URL) async throws {
-        let fm = FileManager.default
-        let root = fixture.appendingPathComponent("survivors")
-        let trash = root.appendingPathComponent("Trash"), origin = root.appendingPathComponent("origin")
-        for url in [trash, origin] { try fm.createDirectory(at: url, withIntermediateDirectories: true) }
-        for name in ["gone.txt", "locked.txt"] { try Data(name.utf8).write(to: origin.appendingPathComponent(name)) }
-        TrashLocation.userTrashOverride = trash
-        defer { TrashLocation.userTrashOverride = nil; BrowserViewController.emptyTrashConfirmation = nil }
-        let store = DirectoryViewPropertiesStore(fileURL: root.appendingPathComponent("views.json"))
-        let wc = MainWindowController(provider: LocalFileProvider(), places: PlacesModel(), initialURL: origin,
-                                      viewPropertiesStore: store)
-        defer { wc.close(); try? store.flush() }
+    private static func emptyTrashSurvivors() async throws {
+        let fixture = try TrashFixture("trash-survivors")
+        defer { fixture.remove() }
+        let trash = fixture.trash, locked = trash.appendingPathComponent("locked.txt")
+        let files = [try fixture.file("origin/gone.txt"), try fixture.file("origin/locked.txt")]
+        let wc = fixture.workspace.openWindow(at: fixture.origin)
         let browser = wc.browser
-        await listed(browser, at: origin)
-        browser.trash(["gone.txt", "locked.txt"].map { origin.appendingPathComponent($0) })
-        let gone = trash.appendingPathComponent("gone.txt"), locked = trash.appendingPathComponent("locked.txt")
+        await listed(browser, at: fixture.origin)
+        browser.trash(files)
         check("both files reach the Trash with an origin",
-              TrashOrigins.shared.origin(ofTrashed: gone) != nil && TrashOrigins.shared.origin(ofTrashed: locked) != nil)
+              fixture.recordedOrigin(of: "gone.txt") != nil && fixture.recordedOrigin(of: "locked.txt") != nil)
         BrowserViewController.emptyTrashConfirmation = { _ in true }
-        try fm.setAttributes([.immutable: true], ofItemAtPath: locked.path)
+        try FileManager.default.setAttributes([.immutable: true], ofItemAtPath: locked.path)
         await emptied(browser)
-        try fm.setAttributes([.immutable: false], ofItemAtPath: locked.path)
+        try FileManager.default.setAttributes([.immutable: false], ofItemAtPath: locked.path)
         check("Empty Trash leaves only the locked item", names(in: trash) == ["locked.txt"], "\(names(in: trash))")
-        check("an item Empty Trash could not erase keeps its origin",
-              TrashOrigins.shared.origin(ofTrashed: locked)?.path == origin.appendingPathComponent("locked.txt").path)
-        check("an erased item's origin is forgotten", TrashOrigins.shared.origin(ofTrashed: gone) == nil)
+        check("an item Empty Trash could not erase keeps its origin", fixture.recordedOrigin(of: "locked.txt") == files[1].path)
+        check("an erased item's origin is forgotten", fixture.recordedOrigin(of: "gone.txt") == nil)
 
         // The pane that asked may be closed before the erasing ends.
         var announced = false, finished = false
@@ -712,37 +597,29 @@ enum TrashSmokeTests: SmokeSuite {
 
     /// Undo belongs to the window, so a Put Back made in a closed tab can be
     /// undone and then redone.
-    @MainActor private static func closedTabPutBack(in fixture: URL) async throws {
-        let fm = FileManager.default
-        let root = fixture.appendingPathComponent("closed-tab")
-        let trash = root.appendingPathComponent("Trash"), origin = root.appendingPathComponent("origin")
-        for url in [trash, origin] { try fm.createDirectory(at: url, withIntermediateDirectories: true) }
-        let file = origin.appendingPathComponent("a.txt"), trashed = trash.appendingPathComponent("a.txt")
-        try Data("a".utf8).write(to: file)
-        TrashLocation.userTrashOverride = trash
-        defer { TrashLocation.userTrashOverride = nil }
-        let store = DirectoryViewPropertiesStore(fileURL: root.appendingPathComponent("views.json"))
-        let wc = MainWindowController(provider: LocalFileProvider(), places: PlacesModel(), initialURL: origin,
-                                      viewPropertiesStore: store)
-        defer { wc.close(); try? store.flush() }
-        await listed(wc.browser, at: origin)
+    private static func closedTabPutBack() async throws {
+        let fixture = try TrashFixture("trash-closed-tab")
+        defer { fixture.remove() }
+        let trash = fixture.trash, trashed = trash.appendingPathComponent("a.txt")
+        let file = try fixture.file("origin/a.txt")
+        let wc = fixture.workspace.openWindow(at: fixture.origin)
+        await listed(wc.browser, at: fixture.origin)
         wc.browser.trash([file])
         let tab = wc.tabs.newTab(at: trash)
         await listed(tab, at: trash)
-        guard let undo = wc.window?.undoManager else { check("the closed-tab window has an undo manager", false); return }
+        guard let undo = wc.window?.undoManager else { fail("the closed-tab window has an undo manager") }
         tab.putBack([trashed])
-        check("the tab puts the item back", fm.fileExists(atPath: file.path) && undo.undoActionName == "Put Back")
+        check("the tab puts the item back", exists(file) && undo.undoActionName == "Put Back")
         check("its tab closes", wc.tabs.closeCurrentTab() && tab.view.window == nil)
         undo.undo()
-        check("Undo works after the tab closed", fm.fileExists(atPath: trashed.path) && !fm.fileExists(atPath: file.path))
+        check("Undo works after the tab closed", exists(trashed) && !exists(file))
         check("Undo leaves a Redo after the tab closed", undo.canRedo && undo.redoActionName == "Put Back", undo.redoActionName)
         undo.redo()
-        check("Redo works after the tab closed", fm.fileExists(atPath: file.path)
-              && TrashOrigins.shared.origin(ofTrashed: trashed) == nil)
+        check("Redo works after the tab closed", exists(file) && fixture.recordedOrigin(of: "a.txt") == nil)
     }
 
     /// Runs Empty Trash and waits for its background pass to report back.
-    @MainActor private static func emptied(_ browser: BrowserViewController) async {
+    private static func emptied(_ browser: BrowserViewController) async {
         await withCheckedContinuation { continuation in
             browser.emptyTrash { continuation.resume() }
         }
@@ -750,26 +627,18 @@ enum TrashSmokeTests: SmokeSuite {
 
     // MARK: - A Trash that cannot be listed
 
-    @MainActor private static func accessBanner(in fixture: URL) async throws {
+    private static func accessBanner() async throws {
         let fm = FileManager.default
-        let root = fixture.appendingPathComponent("denied")
-        let trash = root.appendingPathComponent("Trash")
-        try fm.createDirectory(at: trash, withIntermediateDirectories: true)
-        try Data("hidden".utf8).write(to: trash.appendingPathComponent("secret.txt"))
-        TrashLocation.userTrashOverride = trash
+        let fixture = try TrashFixture("trash-denied")
+        let trash = fixture.trash
         defer {
             try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: trash.path)
-            TrashLocation.userTrashOverride = nil
+            fixture.remove()
         }
-
-        let store = DirectoryViewPropertiesStore(fileURL: root.appendingPathComponent("views.json"))
-        let wc = MainWindowController(provider: LocalFileProvider(), places: PlacesModel(), initialURL: root,
-                                      viewPropertiesStore: store)
-        defer { wc.close(); try? store.flush() }
-        wc.window?.setContentSize(NSSize(width: 900, height: 600))
-        wc.window?.makeKeyAndOrderFront(nil)
+        try fixture.file("Trash/secret.txt")
+        let wc = fixture.workspace.openWindow(at: fixture.root, key: true)
         let browser = wc.browser
-        await listed(browser, at: root)
+        await listed(browser, at: fixture.root)
 
         try fm.setAttributes([.posixPermissions: 0o000], ofItemAtPath: trash.path)
         guard (try? fm.contentsOfDirectory(atPath: trash.path)) == nil else {
@@ -780,9 +649,9 @@ enum TrashSmokeTests: SmokeSuite {
         check("an unreadable trash is refused to this process", true)
 
         browser.goTrash()
-        await waitUntil("the refused listing reports back") { browser.locationNotice != nil }
-        guard let notice = browser.locationNotice else {
-            check("a refused Trash listing shows the banner", false); return
+        await waitUntil("the refused listing reports back") { browser.notices.location != nil }
+        guard let notice = browser.notices.location else {
+            fail("a refused Trash listing shows the banner")
         }
         check("a refused Trash listing shows the banner instead of a modal", true)
         check("the banner names the folder and offers both recoveries",
@@ -803,22 +672,7 @@ enum TrashSmokeTests: SmokeSuite {
         browser.retryListing(nil)
         await waitUntil("the retried listing recovers") { browser.model.items.count == 1 }
         check("Try Again lists the Trash once the permission is back",
-              browser.model.items.map(\.name) == ["secret.txt"] && browser.locationNotice == nil,
+              browser.model.items.map(\.name) == ["secret.txt"] && browser.notices.location == nil,
               "\(browser.model.items.map(\.name))")
-    }
-
-    // MARK: - Helpers
-
-    private static func names(in directory: URL) -> [String] {
-        ((try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? [])
-            .filter { $0 != ".DS_Store" }.sorted()
-    }
-
-    @MainActor private static func listed(_ pane: BrowserViewController, at url: URL) async {
-        await waitUntil("directory listing", detail: { "\(pane.currentURL?.path ?? "nil") vs \(url.path)" }) {
-            pane.currentURL?.standardizedFileURL == url.standardizedFileURL
-                && pane.model.url?.standardizedFileURL == url.standardizedFileURL
-                && pane.model.generation > 0 && !pane.isPreparingArchive && !pane.model.isSearchResults
-        }
     }
 }

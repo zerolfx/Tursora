@@ -3,11 +3,12 @@ import AppKit
 /// Intercepts recording before menu dispatch, so pressing an existing command
 /// reports a conflict instead of executing it (especially Quit or Close).
 final class ShortcutRecorderButton: NSButton {
-    var shortcut = AppPreferences.Shortcut.defaultFilter {
+    var shortcut: Shortcut? {
         didSet { if !isRecording { title = idleTitle } }
     }
-    private var idleTitle: String { shortcut.keyEquivalent.isEmpty ? "Record Shortcut…" : shortcut.displayString }
-    var onChange: ((AppPreferences.Shortcut) -> String?)?
+    private var idleTitle: String { shortcut?.displayString ?? "Record Shortcut…" }
+    /// Saves a recorded shortcut. False keeps recording: it was refused.
+    var onRecord: ((Shortcut) -> Bool)?
     private(set) var isRecording = false
     private var keyMonitor: Any?
 
@@ -44,20 +45,18 @@ final class ShortcutRecorderButton: NSButton {
 
     @discardableResult
     func record(keyEquivalent: String, modifierFlags: NSEvent.ModifierFlags) -> Bool {
-        let value = AppPreferences.Shortcut(keyEquivalent: keyEquivalent, modifierFlags: modifierFlags)
-        if let onChange {
-            guard onChange(value) == nil else { return false }
-        } else if value.validationError() != nil { return false }
+        let value = Shortcut(keyEquivalent: keyEquivalent, modifierFlags: modifierFlags)
+        guard onRecord?(value) == true else { return false }
         shortcut = value
         stopRecording()
         return true
     }
 
     private func capture(_ event: NSEvent) {
-        if event.keyCode == 53 && event.modifierFlags.intersection(AppPreferences.Shortcut.supportedModifiers).isEmpty { stopRecording(); return }
+        if event.keyCode == 53 && event.modifierFlags.intersection(Shortcut.supportedModifiers).isEmpty { stopRecording(); return }
         // The keyboard layout, rather than a US-keyboard table, determines the
         // unmodified character. Modifiers are persisted separately for NSMenu.
-        let shortcut = AppPreferences.Shortcut.from(event)
+        let shortcut = Shortcut.from(event)
         _ = record(keyEquivalent: shortcut.keyEquivalent, modifierFlags: shortcut.modifierFlags)
     }
 

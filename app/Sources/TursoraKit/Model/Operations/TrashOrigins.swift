@@ -68,15 +68,12 @@ final class TrashOrigins {
     /// short-lived affordance and the file must not grow without bound.
     static let entryLimit = 5000
 
-    static let didChange = Notification.Name("Tursora.trashOriginsChanged")
-
     static let shared = TrashOrigins(fileURL: AppStorageLocation.file(
         "TrashOrigins.json", overriddenBy: "TURSORA_UI_TEST_TRASH_ORIGINS_FILE"))
 
     let fileURL: URL
     private let queue = DispatchQueue(label: "com.tursora.trash-origins", qos: .utility)
     private var storedEntries: [String: Entry] = [:]
-    private var writeError: Error?
 
     init(fileURL: URL) {
         self.fileURL = fileURL
@@ -88,23 +85,21 @@ final class TrashOrigins {
         for entry in document.entries { storedEntries[entry.trashedPath] = entry }
     }
 
-    var lastWriteError: Error? { queue.sync { writeError } }
-
     /// Every entry, newest first.
     var entries: [Entry] { queue.sync { storedEntries.values.sorted { $0.date > $1.date } } }
-    var count: Int { queue.sync { storedEntries.count } }
 
     // MARK: - Recording
 
     /// Records what `FileOperations.trash` returned. Re-trashing to the same
     /// path replaces the older entry.
-    func record(_ pairs: [(original: URL, trashed: URL)], date: Date = Date()) {
+    func record(_ pairs: [FileChange.TrashedItem]) {
         guard !pairs.isEmpty else { return }
+        let date = Date()
         mutate { entries in
             for pair in pairs {
-                let key = TrashLocation.itemPath(pair.trashed)
+                let key = TrashLocation.canonicalItemPath(pair.trashed)
                 entries[key] = Entry(trashedPath: key,
-                                     originalPath: TrashLocation.itemPath(pair.original),
+                                     originalPath: TrashLocation.canonicalItemPath(pair.original),
                                      date: date)
             }
             if entries.count > Self.entryLimit {
@@ -116,7 +111,7 @@ final class TrashOrigins {
 
     /// Where a trashed item came from, or nil when Tursora never trashed it.
     func origin(ofTrashed url: URL) -> URL? {
-        let key = TrashLocation.itemPath(url)
+        let key = TrashLocation.canonicalItemPath(url)
         guard let entry = queue.sync(execute: { storedEntries[key] }) else { return nil }
         return URL(fileURLWithPath: entry.originalPath)
     }
@@ -124,21 +119,18 @@ final class TrashOrigins {
     /// Drops the entries for items that were restored or erased.
     func forget(_ urls: [URL]) {
         guard !urls.isEmpty else { return }
-        let keys = urls.map(TrashLocation.itemPath)
+        let keys = urls.map(TrashLocation.canonicalItemPath)
         mutate { entries in for key in keys { entries.removeValue(forKey: key) } }
     }
 
     /// Drops entries below `root` whose trashed item is gone — emptied here or
-    /// from Finder, restored by a drag, or erased by another tool. Returns how many
-    /// entries went, so a caller can skip the notification when nothing moved.
-    @discardableResult
-    func pruneMissing(under root: URL, exists: (URL) -> Bool = { FileOperations.itemExists($0) }) -> Int {
-        let prefix = TrashLocation.canonicalPath(root) + "/"
-        let candidates = queue.sync { storedEntries.keys.filter { $0.hasPrefix(prefix) } }
-        let gone = candidates.filter { !exists(URL(fileURLWithPath: $0)) }
-        guard !gone.isEmpty else { return 0 }
+    /// from Finder, restored by a drag, or erased by another tool.
+    func pruneMissing(under root: URL) {
+        let rootPath = TrashLocation.canonicalPath(root)
+        let candidates = queue.sync { storedEntries.keys.filter { $0.isPath(inside: rootPath) } }
+        let gone = candidates.filter { !FileOperations.itemExists(URL(fileURLWithPath: $0)) }
+        guard !gone.isEmpty else { return }
         mutate { entries in for key in gone { entries.removeValue(forKey: key) } }
-        return gone.count
     }
 
     /// The Put Back verdict for one trashed item, read through FileManager
@@ -155,27 +147,21 @@ final class TrashOrigins {
 
     // MARK: - Private
 
+    /// A file that cannot be written costs no more than Put Back after a relaunch.
     private func mutate(_ body: (inout [String: Entry]) -> Void) {
         queue.sync {
             body(&storedEntries)
-            write()
+            try? write()
         }
-        NotificationCenter.default.post(name: Self.didChange, object: self)
     }
 
     /// Called on `queue`.
-    private func write() {
-        do {
-            let document = Document(entries: storedEntries.values.sorted { $0.trashedPath < $1.trashedPath })
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-            let data = try encoder.encode(document)
-            try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(),
-                                                    withIntermediateDirectories: true)
-            try data.write(to: fileURL, options: .atomic)
-            writeError = nil
-        } catch {
-            writeError = error
-        }
+    private func write() throws {
+        let document = Document(entries: storedEntries.values.sorted { $0.trashedPath < $1.trashedPath })
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let data = try encoder.encode(document)
+        try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try data.write(to: fileURL, options: .atomic)
     }
 }

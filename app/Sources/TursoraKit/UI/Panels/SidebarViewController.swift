@@ -1,7 +1,7 @@
 import AppKit
 
 /// Quick-navigation sidebar: a source-list NSOutlineView over PlacesModel.
-final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NSOutlineViewDelegate, NSMenuDelegate, NSSplitViewDelegate {
+final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NSOutlineViewDelegate, NSSplitViewDelegate {
 
     let places: PlacesModel
     let outlineView = SidebarOutlineView()
@@ -9,21 +9,17 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
     private let panelsSplit = NSSplitView()
     private(set) var foldersPanel: FoldersPanelController?
     private(set) var foldersVisible = false
-    var foldersFraction: Double = 0.45
+    var foldersFraction = AdjustableSize.foldersFraction.standard
     var onFoldersChanged: (() -> Void)?
     private var foldersLocation: URL?
     private var isArrangingPanels = false
 
-    var onSelectPlace: ((URL) -> Void)?
+    /// What a place or a tree folder does when it is picked.
+    var actions = LocationActions() { didSet { foldersPanel?.actions = actions } }
     /// A file or app favourite was clicked: open it rather than browse.
     var onOpenFile: ((URL) -> Void)?
-    var onOpenInNewTab: ((URL) -> Void)?
-    var onOpenInOtherPane: ((URL) -> Void)?
-    /// Files dropped onto a place: (urls, destination folder, .move or .copy).
-    var onDropFiles: (([URL], URL, NSDragOperation) -> Void)?
-    /// A place a drag hovered long enough to spring open (see UI/SpringLoading.swift).
+    /// A place a drag hovered long enough to spring open.
     var onSpringLoad: ((URL) -> Void)?
-    private let contextMenu = NSMenu()
     private static let placeType = NSPasteboard.PasteboardType("com.tursora.place")
     private static let dndDebug = ProcessInfo.processInfo.environment["TURSORA_DND_DEBUG"] != nil
 
@@ -68,10 +64,7 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
         required init?(coder: NSCoder) { fatalError() }
     }
 
-    /// The location of the place on `row`, for collaborators outside this file
-    /// (spring loading); nil for section headers and empty rows.
-    func placeURL(atRow row: Int) -> URL? { place(atRow: row)?.url }
-
+    /// The place on `row`; nil for section headers and empty rows.
     func place(atRow row: Int) -> PlacesModel.Place? {
         guard row >= 0, row < outlineView.numberOfRows else { return nil }
         return (outlineView.item(atRow: row) as? PlaceNode)?.place
@@ -95,6 +88,7 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
 
     private var nodes: [SectionNode] = []
     private var isSyncingSelection = false
+    private var placesObserver: NotificationToken?
     private static let headerID = NSUserInterfaceItemIdentifier("header")
     private static let placeID = NSUserInterfaceItemIdentifier("place")
 
@@ -103,13 +97,10 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
         self.folderProvider = provider
         super.init(nibName: nil, bundle: nil)
         rebuildNodes()
-        NotificationCenter.default.addObserver(self, selector: #selector(placesChanged),
-                                               name: PlacesModel.didChange, object: places)
+        placesObserver = NotificationCenter.default.observe(PlacesModel.didChange, object: places) { [weak self] _ in self?.placesChanged() }
     }
 
-    deinit { NotificationCenter.default.removeObserver(self) }
-
-    @objc private func placesChanged() {
+    private func placesChanged() {
         let selected = (outlineView.item(atRow: outlineView.selectedRow) as? PlaceNode)?.place.url
         rebuildNodes()
         outlineView.reloadData()
@@ -123,36 +114,20 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
     }
 
     override func loadView() {
-        let background = NSVisualEffectView()
-        background.material = .sidebar
-        background.blendingMode = .behindWindow
-        view = background
-        let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("main"))
-        outlineView.addTableColumn(column)
-        outlineView.outlineTableColumn = column
-        outlineView.headerView = nil
-        outlineView.style = .sourceList
+        view = SidebarOutlineView.background()
         outlineView.floatsGroupRows = false
-        outlineView.rowSizeStyle = .default
         outlineView.dataSource = self
         outlineView.delegate = self
         outlineView.target = self
         outlineView.action = #selector(placeClicked(_:))
-        contextMenu.delegate = self
-        outlineView.menu = contextMenu
         outlineView.contextMenuForRow = { [weak self] row in self?.contextMenu(forRow: row) }
-        outlineView.registerForDraggedTypes([.fileURL, ArchiveEntryPromiseProvider.internalType, Self.placeType])
+        outlineView.registerForDraggedTypes(FileDrop.types + [Self.placeType])
         outlineView.setDraggingSourceOperationMask(.move, forLocal: true)
 
-        let scroll = NSScrollView()
-        scroll.documentView = outlineView
-        scroll.hasVerticalScroller = true
-        scroll.autohidesScrollers = true
-        scroll.drawsBackground = false
         panelsSplit.isVertical = false
         panelsSplit.dividerStyle = .thin
         panelsSplit.delegate = self
-        panelsSplit.addArrangedSubview(scroll)
+        panelsSplit.addArrangedSubview(NSScrollView.transparent(outlineView))
         view.pinToEdges(panelsSplit)
     }
 
@@ -163,9 +138,8 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
 
     /// Row of the first visible place with this URL, or -1. Also used by the smoke test.
     func row(for url: URL) -> Int {
-        let target = url.standardizedFileURL
         for section in nodes {
-            for node in section.children where node.place.url.standardizedFileURL == target {
+            for node in section.children where node.place.url.isSameItem(as: url) {
                 let row = outlineView.row(forItem: node)
                 if row >= 0 { return row }
             }
@@ -198,10 +172,7 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
         if visible {
             if foldersPanel == nil {
                 let panel = FoldersPanelController(provider: folderProvider)
-                panel.onOpen = { [weak self] url in self?.onSelectPlace?(url) }
-                panel.onOpenInNewTab = { [weak self] url in self?.onOpenInNewTab?(url) }
-                panel.onOpenInOtherPane = { [weak self] url in self?.onOpenInOtherPane?(url) }
-                panel.onDropFiles = { [weak self] urls, destination, operation in self?.onDropFiles?(urls, destination, operation) }
+                panel.actions = actions
                 panel.onClose = { [weak self] in self?.setFoldersPanelVisible(false); self?.onFoldersChanged?() }
                 panel.onOptionsChanged = { [weak self] in self?.onFoldersChanged?() }
                 addChild(panel)
@@ -230,69 +201,37 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
     func splitView(_ splitView: NSSplitView, constrainMaxCoordinate proposedMaximumPosition: CGFloat, ofSubviewAt dividerIndex: Int) -> CGFloat { max(100, splitView.bounds.height - 140) }
     func splitViewDidResizeSubviews(_ notification: Notification) {
         guard foldersVisible, !isArrangingPanels, let panel = foldersPanel, panelsSplit.bounds.height > 0 else { return }
-        let fraction = min(0.8, max(0.2, panel.view.frame.height / panelsSplit.bounds.height))
+        let fraction = AdjustableSize.foldersFraction.clamped(panel.view.frame.height / panelsSplit.bounds.height)
         if abs(foldersFraction - fraction) > 0.005 { foldersFraction = fraction; onFoldersChanged?() }
     }
 
     // MARK: - Context menu
 
-    private var contextPlace: PlacesModel.Place?
-
     private func contextMenu(forRow row: Int) -> NSMenu? {
-        contextPlace = row >= 0 ? (outlineView.item(atRow: row) as? PlaceNode)?.place : nil
-        menuNeedsUpdate(contextMenu)
-        return contextMenu.items.isEmpty ? nil : contextMenu
-    }
-
-    func menuNeedsUpdate(_ menu: NSMenu) {
-        menu.removeAllItems()
-        guard let place = contextPlace else { return }
-        func add(_ title: String, _ action: Selector) {
-            let mi = NSMenuItem(title: title, action: action, keyEquivalent: "")
-            mi.target = self
-            // clickedRow is transient during menu tracking and model reloads.
-            // Every action keeps the place that was actually right-clicked.
-            mi.representedObject = place
-            menu.addItem(mi)
-        }
-        add("Open", #selector(ctxOpen(_:)))
-        if !place.opensAsFile {
-            add("Open in New Tab", #selector(ctxOpenInNewTab(_:)))
-            add("Open in Other Pane", #selector(ctxOpenInOtherPane(_:)))
+        guard let place = place(atRow: row) else { return nil }
+        let menu = NSMenu()
+        if place.opensAsFile {
+            menu.addRow("Open") { [weak self] in self?.onOpenFile?(place.url) }
+        } else {
+            actions.addRows(to: menu, for: place.url)
         }
         if place.isRemovable {
             menu.addItem(.separator())
-            add("Remove from Favourites", #selector(ctxRemove(_:)))
-            add("Reset Favourites", #selector(ctxResetFavourites(_:)))
+            menu.addRow("Remove from Favourites") { [places] in places.removeFavourite(place.url) }
+            menu.addRow("Reset Favourites") { [places] in
+                if places.isFavourite(place.url) { places.resetFavourites() }
+            }
         }
         if places.isEjectable(place.url) {
             menu.addItem(.separator())
-            add("Eject “\(place.name)”", #selector(ctxEject(_:)))
+            menu.addRow("Eject “\(place.name)”") { [weak self] in self?.eject(place.url) }
         }
+        return menu
     }
 
-    @objc private func ctxOpen(_ sender: NSMenuItem) {
-        guard let place = sender.representedObject as? PlacesModel.Place else { return }
-        if place.opensAsFile { onOpenFile?(place.url) } else { onSelectPlace?(place.url) }
-    }
-    @objc private func ctxOpenInNewTab(_ sender: NSMenuItem) {
-        if let place = sender.representedObject as? PlacesModel.Place { onOpenInNewTab?(place.url) }
-    }
-    @objc private func ctxOpenInOtherPane(_ sender: NSMenuItem) {
-        if let place = sender.representedObject as? PlacesModel.Place { onOpenInOtherPane?(place.url) }
-    }
-    @objc private func ctxRemove(_ sender: NSMenuItem) {
-        guard let place = sender.representedObject as? PlacesModel.Place, place.isRemovable else { return }
-        places.removeFavourite(place.url)
-    }
-    @objc private func ctxResetFavourites(_ sender: NSMenuItem) {
-        guard let place = sender.representedObject as? PlacesModel.Place,
-              place.isRemovable, places.isFavourite(place.url) else { return }
-        places.resetFavourites()
-    }
-    @objc private func ctxEject(_ sender: NSMenuItem) {
-        guard let p = sender.representedObject as? PlacesModel.Place, places.isEjectable(p.url) else { return }
-        do { try NSWorkspace.shared.unmountAndEjectDevice(at: p.url) }
+    private func eject(_ url: URL) {
+        guard places.isEjectable(url) else { return }
+        do { try NSWorkspace.shared.unmountAndEjectDevice(at: url) }
         catch { Alerts.report(error, context: "eject", on: view.window) }
     }
 
@@ -329,7 +268,7 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
         guard !urls.isEmpty else { return [] }
 
         if let node = item as? PlaceNode, index == NSOutlineViewDropOnItemIndex, !node.place.opensAsFile {
-            return DragAndDrop.validationOperation(for: urls, into: node.place.url, sourceMask: info.draggingSourceOperationMask)
+            return FileDrop.validate(info, into: node.place.url)
         }
         // Dropping folders, files or apps between favourites adds them at that
         // position; a file favourite is not a drop destination itself, so a
@@ -347,7 +286,7 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
     /// and must not be inside an open archive.
     static func canBecomeFavourites(_ urls: [URL], workspace: ArchiveWorkspace = .shared) -> Bool {
         !urls.isEmpty && urls.allSatisfy {
-            $0.isFileURL && FileManager.default.fileExists(atPath: $0.path) && !workspace.containsArchiveLocation($0)
+            $0.isFileURL && FileManager.default.fileExists(atPath: $0.path) && !workspace.locate($0).isMounted
         }
     }
 
@@ -390,10 +329,7 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
         let urls = info.fileURLs
         guard !urls.isEmpty else { return false }
         if let node = item as? PlaceNode, index == NSOutlineViewDropOnItemIndex, !node.place.opensAsFile {
-            let operation = FileOperations.dropOperation(for: urls, into: node.place.url, sourceMask: info.draggingSourceOperationMask)
-            guard !operation.isEmpty else { return false }
-            onDropFiles?(urls, node.place.url, operation)
-            return true
+            return FileDrop.accept(info, into: node.place.url, perform: actions.dropFiles)
         }
         var at = index == NSOutlineViewDropOnItemIndex ? nil : Optional(index)
         // One that is already a favourite stays where it is and takes no position.
@@ -453,26 +389,6 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
     func outlineViewSelectionDidChange(_ notification: Notification) {
         guard !isSyncingSelection,
               let node = outlineView.item(atRow: outlineView.selectedRow) as? PlaceNode else { return }
-        onSelectPlace?(node.place.url)
-    }
-}
-
-/// A context click identifies its row without navigating there first. AppKit's
-/// clickedRow is not a persistent menu target, so capture the hit before tracking.
-final class SidebarOutlineView: NSOutlineView {
-    var contextMenuForRow: ((Int) -> NSMenu?)?
-
-    override func menu(for event: NSEvent) -> NSMenu? {
-        contextMenuForRow?(row(at: convert(event.locationInWindow, from: nil)))
-    }
-
-    override func rightMouseDown(with event: NSEvent) {
-        guard let menu = menu(for: event) else { return }
-        NSMenu.popUpContextMenu(menu, with: event, for: self)
-    }
-
-    override func mouseDown(with event: NSEvent) {
-        if event.modifierFlags.contains(.control) { rightMouseDown(with: event) }
-        else { super.mouseDown(with: event) }
+        actions.open(node.place.url)
     }
 }

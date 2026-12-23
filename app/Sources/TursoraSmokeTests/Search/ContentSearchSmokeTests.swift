@@ -8,25 +8,22 @@ import AppKit
 /// bytes cannot express — a FIFO that would block on open, a device node, a
 /// file larger than the cap — and the backend checks drive a real search.
 enum ContentSearchSmokeTests: SmokeSuite {
-    static var checkPrefix: String { "content search: " }
+    nonisolated static let name = "Content search"
+    nonisolated static let checkPrefix = "content search: "
 
-    static func run(_ completion: @escaping () -> Void) {
-        print("== content search ==")
+    @MainActor static func run() async throws {
         matching()
         binaryDetection()
         tallies()
         savedSearchCompatibility()
-        Task { @MainActor in
-            await fileLevel()
-            await backend()
-            panel()
-            completion()
-        }
+        try fileLevel()
+        try await backend()
+        panel()
     }
 
     // MARK: - Pure
 
-    private static func matching() {
+    @MainActor private static func matching() {
         check("a literal match is found", ContentScanner.scan(Data("hello world".utf8), for: "world", wasTruncated: false) == .match)
         check("a miss is a miss", ContentScanner.scan(Data("hello".utf8), for: "world", wasTruncated: false) == .noMatch)
         check("matching ignores case", ContentScanner.scan(Data("Hello".utf8), for: "hello", wasTruncated: false) == .match)
@@ -60,7 +57,7 @@ enum ContentSearchSmokeTests: SmokeSuite {
                   == .skipped(.binary))
     }
 
-    private static func binaryDetection() {
+    @MainActor private static func binaryDetection() {
         check("a NUL byte means binary", ContentScanner.looksBinary(Data([0x68, 0x00, 0x69])))
         check("plain text is not binary", !ContentScanner.looksBinary(Data("just text".utf8)))
         // UTF-16 is full of NUL bytes; without honouring the BOM every UTF-16
@@ -97,7 +94,7 @@ enum ContentSearchSmokeTests: SmokeSuite {
         check("a NUL past the sampled prefix does not mark text binary", !ContentScanner.looksBinary(late))
     }
 
-    private static func tallies() {
+    @MainActor private static func tallies() {
         var tally = ContentScanner.Tally()
         tally.record(.match)
         tally.record(.noMatch)
@@ -127,7 +124,7 @@ enum ContentSearchSmokeTests: SmokeSuite {
     /// Synthesized decoding throws for an absent key rather than using the
     /// property's default, and the store decodes the whole array with `try?` —
     /// so before the custom decoder, one new field emptied every saved search.
-    private static func savedSearchCompatibility() {
+    @MainActor private static func savedSearchCompatibility() {
         let legacy = Data(#"""
         [{"id":"5E1A0E2E-0000-4000-8000-000000000001","name":"Old","request":{"rootURL":"file:///tmp/","scope":"currentFolder","name":"report","content":"budget","kind":"any"}}]
         """#.utf8)
@@ -140,7 +137,7 @@ enum ContentSearchSmokeTests: SmokeSuite {
         var request = SearchRequest(rootURL: URL(fileURLWithPath: "/tmp"), content: "x", contentSource: .disk)
         guard let data = try? JSONEncoder().encode(request),
               let back = try? JSONDecoder().decode(SearchRequest.self, from: data) else {
-            check("a request round-trips", false); return
+            fail("a request round-trips")
         }
         check("the setting survives a round trip", back.contentSource == .disk)
         check("scanning and Spotlight are mutually exclusive",
@@ -153,27 +150,21 @@ enum ContentSearchSmokeTests: SmokeSuite {
 
     // MARK: - Files
 
-    @MainActor
-    private static func fileLevel() async {
-        let root = FileManager.default.temporaryDirectory
-            .appendingPathComponent("tursora-content-\(UUID().uuidString)")
-        let fm = FileManager.default
-        try? fm.createDirectory(at: root, withIntermediateDirectories: true)
-        defer { try? fm.removeItem(at: root) }
+    @MainActor private static func fileLevel() throws {
+        let workspace = try SmokeWorkspace("content-files")
+        defer { workspace.remove() }
+        let root = workspace.root
 
-        let text = root.appendingPathComponent("notes.txt")
-        try? "the needle is here".write(to: text, atomically: true, encoding: .utf8)
+        let text = try workspace.file("notes.txt", "the needle is here")
         check("a text file matches", ContentScanner.scanFile(at: text, for: "needle") == .match)
         check("and reports a miss", ContentScanner.scanFile(at: text, for: "absent") == .noMatch)
 
         // A package is a directory; opening one as a file fails, and before the
         // guard the failure was reported to the user as an unreadable item.
-        let package = root.appendingPathComponent("Thing.app")
-        try? fm.createDirectory(at: package, withIntermediateDirectories: true)
+        let package = try workspace.folder("Thing.app")
         check("a package is not a regular file", ContentScanner.scanFile(at: package, for: "x") == .skipped(.notRegular))
 
-        let binary = root.appendingPathComponent("blob.bin")
-        try? Data([0x00, 0x01, 0x02] + Array("needle".utf8)).write(to: binary)
+        let binary = try workspace.file("blob.bin", "\0\u{1}\u{2}needle")
         check("a binary file is skipped, not searched",
               ContentScanner.scanFile(at: binary, for: "needle") == .skipped(.binary))
 
@@ -191,14 +182,12 @@ enum ContentSearchSmokeTests: SmokeSuite {
         check("a directory is not a regular file",
               ContentScanner.scanFile(at: root, for: "x") == .skipped(.notRegular))
 
-        let empty = root.appendingPathComponent("empty.txt")
-        try? Data().write(to: empty)
+        let empty = try workspace.file("empty.txt")
         check("an empty file is skipped", ContentScanner.scanFile(at: empty, for: "x") == .skipped(.empty))
 
         // Past the per-file cap the answer must say so, not claim a clean miss.
-        let long = root.appendingPathComponent("long.txt")
         let filler = String(repeating: "a", count: ContentScanner.maximumBytes + 4096)
-        try? (filler + "needle").write(to: long, atomically: true, encoding: .utf8)
+        let long = try workspace.file("long.txt", filler + "needle")
         let outcome = ContentScanner.scanFile(at: long, for: "needle")
         check("a match past the read cap is reported as truncated, not as a miss",
               outcome == .truncated(matched: false), "\(outcome)")
@@ -210,8 +199,7 @@ enum ContentSearchSmokeTests: SmokeSuite {
 
     /// The setting is only meaningful with text to look for, and it has to
     /// survive the round trip through the panel that assembles the request.
-    @MainActor
-    private static func panel() {
+    @MainActor private static func panel() {
         let controller = SearchPanelController()
         _ = controller.view
         check("the panel offers both sources, in order",
@@ -240,17 +228,13 @@ enum ContentSearchSmokeTests: SmokeSuite {
 
     // MARK: - Backend
 
-    @MainActor
-    private static func backend() async {
-        let root = FileManager.default.temporaryDirectory
-            .appendingPathComponent("tursora-contentsearch-\(UUID().uuidString)")
-        let fm = FileManager.default
-        try? fm.createDirectory(at: root.appendingPathComponent("deep"), withIntermediateDirectories: true)
-        defer { try? fm.removeItem(at: root) }
-        try? "alpha beta".write(to: root.appendingPathComponent("a.txt"), atomically: true, encoding: .utf8)
-        try? "gamma".write(to: root.appendingPathComponent("b.txt"), atomically: true, encoding: .utf8)
-        try? "beta again".write(to: root.appendingPathComponent("deep/c.txt"), atomically: true, encoding: .utf8)
-        try? Data([0x00] + Array("beta".utf8)).write(to: root.appendingPathComponent("deep/d.bin"))
+    @MainActor private static func backend() async throws {
+        let workspace = try SmokeWorkspace("content-backend")
+        defer { workspace.remove() }
+        try workspace.file("a.txt", "alpha beta")
+        try workspace.file("b.txt", "gamma")
+        try workspace.file("deep/c.txt", "beta again")
+        try workspace.file("deep/d.bin", "\0beta")
 
         func search(_ request: SearchRequest) async -> (items: [FileItem], message: String) {
             await withCheckedContinuation { continuation in
@@ -269,7 +253,7 @@ enum ContentSearchSmokeTests: SmokeSuite {
             }
         }
 
-        var request = SearchRequest(rootURL: root, content: "beta", contentSource: .disk)
+        var request = SearchRequest(rootURL: workspace.root, content: "beta", contentSource: .disk)
         let (items, message) = await search(request)
         let names = Set(items.map(\.name))
         check("scanning finds the word in files at every depth",
@@ -301,7 +285,7 @@ enum ContentSearchSmokeTests: SmokeSuite {
             if case .finished = event { delivered += 1 }
         }
         token.cancel()
-        try? await Task.sleep(nanoseconds: 300_000_000)
+        try await Task.sleep(nanoseconds: 300_000_000)
         check("a cancelled scan publishes nothing", delivered == 0, "\(delivered)")
     }
 }

@@ -8,13 +8,15 @@ final class PlacesModel {
         let name: String
         let url: URL
         let symbolName: String
-        /// Every favourite can be reordered and removed, like Finder's sidebar;
-        /// Locations (volumes) cannot.
-        var isRemovable: Bool = false
-        var isBuiltIn: Bool = false
+        /// The entry of the saved order that shows this place; nil in Locations.
+        var favouriteRef: String?
         /// A file or package (such as an app) kept in Favourites: clicking it
         /// opens it with its application instead of browsing into it.
-        var opensAsFile: Bool = false
+        var opensAsFile = false
+
+        /// Every favourite can be reordered and removed, like Finder's sidebar;
+        /// Locations (volumes) cannot.
+        var isRemovable: Bool { favouriteRef != nil }
     }
 
     struct Section {
@@ -26,24 +28,17 @@ final class PlacesModel {
     static let didChange = Notification.Name("PlacesModel.didChange")
     private func notify() { NotificationCenter.default.post(name: Self.didChange, object: self) }
 
+    private var volumeChanges: [NotificationToken] = []
+
     init() {
         rebuild()
-        NSWorkspace.shared.notificationCenter.addObserver(
-            self, selector: #selector(volumesChanged),
-            name: NSWorkspace.didMountNotification, object: nil)
-        NSWorkspace.shared.notificationCenter.addObserver(
-            self, selector: #selector(volumesChanged),
-            name: NSWorkspace.didUnmountNotification, object: nil)
-        NSWorkspace.shared.notificationCenter.addObserver(
-            self, selector: #selector(volumesChanged),
-            name: NSWorkspace.didRenameVolumeNotification, object: nil)
-    }
-
-    deinit { NSWorkspace.shared.notificationCenter.removeObserver(self) }
-
-    @objc private func volumesChanged() {
-        rebuild()
-        notify()
+        volumeChanges = [NSWorkspace.didMountNotification, NSWorkspace.didUnmountNotification,
+                         NSWorkspace.didRenameVolumeNotification].map { name in
+            NSWorkspace.shared.notificationCenter.observe(name) { [weak self] _ in
+                self?.rebuild()
+                self?.notify()
+            }
+        }
     }
 
     func rebuild() {
@@ -56,8 +51,10 @@ final class PlacesModel {
     // MARK: - Favourites
 
     /// One ordered list covering built-ins ("builtin:desktop") and user
-    /// folders ("path:/Users/…"), persisted whole so any item can move.
+    /// folders ("path:/Users/…"), persisted whole so any item can move. An
+    /// entry that leads nowhere at present is not shown but keeps its position.
     private let orderKey = "favouritesOrder"
+    private static let builtInPrefix = "builtin:", pathPrefix = "path:"
 
     private struct BuiltIn {
         let key: String
@@ -86,7 +83,7 @@ final class PlacesModel {
 
     private func storedOrder() -> [String] {
         if let order = AppDefaults.shared.stringArray(forKey: orderKey) { return order }
-        return Self.builtIns().map { "builtin:" + $0.key }   // first run
+        return Self.builtIns().map { Self.builtInPrefix + $0.key }   // first run
     }
 
     private func saveOrder(_ order: [String]) {
@@ -94,33 +91,27 @@ final class PlacesModel {
         rebuild(); notify()
     }
 
-    /// Refs that resolved to a shown place, parallel to `sections[0].places`.
-    private var favouriteRefs: [String] = []
+    private var favouriteRefs: [String] { sections[0].places.compactMap(\.favouriteRef) }
 
     private func favourites() -> [Place] {
         let builtIns = Self.builtIns()
-        var refs: [String] = []
-        var places: [Place] = []
-        for ref in storedOrder() {
-            if ref.hasPrefix("builtin:") {
-                let key = String(ref.dropFirst("builtin:".count))
-                guard let b = builtIns.first(where: { $0.key == key }), let url = b.url else { continue }
-                let name = key == "home" ? NSUserName() : url.lastPathComponent
-                places.append(Place(name: name, url: url, symbolName: b.symbol, isRemovable: true, isBuiltIn: true))
-            } else if ref.hasPrefix("path:") {
-                let url = URL(fileURLWithPath: String(ref.dropFirst("path:".count)))
-                guard let place = Self.userFavourite(at: url) else { continue }
-                places.append(place)
-            } else { continue }
-            refs.append(ref)
+        return storedOrder().compactMap { ref in
+            var place: Place?
+            if ref.hasPrefix(Self.builtInPrefix) {
+                let key = String(ref.dropFirst(Self.builtInPrefix.count))
+                guard let builtIn = builtIns.first(where: { $0.key == key }), let url = builtIn.url else { return nil }
+                place = Place(name: key == "home" ? NSUserName() : url.lastPathComponent, url: url, symbolName: builtIn.symbol)
+            } else if ref.hasPrefix(Self.pathPrefix) {
+                place = Self.userFavourite(at: URL(fileURLWithPath: String(ref.dropFirst(Self.pathPrefix.count))))
+            }
+            place?.favouriteRef = ref
+            return place
         }
-        favouriteRefs = refs
-        return places
     }
 
     /// Position among the shown favourites (== the sidebar row order), or nil.
     func favouriteIndex(of url: URL) -> Int? {
-        sections.first?.places.firstIndex { $0.url.standardizedFileURL == url.standardizedFileURL }
+        sections.first?.places.firstIndex { $0.url.isSameItem(as: url) }
     }
 
     func isFavourite(_ url: URL) -> Bool { favouriteIndex(of: url) != nil }
@@ -133,54 +124,40 @@ final class PlacesModel {
         guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory) else { return nil }
         let isPackage = isDirectory.boolValue && NSWorkspace.shared.isFilePackage(atPath: url.path)
         guard !isDirectory.boolValue || isPackage else {
-            return Place(name: url.lastPathComponent, url: url, symbolName: "folder", isRemovable: true)
+            return Place(name: url.lastPathComponent, url: url, symbolName: "folder")
         }
         let isApp = url.pathExtension.lowercased() == "app"
         return Place(name: isApp ? url.deletingPathExtension().lastPathComponent : url.lastPathComponent,
-                     url: url, symbolName: isApp ? "app" : "doc", isRemovable: true, opensAsFile: true)
+                     url: url, symbolName: isApp ? "app" : "doc", opensAsFile: true)
     }
 
     /// Insert a folder, file or app at a favourites position (nil = append).
     func addFavourite(_ url: URL, at index: Int? = nil) {
         guard !isFavourite(url) else { return }
         var order = storedOrder()
-        let ref = "path:" + url.standardizedFileURL.path
-        if let index, favouriteRefs.indices.contains(index), let at = order.firstIndex(of: favouriteRefs[index]) {
-            order.insert(ref, at: at)
-        } else {
-            order.append(ref)
-        }
+        let refs = favouriteRefs
+        let next = index.flatMap { refs.indices.contains($0) ? order.firstIndex(of: refs[$0]) : nil }
+        order.insert(Self.pathPrefix + url.itemPath, at: next ?? order.count)
         saveOrder(order)
     }
 
     func removeFavourite(_ url: URL) {
-        guard let i = favouriteIndex(of: url) else { return }
-        var order = storedOrder()
-        order.removeAll { $0 == favouriteRefs[i] }
-        saveOrder(order)
+        guard let ref = favouriteIndex(of: url).flatMap({ sections[0].places[$0].favouriteRef }) else { return }
+        saveOrder(storedOrder().filter { $0 != ref })
     }
 
-    /// Move within the shown favourites; indices are sidebar positions.
+    /// Move within the shown favourites; indices are sidebar positions, the
+    /// destination as seen once the place is out of its old one.
     func moveFavourite(from source: Int, to destination: Int) {
-        guard favouriteRefs.indices.contains(source) else { return }
-        var order = storedOrder()
-        let ref = favouriteRefs[source]
-        order.removeAll { $0 == ref }
-        let clampedDest = min(max(destination, 0), favouriteRefs.count - 1)
-        if clampedDest >= favouriteRefs.count - 1 && destination >= favouriteRefs.count - 1 {
-            // Past the last shown favourite: append after it.
-            if let lastRef = favouriteRefs.last(where: { $0 != ref }), let at = order.firstIndex(of: lastRef) {
-                order.insert(ref, at: at + 1)
-            } else {
-                order.append(ref)
-            }
-        } else {
-            // Before the item currently shown at `destination` (as seen after removal).
-            var shown = favouriteRefs; shown.remove(at: source)
-            let anchor = shown[min(destination, shown.count - 1)]
-            let at = order.firstIndex(of: anchor) ?? order.count
-            order.insert(ref, at: at)
-        }
+        var shown = favouriteRefs
+        guard shown.indices.contains(source) else { return }
+        let ref = shown.remove(at: source)
+        var order = storedOrder().filter { $0 != ref }
+        // Before the place shown there, or right after the last one: entries
+        // that are not shown can follow it in the saved order.
+        let next = destination < shown.count ? order.firstIndex(of: shown[destination])
+            : shown.last.flatMap(order.firstIndex(of:)).map { $0 + 1 }
+        order.insert(ref, at: next ?? order.count)
         saveOrder(order)
     }
 

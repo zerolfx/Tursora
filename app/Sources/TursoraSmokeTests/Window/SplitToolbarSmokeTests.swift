@@ -3,38 +3,20 @@ import AppKit
 
 /// Exercises the real toolbar control without displaying a window or reading user files.
 enum SplitToolbarSmokeTests: SmokeSuite {
-    static func run(completion: @escaping () -> Void) {
-        Task { @MainActor in
-            await runChecks()
-            completion()
-        }
-    }
+    static let name = "Split toolbar"
 
-    @MainActor
-    private static func runChecks() async {
-        print("== split toolbar ==")
+    @MainActor static func run() async throws {
+        let workspace = try SmokeWorkspace("split-toolbar")
+        defer { workspace.remove() }
         let provider = SmokeFixtures.EmptyProvider()
-        let defaults = AppDefaults.shared
-        let savedFavorites = defaults.object(forKey: "favouritesOrder")
-        defer {
-            if let savedFavorites { defaults.set(savedFavorites, forKey: "favouritesOrder") }
-            else { defaults.removeObject(forKey: "favouritesOrder") }
-        }
-        let controller = MainWindowController(provider: provider, places: PlacesModel(), initialURL: provider.homeURL)
-        defer { controller.close() }
+        let controller = workspace.openWindow(at: provider.homeURL, provider: provider)
         await listed(controller.browser, at: provider.homeURL)
-        guard let toolbar = controller.window?.toolbar else {
-            check("split toolbar exists", false)
-            return
-        }
+        guard let toolbar = controller.window?.toolbar else { fail("split toolbar exists") }
         let identifier = NSToolbarItem.Identifier("tursora.split")
-        check("split toggle is included in the default toolbar", controller.toolbarDefaultItemIdentifiers(toolbar).contains(identifier))
+        check("split toggle is included in the default toolbar", controller.toolbar.toolbarDefaultItemIdentifiers(toolbar).contains(identifier))
         let item = toolbar.items.first { $0.itemIdentifier == identifier }
-            ?? controller.toolbar(toolbar, itemForItemIdentifier: identifier, willBeInsertedIntoToolbar: false)
-        guard let button = controller.splitToolbarButtonForTesting else {
-            check("split toolbar creates an actual button", false)
-            return
-        }
+            ?? controller.toolbar.toolbar(toolbar, itemForItemIdentifier: identifier, willBeInsertedIntoToolbar: false)
+        guard let button = controller.toolbarButton("split") else { fail("split toolbar creates an actual button") }
         check("split toolbar targets the existing toggle action",
               button.target === controller && button.action == #selector(MainWindowController.toggleSplit(_:))
               && button.state == .off && item?.label == "Split View")
@@ -65,16 +47,14 @@ enum SplitToolbarSmokeTests: SmokeSuite {
         check("split toolbar closes the active pane and preserves its peer",
               !controller.tabs.isSplit && controller.browser === survivor && button.state == .off && item?.label == "Split View")
 
-        if let overflow = item?.menuFormRepresentation {
-            let dispatched = NSApp.sendAction(overflow.action!, to: overflow.target, from: overflow)
-            await listed(controller.browser, at: provider.homeURL)
-            check("split overflow command uses the same action and state",
-                  dispatched && controller.tabs.isSplit && button.state == .on && overflow.state == .on)
-        } else { check("split overflow command exists", false) }
+        guard let overflow = item?.menuFormRepresentation else { fail("split overflow command exists") }
+        let dispatched = NSApp.sendAction(overflow.action!, to: overflow.target, from: overflow)
+        await listed(controller.browser, at: provider.homeURL)
+        check("split overflow command uses the same action and state",
+              dispatched && controller.tabs.isSplit && button.state == .on && overflow.state == .on)
 
         button.performClick(nil)
         let source = controller.browser
-        let sourcePath = source.currentURL?.standardizedFileURL.path
         let destination = FileManager.default.homeDirectoryForCurrentUser
         controller.places.addFavourite(destination)
         let outline = controller.sidebar.outlineView
@@ -84,17 +64,14 @@ enum SplitToolbarSmokeTests: SmokeSuite {
         guard let event = NSEvent.mouseEvent(with: .rightMouseDown, location: point, modifierFlags: [],
                                            timestamp: 0, windowNumber: controller.window!.windowNumber,
                                            context: nil, eventNumber: 0, clickCount: 1, pressure: 1),
-              let menu = outline.menu(for: event) else {
-            check("sidebar favorite creates its real context menu", false)
-            return
-        }
+              let menu = outline.menu(for: event) else { fail("sidebar favorite creates its real context menu") }
         let otherIndex = menu.indexOfItem(withTitle: "Open in Other Pane")
         check("sidebar favorite offers Open in Other Pane", otherIndex >= 0)
         menu.performActionForItem(at: otherIndex)
         await listed(controller.browser, at: destination)
         check("sidebar menu opens its favorite in a new opposite pane",
-              controller.tabs.isSplit && controller.browser !== source && controller.browser.currentURL?.standardizedFileURL.path == destination.standardizedFileURL.path
-              && source.currentURL?.standardizedFileURL.path == sourcePath && button.state == .on)
+              controller.tabs.isSplit && controller.browser !== source && samePath(controller.browser.currentURL, destination)
+              && samePath(source.currentURL, provider.homeURL) && button.state == .on)
 
         let newTabIndex = menu.indexOfItem(withTitle: "Open in New Tab")
         check("sidebar favorite retains its New Tab command", newTabIndex >= 0)
@@ -102,16 +79,7 @@ enum SplitToolbarSmokeTests: SmokeSuite {
         menu.performActionForItem(at: newTabIndex)
         await listed(controller.browser, at: destination)
         check("sidebar New Tab opens the captured favorite and synchronizes the split toggle",
-              controller.tabs.count == previousTabCount + 1 && controller.browser.currentURL?.standardizedFileURL.path == destination.standardizedFileURL.path
-              && source.currentURL?.standardizedFileURL.path == sourcePath && !controller.tabs.isSplit && button.state == .off)
-    }
-
-    @MainActor
-    private static func listed(_ browser: BrowserViewController, at url: URL) async {
-        let expected = url.standardizedFileURL.path
-        await waitUntil("split toolbar lists \(url.lastPathComponent)", detail: { "expected=\(expected), current=\(browser.currentURL?.path ?? "nil"), generation=\(browser.model.generation)" }) {
-            browser.currentURL?.standardizedFileURL.path == expected && browser.model.url?.standardizedFileURL.path == expected
-                && browser.model.generation > 0 && !browser.isPreparingArchive
-        }
+              controller.tabs.count == previousTabCount + 1 && samePath(controller.browser.currentURL, destination)
+              && samePath(source.currentURL, provider.homeURL) && !controller.tabs.isSplit && button.state == .off)
     }
 }

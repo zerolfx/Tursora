@@ -53,15 +53,6 @@ final class FolderSizes {
         ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
     }
 
-    /// Cancellation shared with the worker; checked inside the recursive walk
-    /// so a long enumeration stops shortly after the user navigates away.
-    private final class Token {
-        private let lock = NSLock()
-        private var cancelled = false
-        var isCancelled: Bool { lock.lock(); defer { lock.unlock() }; return cancelled }
-        func cancel() { lock.lock(); cancelled = true; lock.unlock() }
-    }
-
     /// Fired on the main queue, coalesced, after new values land.
     var onUpdate: (() -> Void)?
 
@@ -81,11 +72,7 @@ final class FolderSizes {
     /// the pane shows: an extracted ZIP listing. Search results are refused by
     /// `request` itself, and archive entries item by item.
     var allowsRecursiveSizes = true {
-        didSet {
-            guard allowsRecursiveSizes != oldValue else { return }
-            rerequest()
-        }
-
+        didSet { if allowsRecursiveSizes != oldValue { rerequest() } }
     }
 
     private var cache: [CacheKey: Metrics] = [:]
@@ -94,13 +81,15 @@ final class FolderSizes {
     private var staleInFlight: Set<CacheKey> = []
     private var listedKeys: Set<CacheKey> = []
     private var generation = 0
-    private var token = Token()
+    /// Shared with the worker; checked inside the recursive walk so a long
+    /// enumeration stops shortly after the user navigates away.
+    private var token = CancellationFlag()
     private var notifyScheduled = false
     private var lastItems: [FileItem] = []
     private var lastAllowsRecursiveSizes = true
     /// For tests: each request goes through every folder on screen.
     private(set) var requestCount = 0
-    private var observer: NSObjectProtocol?
+    private var observer: NotificationToken?
     /// Serial, so `queue.sync` waits for the measurements asked for so far.
     let queue = DispatchQueue(label: "com.tursora.folder-sizes", qos: .utility)
 
@@ -108,18 +97,10 @@ final class FolderSizes {
         // A file operation anywhere under a measured folder changes its size
         // without changing its modification date, so the cache key alone
         // cannot notice it.
-        observer = NotificationCenter.default.addObserver(
-            forName: .tursoraDirectoriesChanged, object: nil, queue: .main
-        ) { [weak self] note in
-            guard let dirs = note.userInfo?["directories"] as? [URL] else { return }
-            self?.invalidate(dirs)
-        }
+        observer = DirectoryChanges.observe { [weak self] in self?.invalidate($0.directories) }
     }
 
-    deinit {
-        token.cancel()
-        if let observer { NotificationCenter.default.removeObserver(observer) }
-    }
+    deinit { token.cancel() }
 
     // MARK: - Reading
 
@@ -174,11 +155,10 @@ final class FolderSizes {
             // An archive folder that could not be counted from its tree is not
             // counted from disk either, where it is only a skeleton.
             if item.isArchiveEntry { continue }
-            let itemWantsSize = wantsSize
             guard let contentURL = item.publishedContentURL else { continue }
             let cached = cache[key]
             let wantsCount = cached?.itemCount == nil
-            let needsSize = itemWantsSize && cached?.byteSize == nil
+            let needsSize = wantsSize && cached?.byteSize == nil
             guard wantsCount || needsSize else { continue }
             guard inFlight[key] == nil else { continue }
             inFlight[key] = generation
@@ -191,7 +171,7 @@ final class FolderSizes {
     /// already in flight are dropped when they land.
     func cancel() {
         token.cancel()
-        token = Token()
+        token = CancellationFlag()
         generation &+= 1
         inFlight.removeAll()
         staleInFlight.removeAll()
@@ -204,7 +184,7 @@ final class FolderSizes {
         guard !changed.isEmpty else { return }
         func isStale(_ key: CacheKey) -> Bool {
             let resolved = URL(fileURLWithPath: key.path).resolvingSymlinksInPath().path
-            return changed.contains { $0 == resolved || $0.hasPrefix(resolved == "/" ? "/" : resolved + "/") }
+            return changed.contains { $0.isPath(atOrInside: resolved) }
         }
         staleInFlight.formUnion(inFlight.keys.filter(isStale))
         let removed = cache.keys.filter(isStale)
@@ -214,19 +194,10 @@ final class FolderSizes {
         scheduleNotify()
     }
 
-    /// Forget everything measured so far (a provider swap in tests, a reload
-    /// that must not reuse stale numbers).
-    func reset() {
-        cancel()
-        cache.removeAll()
-        lastItems = []
-        listedKeys = []
-    }
-
     // MARK: - Private
 
     private func key(for item: FileItem) -> CacheKey {
-        CacheKey(path: item.url.standardizedFileURL.path, modified: item.modificationDate)
+        CacheKey(path: item.url.itemPath, modified: item.modificationDate)
     }
 
     private func rerequest() {
@@ -272,7 +243,7 @@ final class FolderSizes {
     /// asked — one bounded enumeration for the recursive size. Errors are
     /// ignored: an unreadable subtree leaves the folder without a number
     /// rather than failing the listing.
-    private static func measure(_ request: Request, token: Token) -> Metrics {
+    private static func measure(_ request: Request, token: CancellationFlag) -> Metrics {
         var metrics = Metrics()
         let manager = FileManager.default
         if request.wantsCount {

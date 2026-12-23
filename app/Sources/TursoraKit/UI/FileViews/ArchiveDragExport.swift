@@ -14,7 +14,7 @@ enum ArchiveDragExport {
     static func writer(for item: FileItem) -> NSPasteboardWriting? {
         guard item.canAccess else { return nil }
         guard item.isArchiveEntry else { return item.publishedContentURL.map { $0 as NSURL } }
-        if let url = ArchiveExport.publishedURL(for: item.url) {
+        if let url = ArchiveExport.completeURL(for: item.url) {
             return ArchiveHandoffPasteboardItem.make(physical: url, logical: item.url)
         }
         return ArchiveEntryPromiseProvider(item: item)
@@ -27,7 +27,7 @@ enum ArchiveDragExport {
         guard item.isArchiveEntry else { return item.publishedContentURL }
         // A sharing service reads the file when it likes: it is given a
         // hand-off copy, outside the ZIP's private copy (D103).
-        if let url = ArchiveExport.publishedURL(for: item.url) {
+        if let url = ArchiveExport.completeURL(for: item.url) {
             return ArchiveHandoffStore.shared.handOff(url, logical: item.url)
         }
         let provider = NSItemProvider()
@@ -38,7 +38,7 @@ enum ArchiveDragExport {
         provider.registerFileRepresentation(forTypeIdentifier: typeIdentifier(for: item), fileOptions: [],
                                             visibility: .all) { completion in
             let progress = Progress(totalUnitCount: 1)
-            let cancellation = ArchivePreparationCancellation()
+            let cancellation = ArchiveCancellation()
             progress.cancellationHandler = { cancellation.cancel() }
             DispatchQueue.global(qos: .userInitiated).async {
                 do {

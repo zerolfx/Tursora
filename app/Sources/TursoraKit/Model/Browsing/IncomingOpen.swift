@@ -28,13 +28,13 @@ enum IncomingOpen {
         for url in urls {
             let browse = isFolder(url)
             let directory = browse ? url : url.deletingLastPathComponent()
-            let key = directory.standardizedFileURL.path
+            let key = directory.itemPath
             let position = index[key] ?? {
                 targets.append(Target(directory: directory, items: []))
                 index[key] = targets.count - 1
                 return targets.count - 1
             }()
-            if !browse, !targets[position].items.contains(where: { $0.standardizedFileURL == url.standardizedFileURL }) {
+            if !browse, !targets[position].items.contains(where: { $0.isSameItem(as: url) }) {
                 targets[position].items.append(url)
             }
         }

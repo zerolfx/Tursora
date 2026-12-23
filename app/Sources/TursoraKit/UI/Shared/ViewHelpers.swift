@@ -44,9 +44,9 @@ final class AppearanceObservingView: NSView {
     var onAppearanceChanged: (() -> Void)?
     private let flipsCoordinates: Bool
 
-    init(flipped: Bool = false, frame: NSRect = .zero) {
+    init(flipped: Bool = false) {
         flipsCoordinates = flipped
-        super.init(frame: frame)
+        super.init(frame: .zero)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -76,50 +76,37 @@ extension NSTextField {
     }
 }
 
-extension NSPasteboard {
-    /// The file URLs on the pasteboard, or none. A ZIP entry this process
-    /// promised but has not extracted yet comes as its logical URL first, so
-    /// a drop copies it the way Copy to Other Pane does (D101).
-    var fileURLs: [URL] {
-        // Item by item, so an entry this process put there is read by its
-        // logical URL and its file URL — a hand-off copy made on demand — is
-        // never asked for.
-        guard let items = pasteboardItems else { return [] }
-        let own = ArchiveEntryPromiseProvider.logicalURLs(in: items)
-        var urls: [URL] = []
-        for (index, item) in items.enumerated() {
-            if let logical = own[index] { urls.append(logical); continue }
-            guard let string = item.string(forType: .fileURL), let url = URL(string: string), url.isFileURL else { continue }
-            // A hand-off copy of an entry whose ZIP is still mounted is read as
-            // the entry, so a drop or paste in Tursora copies from the ZIP —
-            // and a folder dropped on the tab strip opens inside it (D103).
-            if let logical = ArchiveHandoffStore.shared.logicalURL(forHandOff: url),
-               ArchiveWorkspace.shared.session(for: logical) != nil {
-                urls.append(logical)
-            } else {
-                urls.append(url.standardizedFileURL)
-            }
-        }
-        return urls
-    }
-}
-
-extension NSDraggingInfo {
-    /// The dragged file URLs, or none.
-    var fileURLs: [URL] { draggingPasteboard.fileURLs }
-}
-
 extension NSView {
-    /// Pin a subview to all four edges of the receiver.
-    func pinToEdges(_ subview: NSView, insets: NSEdgeInsets = NSEdgeInsets()) {
+    /// Pin a subview to all four edges of the receiver. `stretchesDown` false
+    /// leaves the space under a shorter subview empty.
+    func pinToEdges(_ subview: NSView, insets: NSEdgeInsets = NSEdgeInsets(), stretchesDown: Bool = true) {
         subview.translatesAutoresizingMaskIntoConstraints = false
         addSubview(subview)
         NSLayoutConstraint.activate([
             subview.leadingAnchor.constraint(equalTo: leadingAnchor, constant: insets.left),
             subview.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -insets.right),
             subview.topAnchor.constraint(equalTo: topAnchor, constant: insets.top),
-            subview.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -insets.bottom),
+            stretchesDown ? subview.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -insets.bottom)
+                : subview.bottomAnchor.constraint(lessThanOrEqualTo: bottomAnchor, constant: -insets.bottom),
         ])
+    }
+}
+
+extension NSScrollView {
+    /// Scrolls to `origin`, or as close to it as the content reaches: a clip
+    /// view scrolls past the end when told to.
+    func scrollContent(to origin: NSPoint) {
+        contentView.scroll(to: contentView.constrainBoundsRect(NSRect(origin: origin, size: contentView.bounds.size)).origin)
+        reflectScrolledClipView(contentView)
+    }
+}
+
+extension NSImage {
+    /// The icon of the file at its own size: a copy, so the shared icon keeps its size.
+    static func fileIcon(_ url: URL, size: CGFloat) -> NSImage {
+        let icon = (NSWorkspace.shared.icon(forFile: url.path).copy() as? NSImage) ?? NSImage()
+        icon.size = NSSize(width: size, height: size)
+        return icon
     }
 }
 

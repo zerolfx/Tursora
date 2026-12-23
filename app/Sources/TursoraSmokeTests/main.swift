@@ -8,6 +8,6 @@ TursoraApp.run {
     AppDelegate { delegate in
         let window = delegate.newWindow(delegate)
         // Once launching has finished.
-        DispatchQueue.main.async { SmokeTest.run(window) }
+        DispatchQueue.main.async { Task { await SmokeRunner.run(window) } }
     }
 }

@@ -57,6 +57,35 @@ enum ContentSource: String, Codable, CaseIterable {
     }
 }
 
+/// The Modified condition as the panel offers it. The ranges count whole days
+/// of the user's calendar, today included.
+enum SearchDateChoice: CaseIterable {
+    case any, today, lastSevenDays, lastThirtyDays, custom
+
+    var title: String {
+        switch self {
+        case .any: return "Modified Anytime"
+        case .today: return "Modified Today"
+        case .lastSevenDays: return "Last 7 Days"
+        case .lastThirtyDays: return "Last 30 Days"
+        case .custom: return "Custom Dates…"
+        }
+    }
+
+    /// Custom has none of its own: the user sets its dates.
+    func bounds(now: Date = Date(), calendar: Calendar = .current) -> (after: Date?, before: Date?) {
+        let days: Int
+        switch self {
+        case .any, .custom: return (nil, nil)
+        case .today: days = 0
+        case .lastSevenDays: days = -6
+        case .lastThirtyDays: days = -29
+        }
+        let today = calendar.startOfDay(for: now)
+        return (calendar.date(byAdding: .day, value: days, to: today), calendar.date(byAdding: .day, value: 1, to: today))
+    }
+}
+
 /// Conditions, never results, are persisted. A saved Home search follows the
 /// current user's home; a saved folder search keeps its original absolute URL.
 struct SearchRequest: Codable, Equatable {
@@ -81,53 +110,22 @@ struct SearchRequest: Codable, Equatable {
     /// A content search that reads the files rather than asking the index.
     var scansContent: Bool { !trimmedContent.isEmpty && contentSource == .disk }
 
-    static let contentLimitMessage = "Content uses Spotlight: only indexed, supported files. Missing results may be unindexed or excluded."
-    static let scanLimitMessage = "Scanning reads text files directly, so unindexed folders are searched; binary files and anything past \(ContentScanner.maximumBytes / 1024) KB per file are not."
-
-    /// Synthesized decoding does NOT fall back to a property's default when the
-    /// key is absent — it throws — and `SavedSearchStore` decodes the whole
-    /// array with `try?`, so one new field would have silently emptied every
-    /// saved search a user had. Decode each key on its own instead.
-    private enum CodingKeys: String, CodingKey {
-        case rootURL, scope, name, content, contentSource, kind, modifiedAfter, modifiedBefore
-    }
-
-    init(rootURL: URL, scope: SearchScope = .currentFolder, name: String = "", content: String = "",
-         contentSource: ContentSource = .index, kind: SearchKind = .any,
-         modifiedAfter: Date? = nil, modifiedBefore: Date? = nil) {
-        self.rootURL = rootURL
-        self.scope = scope
-        self.name = name
-        self.content = content
-        self.contentSource = contentSource
-        self.kind = kind
-        self.modifiedAfter = modifiedAfter
-        self.modifiedBefore = modifiedBefore
-    }
-
-    init(from decoder: Decoder) throws {
-        let values = try decoder.container(keyedBy: CodingKeys.self)
-        rootURL = try values.decode(URL.self, forKey: .rootURL)
-        scope = (try? values.decode(SearchScope.self, forKey: .scope)) ?? .currentFolder
-        name = (try? values.decode(String.self, forKey: .name)) ?? ""
-        content = (try? values.decode(String.self, forKey: .content)) ?? ""
-        contentSource = (try? values.decode(ContentSource.self, forKey: .contentSource)) ?? .index
-        kind = (try? values.decode(SearchKind.self, forKey: .kind)) ?? .any
-        modifiedAfter = try? values.decode(Date.self, forKey: .modifiedAfter)
-        modifiedBefore = try? values.decode(Date.self, forKey: .modifiedBefore)
+    /// Without a condition a search would list everything in its folder.
+    var isEmpty: Bool {
+        trimmedName.isEmpty && trimmedContent.isEmpty && kind == .any && modifiedAfter == nil && modifiedBefore == nil
     }
 
     var validationError: String? {
         guard rootURL.isFileURL else { return "Choose a local or mounted folder to search." }
         if let modifiedAfter, let modifiedBefore, modifiedAfter >= modifiedBefore {
-            return "The end date must be later than the start date."
+            return "The Before date must be later than the Since date."
         }
         return nil
     }
 
-    /// Pure matching for disk metadata and deterministic injected backends.
+    /// Every condition but the content, which only a backend can check.
     func matchesMetadata(_ item: FileItem) -> Bool {
-        guard Self.contains(item.name, text: trimmedName), kind.matches(item) else { return false }
+        guard ContentScanner.contains(item.name, trimmedName), kind.matches(item) else { return false }
         if let modifiedAfter {
             guard let date = item.modificationDate, date >= modifiedAfter else { return false }
         }
@@ -135,15 +133,6 @@ struct SearchRequest: Codable, Equatable {
             guard let date = item.modificationDate, date < modifiedBefore else { return false }
         }
         return true
-    }
-
-    func matches(_ item: FileItem, contentText: String?) -> Bool {
-        guard matchesMetadata(item) else { return false }
-        return trimmedContent.isEmpty || contentText.map { Self.contains($0, text: trimmedContent) } == true
-    }
-
-    private static func contains(_ value: String, text: String) -> Bool {
-        text.isEmpty || value.range(of: text, options: [.caseInsensitive, .diacriticInsensitive]) != nil
     }
 
     /// Bind user strings as predicate values; no text is interpreted as query
@@ -179,41 +168,19 @@ struct SearchRequest: Codable, Equatable {
     }
 }
 
-struct SavedSearch: Codable, Equatable {
-    let id: UUID
-    var name: String
-    var request: SearchRequest
-}
-
-/// The shared defaults are read on access so independent panes never keep a
-/// stale list of saved conditions. Deleting a condition does no filesystem I/O.
-final class SavedSearchStore {
-    static let shared = SavedSearchStore()
-    static let didChange = Notification.Name("tursoraSavedSearchesChanged")
-    private let defaults: UserDefaults
-    private let key = "savedSearches.v1"
-
-    init(defaults: UserDefaults = AppDefaults.shared) { self.defaults = defaults }
-
-    var items: [SavedSearch] {
-        guard let data = defaults.data(forKey: key),
-              let items = try? JSONDecoder().decode([SavedSearch].self, from: data) else { return [] }
-        return items
-    }
-
-    @discardableResult
-    func save(name: String, request: SearchRequest) -> SavedSearch {
-        let title = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        let saved = SavedSearch(id: UUID(), name: title.isEmpty ? "Saved Search" : title, request: request)
-        write(items + [saved])
-        return saved
-    }
-
-    func delete(id: UUID) { write(items.filter { $0.id != id }) }
-
-    private func write(_ items: [SavedSearch]) {
-        guard let data = try? JSONEncoder().encode(items) else { return }
-        defaults.set(data, forKey: key)
-        NotificationCenter.default.post(name: Self.didChange, object: nil)
+extension SearchRequest {
+    /// Every key but the folder falls back on its own. A synthesized decoder
+    /// throws for one that is absent, and `SavedSearchStore` decodes the whole
+    /// array at once, so a new field would empty the saved searches a user has.
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(rootURL: try values.decode(URL.self, forKey: .rootURL))
+        values.read(.scope, into: &scope)
+        values.read(.name, into: &name)
+        values.read(.content, into: &content)
+        values.read(.contentSource, into: &contentSource)
+        values.read(.kind, into: &kind)
+        values.read(.modifiedAfter, into: &modifiedAfter)
+        values.read(.modifiedBefore, into: &modifiedBefore)
     }
 }

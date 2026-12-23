@@ -6,7 +6,7 @@ import AppKit
 final class LongPressMenuButton: NSButton {
 
     var menuProvider: (() -> NSMenu?)?
-    var longPressDelay: TimeInterval = 0.35
+    private let longPressDelay: TimeInterval = 0.35
 
     override func mouseDown(with event: NSEvent) {
         guard isEnabled else { return }

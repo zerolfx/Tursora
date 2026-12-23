@@ -114,14 +114,7 @@ enum DefaultFileManager {
         if let problem = locationProblem(bundle: bundle) {
             completion(.failure(Failure.unusableLocation(problem))); return
         }
-        guard let url = bundle.bundleURL as URL?, bundle.bundleIdentifier != nil else {
-            completion(.failure(Failure.notAnApplication)); return
-        }
-        workspace.setDefaultApplication(at: url, toOpen: folderType) { error in
-            DispatchQueue.main.async {
-                if let error { completion(.failure(failure(from: error))) } else { completion(.success(())) }
-            }
-        }
+        assignFolders(to: bundle.bundleURL, workspace: workspace, completion: completion)
     }
 
     /// Whether `error` is macOS refusing the folder role itself, rather than
@@ -154,7 +147,12 @@ enum DefaultFileManager {
         guard let finder = workspace.urlForApplication(withBundleIdentifier: "com.apple.finder") else {
             completion(.success(())); return
         }
-        workspace.setDefaultApplication(at: finder, toOpen: folderType) { error in
+        assignFolders(to: finder, workspace: workspace, completion: completion)
+    }
+
+    private static func assignFolders(to application: URL, workspace: NSWorkspace,
+                                      completion: @escaping (Result<Void, Error>) -> Void) {
+        workspace.setDefaultApplication(at: application, toOpen: folderType) { error in
             DispatchQueue.main.async {
                 if let error { completion(.failure(failure(from: error))) } else { completion(.success(())) }
             }
@@ -244,15 +242,12 @@ enum DefaultFileManager {
         + "or run “open -a Tursora” followed by the folder in Terminal."
 
     enum Failure: LocalizedError {
-        case notAnApplication
         case unusableLocation(LocationProblem)
         /// macOS refused to change the application that opens folders.
         case refusedBySystem
 
         var errorDescription: String? {
             switch self {
-            case .notAnApplication:
-                return LocationProblem.notAnApplication.explanation
             case .unusableLocation(let problem):
                 return problem.explanation
             case .refusedBySystem:

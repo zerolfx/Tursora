@@ -71,43 +71,32 @@ enum BatchRename {
     }
 
     /// Finder's mode popup (LocalizableMerged BR5 / BR3 / BR1), in that order.
+    enum ModeKind: String, CaseIterable {
+        case replace = "Replace Text", add = "Add Text", format = "Format"
+    }
+
+    /// A mode and what its fields hold.
     enum Mode: Equatable {
         case replace(find: String, replacement: String)
         case add(text: String, position: Position)
         case format(kind: FormatKind, custom: String, start: Int, position: Position)
-
-        var title: String {
-            switch self {
-            case .replace: return "Replace Text"
-            case .add: return "Add Text"
-            case .format: return "Format"
-            }
-        }
-        static let titles = ["Replace Text", "Add Text", "Format"]
     }
 
-    /// One item in the batch. `directory` groups collisions: a search result
-    /// batch renames items that live in different folders.
-    struct Entry: Equatable {
-        let directory: URL
-        let name: String
+    /// One item in the batch.
+    struct Entry {
+        let url: URL
         /// Used by "Name and Date"; injected so tests are deterministic.
         let date: Date
+        /// The path of its folder. Names collide only within one, and a search
+        /// result batch renames items that live in different ones.
+        let directoryKey: String
+        var name: String { url.lastPathComponent }
 
         init(url: URL, date: Date = Date()) {
-            self.directory = url.deletingLastPathComponent().standardizedFileURL
-            self.name = url.lastPathComponent
+            self.url = url
             self.date = date
+            directoryKey = url.deletingLastPathComponent().itemPath
         }
-
-        init(directory: URL, name: String, date: Date = Date()) {
-            self.directory = directory.standardizedFileURL
-            self.name = name
-            self.date = date
-        }
-
-        /// Key for per-directory grouping of siblings and duplicates.
-        var directoryKey: String { directory.path }
     }
 
     /// Finder never renames the extension in Add Text / Format: the base name is
@@ -150,16 +139,6 @@ enum BatchRename {
         var names = entries.enumerated().map { newName(for: $0.element, offset: $0.offset, mode: mode) }
         if case .format(.date, _, _, _) = mode { disambiguate(&names, entries: entries) }
         return names
-    }
-
-    /// Convenience for pure tests: plan by name alone, all in one directory.
-    static func plan(names: [String], mode: Mode, dates: [Date] = []) -> [String] {
-        let root = URL(fileURLWithPath: "/")
-        let entries = names.enumerated().map {
-            Entry(directory: root, name: $0.element,
-                  date: dates.indices.contains($0.offset) ? dates[$0.offset] : Date())
-        }
-        return plan(entries, mode: mode)
     }
 
     private static func newName(for entry: Entry, offset: Int, mode: Mode) -> String {
@@ -251,7 +230,7 @@ enum BatchRename {
     /// Staging a selected ancestor changes every descendant's absolute path.
     /// Reject that plan before staging anything, even if one name is unchanged.
     static func overlappingProblem(_ entries: [Entry]) -> Problem? {
-        let paths = entries.map { $0.directory.appendingPathComponent($0.name).standardizedFileURL.path }
+        let paths = entries.map { URL(fileURLWithPath: $0.directoryKey).appendingPathComponent($0.name).itemPath }
         let selected = Set(paths)
         for (index, path) in paths.enumerated() {
             var parent = (path as NSString).deletingLastPathComponent

@@ -13,7 +13,7 @@ import Foundation
 final class ArchiveThumbnailQueue {
     static let shared = ArchiveThumbnailQueue()
     /// Per run: `-T` matching grows with names × entries, and this keeps a
-    /// run's transient bytes bounded (stage2 plan §2).
+    /// run's transient bytes bounded (D100).
     static let maximumMembersPerRun = 128
     static let maximumBytesPerRun: Int64 = 128 << 20
 
@@ -60,36 +60,28 @@ final class ArchiveThumbnailQueue {
         flushScheduled = false
         let batch = waiting
         waiting.removeAll()
-        var order: [ObjectIdentifier] = []
-        var bySession: [ObjectIdentifier: [Request]] = [:]
-        for request in batch {
-            let id = ObjectIdentifier(request.session)
-            if bySession[id] == nil { order.append(id) }
-            bySession[id, default: []].append(request)
-        }
-        for id in order {
+        for (_, requests) in ArchiveWorkspace.grouped(batch.map { ($0.session, $0) }) {
             var run: [Request] = []
             var bytes: Int64 = 0
-            for request in bySession[id] ?? [] {
+            func send() { worker.async { [run] in Self.perform(run) } }
+            for request in requests {
                 if !run.isEmpty, run.count >= Self.maximumMembersPerRun || bytes + request.bytes > Self.maximumBytesPerRun {
-                    let full = run
-                    worker.async { Self.perform(full) }
+                    send()
                     run = []
                     bytes = 0
                 }
                 run.append(request)
                 bytes += request.bytes
             }
-            if !run.isEmpty { worker.async { Self.perform(run) } }
+            send()
         }
     }
 
     private static func perform(_ run: [Request]) {
-        if RunMode.isHeadless { shared.record(run.map(\.key)) }
         let session = run[0].session
         // Thumbnailers read the transient files after the tool has finished;
         // the ZIP's private copy must stay until they have (D103).
-        let lease = ArchiveWorkspace.shared.lease(session: session)
+        let lease = ArchiveWorkspace.shared.lease([session.archiveURL])
         defer { lease.release() }
         let tree = session.tree
         let members = run.compactMap { tree.node(at: $0.path) }.map(tree.spelling(of:))
@@ -109,11 +101,4 @@ final class ArchiveThumbnailQueue {
         // The files have to outlive the thumbnailers reading them.
         _ = generated.wait(timeout: .now() + 30)
     }
-
-    var isIdleForTesting: Bool { waiting.isEmpty && !flushScheduled }
-    private let recordLock = NSLock()
-    private var recordedRuns: [[String]] = []
-    private func record(_ keys: [String]) { recordLock.lock(); recordedRuns.append(keys); recordLock.unlock() }
-    /// The keys of every run so far, for the suite's diagnostics.
-    var runsForTesting: [[String]] { recordLock.lock(); defer { recordLock.unlock() }; return recordedRuns }
 }

@@ -5,29 +5,15 @@ import AppKit
 /// a real window — filtering, Return, folder rows, Escape and refusal of
 /// disabled commands — in both file views and in a split.
 enum CommandPaletteSmokeTests: SmokeSuite {
+    static let name = "Command palette"
     static let checkPrefix = "command palette: "
 
-    static func run(completion: @escaping () -> Void) {
-        Task { @MainActor in
-            print("== command palette ==")
-            matcher()
-            entries()
-            do {
-                let fixture = try SmokeFixtures.temporaryDirectory("command-palette")
-                    .resolvingSymlinksInPath()
-                defer { try? FileManager.default.removeItem(at: fixture) }
-                catalog()
-                for mode: ViewMode in [.details, .icons] {
-                    try await panel(mode: mode, fixture: fixture)
-                }
-                try await split(fixture: fixture)
-                completion()
-            } catch let failure as SmokeFailure {
-                fail(failure.description)
-            } catch {
-                fail("fixtures complete", error.localizedDescription)
-            }
-        }
+    @MainActor static func run() async throws {
+        matcher()
+        entries()
+        catalog()
+        for mode: ViewMode in [.details, .icons] { try await panel(mode: mode) }
+        try await split()
     }
 
     // MARK: - Pure matcher
@@ -67,20 +53,17 @@ enum CommandPaletteSmokeTests: SmokeSuite {
     // MARK: - Pure entry list
 
     private static func sampleActions() -> [ShortcutAction] {
-        [ShortcutAction(id: "menu.newFolder", title: "New Folder", category: "File", selector: nil,
-                        representedObject: nil,
-                        defaultShortcut: .init(keyEquivalent: "n", modifierFlags: [.command, .shift]), context: .application),
-         ShortcutAction(id: "menu.reload", title: "Reload", category: "View", selector: nil, representedObject: nil,
-                        defaultShortcut: nil, context: .application),
-         ShortcutAction(id: CommandPalette.commandID, title: "Command Palette…", category: "View", selector: nil,
-                        representedObject: nil, defaultShortcut: nil, context: .application)]
+        [ShortcutAction(id: "menu.newFolder", title: "New Folder", category: "File",
+                        defaultShortcut: .init(keyEquivalent: "n", modifierFlags: [.command, .shift])),
+         ShortcutAction(id: "menu.reload", title: "Reload", category: "View", defaultShortcut: nil),
+         ShortcutAction(id: CommandPalette.commandID, title: "Command Palette…", category: "View", defaultShortcut: nil)]
     }
 
     private static func entries() {
         let downloads = URL(fileURLWithPath: "/Users/example/Downloads", isDirectory: true)
         let notes = URL(fileURLWithPath: "/Users/example/Notes", isDirectory: true)
         let places = [PlacesModel.Place(name: "Downloads", url: downloads, symbolName: "arrow.down.circle")]
-        let bindings = ["menu.newFolder": AppPreferences.Shortcut(keyEquivalent: "n", modifierFlags: [.command, .shift])]
+        let bindings = ["menu.newFolder": Shortcut(keyEquivalent: "n", modifierFlags: [.command, .shift])]
         let rows = CommandPalette.entries(actions: sampleActions(), bindings: bindings,
                                           favourites: places, recentFolders: [notes, notes])
         check("the palette's own command is left out of its list",
@@ -113,9 +96,6 @@ enum CommandPaletteSmokeTests: SmokeSuite {
     // MARK: - Menu registration
 
     @MainActor private static func catalog() {
-        // Earlier suites exercise rebinding; the palette's rows show the
-        // user's current bindings, so start this section from the defaults.
-        AppPreferences.shared.shortcuts.resetAll()
         let action = ShortcutCatalog.action(CommandPalette.commandID)
         check("the palette is a customisable catalog command",
               action?.title == "Command Palette…" && action?.category == "View" && action?.context == .application)
@@ -131,24 +111,20 @@ enum CommandPaletteSmokeTests: SmokeSuite {
         check("the View menu carries the item the palette dispatches through",
               item?.title == "Command Palette…" && item?.menu?.title == "View",
               "menu=\(item?.menu?.title ?? "none")")
-        check("no other command claims ⇧⌘O", AppPreferences.shared.shortcuts.bindings
+        check("no other command claims ⇧⌘O", ShortcutStore.shared.bindings
             .filter { $0.value.isEquivalent(to: .init(keyEquivalent: "o", modifierFlags: [.command, .shift])) }
             .map(\.key) == [CommandPalette.commandID])
     }
 
     // MARK: - The real panel
 
-    @MainActor private static func panel(mode: ViewMode, fixture: URL) async throws {
-        let root = fixture.appendingPathComponent("panel-\(mode)", isDirectory: true)
-        let visited = root.appendingPathComponent("Visited", isDirectory: true)
-        try FileManager.default.createDirectory(at: visited, withIntermediateDirectories: true)
-        let store = DirectoryViewPropertiesStore(fileURL: fixture.appendingPathComponent("\(mode)-palette-views.json"))
-        let wc = MainWindowController(provider: LocalFileProvider(), places: PlacesModel(),
-                                      initialURL: root, viewPropertiesStore: store)
-        defer { wc.commandPalette.close(); wc.close() }
-        wc.window?.setContentSize(NSSize(width: 1000, height: 640))
-        wc.window?.center()
-        wc.window?.makeKeyAndOrderFront(nil)
+    @MainActor private static func panel(mode: ViewMode) async throws {
+        let workspace = try SmokeWorkspace("command-palette")
+        defer { workspace.remove() }
+        let root = workspace.root
+        let visited = try workspace.folder("Visited")
+        let wc = workspace.openWindow(key: true)
+        defer { wc.commandPalette.close() }
         await listed(wc.browser, at: root)
         wc.browser.setViewMode(mode)
 
@@ -161,28 +137,28 @@ enum CommandPaletteSmokeTests: SmokeSuite {
         let palette = wc.commandPalette
         palette.show()
         check("\(mode): the palette opens over its window",
-              palette.isVisible && palette.panelForTesting.parent === wc.window)
+              palette.isVisible && palette.list.panel.parent === wc.window)
         check("\(mode): the search field starts empty and every row is listed",
-              palette.queryForTesting.isEmpty && palette.visibleEntries.count > 20,
-              "\(palette.visibleEntries.count) rows")
+              palette.searchField.stringValue.isEmpty && palette.matches.count > 20,
+              "\(palette.matches.count) rows")
         check("\(mode): the list mirrors the sidebar's favourites",
-              Set(palette.visibleEntries.filter { $0.kind == .favourite }.map(\.title))
+              Set(palette.matches.map(\.entry).filter { $0.kind == .favourite }.map(\.title))
               == Set((wc.places.sections.first { $0.title == CommandPalette.favouriteCategory }?.places ?? [])
                   .map { "Go to \($0.name)" }))
         check("\(mode): the active pane's history appears as a Recent row",
-              palette.visibleEntries.contains { $0.kind == .recent && $0.url?.standardizedFileURL == visited.standardizedFileURL },
-              palette.visibleEntries.filter { $0.kind == .recent }.map(\.title).joined(separator: ", "))
+              palette.matches.map(\.entry).contains { $0.kind == .recent && $0.url?.standardizedFileURL == visited.standardizedFileURL },
+              palette.matches.map(\.entry).filter { $0.kind == .recent }.map(\.title).joined(separator: ", "))
 
         palette.applyQuery("new folder")
         check("\(mode): typing narrows the list to the matching command",
-              palette.visibleEntries.first?.id == "menu.newFolder" && palette.selectedEntry?.id == "menu.newFolder",
-              palette.visibleEntries.prefix(3).map(\.title).joined(separator: ", "))
+              palette.matches.first?.entry.id == "menu.newFolder" && palette.selectedEntry?.id == "menu.newFolder",
+              palette.matches.prefix(3).map(\.entry.title).joined(separator: ", "))
         check("\(mode): the row shows the command's current shortcut",
-              palette.visibleEntries.first?.shortcut == "⇧⌘N")
-        let rowCount = palette.visibleEntries.count
-        palette.moveSelection(by: 1)
+              palette.matches.first?.entry.shortcut == "⇧⌘N")
+        let rowCount = palette.matches.count
+        palette.handleCommand(#selector(NSResponder.moveDown(_:)))
         let second = palette.selectedEntry?.id
-        palette.moveSelection(by: -1)
+        palette.handleCommand(#selector(NSResponder.moveUp(_:)))
         check("\(mode): the arrow keys move and return to the first row",
               rowCount < 2 || (second != "menu.newFolder" && palette.selectedEntry?.id == "menu.newFolder"))
 
@@ -192,11 +168,8 @@ enum CommandPaletteSmokeTests: SmokeSuite {
         check("\(mode): running a command closes the palette", !palette.isVisible)
         check("\(mode): focus returns to the file view",
               wc.window?.firstResponder === wc.browser.focusView)
-        await expectEventually("\(mode): New Folder created the folder in the active pane", detail: {
-            (try? FileManager.default.contentsOfDirectory(atPath: root.path))?.joined(separator: ", ") ?? "unreadable"
-        }) {
-            ((try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? [])
-                .contains { $0.hasPrefix("untitled folder") }
+        await expectEventually("\(mode): New Folder created the folder in the active pane", detail: { "\(names(in: root))" }) {
+            hasNewFolder(root)
         }
 
         // A folder row navigates the active pane.
@@ -204,7 +177,7 @@ enum CommandPaletteSmokeTests: SmokeSuite {
         palette.applyQuery("Recent: " + visited.path)
         check("\(mode): a folder row is selected by its path",
               palette.selectedEntry?.url?.standardizedFileURL == visited.standardizedFileURL,
-              palette.visibleEntries.prefix(3).map(\.title).joined(separator: ", "))
+              palette.matches.prefix(3).map(\.entry.title).joined(separator: ", "))
         palette.handleCommand(#selector(NSResponder.insertNewline(_:)))
         await listed(wc.browser, at: visited)
         check("\(mode): a folder row navigates the active pane", !palette.isVisible)
@@ -224,7 +197,7 @@ enum CommandPaletteSmokeTests: SmokeSuite {
         palette.applyQuery("reopen closed tab")
         guard let reopen = palette.selectedEntry, reopen.id == "menu.reopenClosedTab" else {
             fail("\(mode): the disabled command is listed",
-                 palette.visibleEntries.prefix(3).map(\.title).joined(separator: ", "))
+                 palette.matches.prefix(3).map(\.entry.title).joined(separator: ", "))
         }
         check("\(mode): an unavailable command is listed but marked disabled",
               !palette.isEnabled(reopen) && !wc.tabs.canReopenClosedTab)
@@ -239,7 +212,7 @@ enum CommandPaletteSmokeTests: SmokeSuite {
         let hidden = wc.browser.showsHiddenFiles
         check("\(mode): the clickable row is the hidden-files command",
               palette.selectedEntry?.id == "menu.toggleHiddenFiles",
-              palette.visibleEntries.prefix(3).map(\.title).joined(separator: ", "))
+              palette.matches.prefix(3).map(\.entry.title).joined(separator: ", "))
         palette.activateSelection()
         check("\(mode): running a listed toggle reaches the active pane",
               wc.browser.showsHiddenFiles != hidden)
@@ -259,19 +232,12 @@ enum CommandPaletteSmokeTests: SmokeSuite {
 
     // MARK: - Split panes
 
-    @MainActor private static func split(fixture: URL) async throws {
-        let left = fixture.appendingPathComponent("split-left", isDirectory: true)
-        let right = fixture.appendingPathComponent("split-right", isDirectory: true)
-        for url in [left, right] {
-            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
-        }
-        let store = DirectoryViewPropertiesStore(fileURL: fixture.appendingPathComponent("split-palette-views.json"))
-        let wc = MainWindowController(provider: LocalFileProvider(), places: PlacesModel(),
-                                      initialURL: left, viewPropertiesStore: store)
-        defer { wc.commandPalette.close(); wc.close() }
-        wc.window?.setContentSize(NSSize(width: 1000, height: 640))
-        wc.window?.center()
-        wc.window?.makeKeyAndOrderFront(nil)
+    @MainActor private static func split() async throws {
+        let workspace = try SmokeWorkspace("command-palette-split")
+        defer { workspace.remove() }
+        let left = try workspace.folder("Left"), right = try workspace.folder("Right")
+        let wc = workspace.openWindow(at: left, key: true)
+        defer { wc.commandPalette.close() }
         await listed(wc.browser, at: left)
         let page = wc.tabs.currentPage
         let other = page.split(with: right)
@@ -284,33 +250,28 @@ enum CommandPaletteSmokeTests: SmokeSuite {
         palette.applyQuery("new folder")
         check("split: the command is selected", palette.selectedEntry?.id == "menu.newFolder")
         palette.handleCommand(#selector(NSResponder.insertNewline(_:)))
-        await expectEventually("split: the folder is created in the active pane", detail: {
-            "left=\((try? FileManager.default.contentsOfDirectory(atPath: left.path)) ?? []), "
-            + "right=\((try? FileManager.default.contentsOfDirectory(atPath: right.path)) ?? [])"
-        }) {
-            ((try? FileManager.default.contentsOfDirectory(atPath: right.path)) ?? [])
-                .contains { $0.hasPrefix("untitled folder") }
-        }
-        check("split: the inactive pane is untouched",
-              ((try? FileManager.default.contentsOfDirectory(atPath: left.path)) ?? []).isEmpty)
+        await expectEventually("split: the folder is created in the active pane",
+                               detail: { "left=\(names(in: left)), right=\(names(in: right))" }) { hasNewFolder(right) }
+        check("split: the inactive pane is untouched", names(in: left).isEmpty)
 
         page.activate(page.panes[0])
         palette.show()
         palette.applyQuery("new folder")
         palette.handleCommand(#selector(NSResponder.insertNewline(_:)))
-        await expectEventually("split: switching the active pane moves the target", detail: {
-            (try? FileManager.default.contentsOfDirectory(atPath: left.path))?.joined(separator: ", ") ?? "unreadable"
-        }) {
-            ((try? FileManager.default.contentsOfDirectory(atPath: left.path)) ?? [])
-                .contains { $0.hasPrefix("untitled folder") }
+        await expectEventually("split: switching the active pane moves the target", detail: { "\(names(in: left))" }) {
+            hasNewFolder(left)
         }
+
+        palette.show()
+        workspace.close(wc)
+        check("closing the window takes its open palette along", !palette.isVisible)
     }
 
-    @MainActor private static func listed(_ pane: BrowserViewController, at url: URL) async {
-        await waitUntil("directory listing", detail: { "\(pane.currentURL?.path ?? "nil") vs \(url.path)" }) {
-            pane.currentURL?.standardizedFileURL == url.standardizedFileURL
-                && pane.model.url?.standardizedFileURL == url.standardizedFileURL
-                && pane.model.generation > 0 && !pane.isPreparingArchive && !pane.model.isSearchResults
-        }
+    private static func names(in folder: URL) -> [String] {
+        (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
+    }
+
+    private static func hasNewFolder(_ folder: URL) -> Bool {
+        names(in: folder).contains { $0.hasPrefix("untitled folder") }
     }
 }

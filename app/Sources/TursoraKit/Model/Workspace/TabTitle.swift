@@ -5,11 +5,10 @@ import Foundation
 /// "|" character, which truncated like text and read as part of a name (D78).
 ///
 /// `plain` is the single-string form, still joined with "|". It is what the
-/// Rename Tab sheet shows and what the All Tabs overflow menu lists, and it is
-/// the fallback tooltip when a caller supplies none. It is NOT the tab tooltip
-/// the app actually shows — `TabPage.tabToolTip` builds that from the two panes'
-/// full paths — and NOT what the session store saves, which keeps only a
-/// user-typed custom title.
+/// Rename Tab sheet shows and what the All Tabs overflow menu lists. It is NOT
+/// the tab tooltip — `TabPage.tabToolTip` builds that from the two panes' full
+/// paths — and NOT what the session store saves, which keeps only a user-typed
+/// custom title.
 struct TabTitle: Equatable {
     static let plainSeparator = " | "
 

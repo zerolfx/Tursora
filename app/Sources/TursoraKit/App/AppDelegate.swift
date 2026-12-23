@@ -1,33 +1,21 @@
 import AppKit
 
-extension Notification.Name {
-    static let tursoraWorkspaceSaveRequested = Notification.Name("Tursora.workspaceSaveRequested")
-}
-
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
-    private var preferencesObserver: NSObjectProtocol?
+    /// Keeps the menu bar in step with the settings.
+    private var menuObservers: [NotificationToken] = []
     private(set) var windowControllers: [MainWindowController] = []
     let provider: FileProvider
     let places: PlacesModel
     private let dockDirectories: DockMenuDirectories
     private let updater: AppUpdater
     let workspaceStore: WorkspaceSessionStore
-    private let preferences: AppPreferences.Store
-    private let defaultViewPropertiesStore: DirectoryViewPropertiesStore
-    private var workspacePreferencesObserver: NSObjectProtocol?
-    private var workspaceRetryObserver: NSObjectProtocol?
-    private var workspaceSave: DispatchWorkItem?
-    private var hasStartedWorkspace = false
-    private var isRestoringWorkspace = false
-    private var isTerminating = false
+    private let viewPropertiesStore: DirectoryViewPropertiesStore
+    private(set) var autosave: WorkspaceAutosave!
+    private weak var activeWorkspaceWindow: MainWindowController?
     private var isCheckingTerminalQuit = false
     private var terminationPending = false
     var terminalTaskConfirmation: TerminalTaskConfirmation.Decision = TerminalTaskConfirmation.confirm
-    private var canReplaceSavedWorkspace = true
-    private var lastObservedWorkspace: WorkspaceSessionState?
-    private var restoresWorkspace: Bool
-    private weak var activeWorkspaceWindow: MainWindowController?
     /// What launching opens once the menus exist: the saved workspace, or what
     /// the smoke-test executable puts in its place.
     private let openFirstWindows: (AppDelegate) -> Void
@@ -35,27 +23,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     init(provider: FileProvider = LocalFileProvider(), places: PlacesModel = PlacesModel(),
          dockDirectories: DockMenuDirectories? = nil, updater: AppUpdater = .shared,
          workspaceStore: WorkspaceSessionStore = .shared,
-         preferences: AppPreferences.Store = AppPreferences.shared,
+         preferences: AppPreferences = .shared,
          viewPropertiesStore: DirectoryViewPropertiesStore = .shared,
          openFirstWindows: @escaping (AppDelegate) -> Void = { $0.beginWorkspaceSession() }) {
         self.updater = updater
         self.workspaceStore = workspaceStore
-        self.preferences = preferences
-        self.defaultViewPropertiesStore = viewPropertiesStore
-        self.restoresWorkspace = preferences.restoreWorkspaceOnLaunch
+        self.viewPropertiesStore = viewPropertiesStore
         self.provider = provider
         self.places = places
         self.dockDirectories = dockDirectories ?? .system(home: provider.homeURL)
         self.openFirstWindows = openFirstWindows
         super.init()
-        workspacePreferencesObserver = preferences.notificationCenter.addObserver(forName: .tursoraPreferencesChanged, object: preferences, queue: .main) { [weak self] _ in
-            self?.workspacePreferenceChanged()
-        }
-        workspaceRetryObserver = NotificationCenter.default.addObserver(forName: .tursoraWorkspaceSaveRequested, object: workspaceStore, queue: .main) { [weak self] _ in
-            guard let self, self.hasStartedWorkspace else { return }
-            if self.preferences.restoreWorkspaceOnLaunch { self.saveWorkspaceNow(replacingUnreadable: true) }
-            else { self.workspaceStore.clear() }
-        }
+        autosave = WorkspaceAutosave(store: workspaceStore, preferences: preferences) { [unowned self] in currentWorkspaceState }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -67,14 +46,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         default: break
         }
         NSApp.mainMenu = MainMenu.build()
+        menuObservers = [Notification.Name.tursoraPreferencesChanged, .tursoraShortcutsChanged].map {
+            NotificationCenter.default.observe($0) { _ in
+                if let menu = NSApp.mainMenu { MainMenu.applyPreferences(to: menu) }
+            }
+        }
+        ShortcutDispatcher.installInputProtection()
         // A run that crashed or was force-quit leaves its ZIP staging behind.
         // Every live session registers its directory and is closed at quit, so
         // anything still there at launch belongs to nobody. Off the main thread:
         // it touches the filesystem and nothing on screen waits for it.
-        DispatchQueue.global(qos: .utility).async { FileOperations.sweepOrphanedStorage() }
-        preferencesObserver = NotificationCenter.default.addObserver(forName: .tursoraPreferencesChanged, object: nil, queue: .main) { _ in
-            if let menu = NSApp.mainMenu { MainMenu.applyPreferences(to: menu) }
-        }
+        DispatchQueue.global(qos: .utility).async { OwnedTemporaryDirectory.sweepOrphans() }
         openFirstWindows(self)
         updater.start()
         NSApp.activate(ignoringOtherApps: true)
@@ -85,12 +67,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     func applicationWillTerminate(_ notification: Notification) {
         // Capture logical archive locations before any shutdown removes their
         // temporary workspace, and before cleanup changes focus or window state.
-        prepareWorkspaceForTermination()
+        autosave.prepareForTermination()
         do { try DirectoryViewPropertiesStore.shared.flush() }
         catch { NSLog("Could not save folder view settings: %@", error.localizedDescription) }
         InfoWindowController.closeAll()
         windowControllers.forEach {
-            $0.shutdownTerminal()
+            $0.terminal.shutdown()
             // Release transfer journals while the process is still alive so
             // private recovery storage is reclaimed on an ordinary quit.
             $0.window?.undoManager?.removeAllActions()
@@ -114,16 +96,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         guard confirmTerminalTermination() else { return .terminateCancel }
         terminationPending = true
         // Save pending logical ZIP destinations before cancelling workers.
-        prepareWorkspaceForTermination()
+        autosave.prepareForTermination()
         // Reply only after AppKit has received terminateLater, even when there
         // are no workers. Temporary roots outlive their extraction processes.
         DispatchQueue.main.async {
-            TransferTasksWindowController.shared.cancelAll {
+            TransferTaskCenter.shared.cancelAll {
                 ArchiveWorkspace.shared.shutdownAll {
                     let terminals = DispatchGroup()
                     for controller in self.windowControllers {
                         terminals.enter()
-                        controller.shutdownTerminal { terminals.leave() }
+                        controller.terminal.shutdown { terminals.leave() }
                     }
                     terminals.notify(queue: .main) {
                         // A just-closed window may already have left our array
@@ -144,7 +126,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         guard !isCheckingTerminalQuit else { return false }
         isCheckingTerminalQuit = true
         defer { isCheckingTerminalQuit = false }
-        return terminalTaskConfirmation(.quit, windowControllers.compactMap { $0.terminalPanel?.activitySnapshot() })
+        return terminalTaskConfirmation(.quit, windowControllers.compactMap { $0.terminal.panel?.activitySnapshot() })
     }
 
     /// A file manager stays alive with no windows open, like Finder does.
@@ -186,142 +168,68 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         newWindow(at: provider.homeURL)
     }
 
+    /// A launch places and shows the windows it opens by itself.
     @discardableResult
-    func newWindow(snapshot: TabSnapshot, viewPropertiesStore: DirectoryViewPropertiesStore) -> MainWindowController {
-        let wc = newWindow(at: snapshot.panes.first?.url ?? provider.homeURL, viewPropertiesStore: viewPropertiesStore)
-        snapshot.restore(in: wc.tabs)
-        return wc
-    }
-
-    @discardableResult
-    func newWindow(at url: URL, viewPropertiesStore: DirectoryViewPropertiesStore? = nil,
-                   show: Bool = true, cascade: Bool = true) -> MainWindowController {
-        let wc = MainWindowController(provider: provider, places: places, initialURL: url,
-                                      viewPropertiesStore: viewPropertiesStore ?? defaultViewPropertiesStore)
+    func newWindow(at url: URL, show: Bool = true) -> MainWindowController {
+        let wc = MainWindowController(provider: provider, places: places, initialURL: url, viewPropertiesStore: viewPropertiesStore)
         windowControllers.append(wc)
+        wc.openWindow = { [weak self] in self?.newWindow(at: $0) }
         wc.onClose = { [weak self, weak wc] in
             guard let self else { return }
             self.windowControllers.removeAll { $0 === wc }
             if self.activeWorkspaceWindow === wc { self.activeWorkspaceWindow = self.windowControllers.last }
-            self.workspaceChanged()
+            self.autosave.windowsChanged()
         }
         wc.onSessionChanged = { [weak self, weak wc] in
             guard let self, let wc else { return }
             if wc.window?.isKeyWindow == true { self.activeWorkspaceWindow = wc }
-            self.workspaceChanged()
-        }
-        // Cascade new windows instead of stacking them exactly on top of each other.
-        if cascade, let last = windowControllers.dropLast().last?.window, let w = wc.window {
-            MainWindowController.cascade(w, from: last)
+            self.autosave.windowsChanged()
         }
         if show {
+            // Cascade new windows instead of stacking them exactly on top of each other.
+            if let last = windowControllers.dropLast().last?.window, let w = wc.window {
+                WindowPlacement.cascade(w, from: last)
+            }
             activeWorkspaceWindow = wc
             wc.showWindow(self)
         }
-        workspaceChanged()
+        autosave.windowsChanged()
         return wc
     }
 
     /// Called once at application launch, separately from menus/updater setup
     /// so lifecycle tests can use their own provider, preferences and disk file.
     func beginWorkspaceSession(showWindows: Bool = true) {
-        guard !hasStartedWorkspace else { return }
-        isRestoringWorkspace = true
+        autosave.begin { openWindows(of: $0, show: showWindows) }
+    }
+
+    private func openWindows(of saved: WorkspaceSessionState, show: Bool) {
         let explicitlyOpenedWindow = windowControllers.last
         var restored: [(MainWindowController, WorkspaceWindowState)] = []
-        var restoredActiveIndex = 0
-        if preferences.restoreWorkspaceOnLaunch {
-            switch workspaceStore.load() {
-            case .loaded(let state):
-                restoredActiveIndex = state.activeWindowIndex
-                for savedWindow in state.windows {
-                    guard let initialURL = savedWindow.tabs.first?.panes.first?.url else { continue }
-                    let wc = newWindow(at: initialURL, show: false, cascade: false)
-                    wc.restoreWorkspaceSession(savedWindow)
-                    restored.append((wc, savedWindow))
-                }
-            case .missing: break
-            case .unsupported, .corrupt, .readError:
-                // Keep an unreadable/newer file intact until an explicit retry
-                // or toggling the preference starts a new saved workspace.
-                canReplaceSavedWorkspace = false
-            }
-        } else {
-            workspaceStore.clear()
+        for savedWindow in saved.windows {
+            guard let initialURL = savedWindow.tabs.first?.panes.first?.url else { continue }
+            let wc = newWindow(at: initialURL, show: false)
+            wc.restoreWorkspaceSession(savedWindow)
+            restored.append((wc, savedWindow))
         }
-        if windowControllers.isEmpty { newWindow(at: provider.homeURL, show: false, cascade: false) }
-        if showWindows {
+        if windowControllers.isEmpty { newWindow(at: provider.homeURL, show: false) }
+        if show {
             for (wc, saved) in restored {
                 wc.window?.orderBack(nil)
                 if saved.isMiniaturized { wc.window?.miniaturize(nil) }
             }
         }
-        let selected = restored.indices.contains(restoredActiveIndex) ? restored[restoredActiveIndex].0 : windowControllers.first
+        let selected = restored.indices.contains(saved.activeWindowIndex) ? restored[saved.activeWindowIndex].0 : windowControllers.first
         activeWorkspaceWindow = explicitlyOpenedWindow ?? selected
-        if showWindows, let active = activeWorkspaceWindow {
-            // Restoring an all-minimized workspace should not unminimize it.
-            if active.window?.isMiniaturized != true {
-                active.window?.makeKeyAndOrderFront(nil)
-                active.window?.makeFirstResponder(active.browser.focusView)
-            }
+        // Restoring an all-minimized workspace should not unminimize it.
+        if show, let active = activeWorkspaceWindow, active.window?.isMiniaturized != true {
+            active.window?.makeKeyAndOrderFront(nil)
+            active.window?.makeFirstResponder(active.browser.focusView)
         }
-        hasStartedWorkspace = true
-        isRestoringWorkspace = false
-        lastObservedWorkspace = currentWorkspaceState
     }
 
     var currentWorkspaceState: WorkspaceSessionState {
         WorkspaceSessionState(windows: windowControllers.map(\.workspaceSessionState),
                               activeWindowIndex: windowControllers.firstIndex { $0 === activeWorkspaceWindow } ?? 0)
-    }
-
-    private func workspaceChanged() {
-        guard hasStartedWorkspace, !isRestoringWorkspace, !isTerminating,
-              preferences.restoreWorkspaceOnLaunch, canReplaceSavedWorkspace else { return }
-        let state = currentWorkspaceState
-        guard state != lastObservedWorkspace else { return }
-        lastObservedWorkspace = state
-        workspaceSave?.cancel()
-        let task = DispatchWorkItem { [weak self] in self?.saveWorkspaceNow() }
-        workspaceSave = task
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: task)
-    }
-
-    @discardableResult
-    func saveWorkspaceNow(replacingUnreadable: Bool = false) -> Bool {
-        workspaceSave?.cancel()
-        workspaceSave = nil
-        guard hasStartedWorkspace, preferences.restoreWorkspaceOnLaunch else { return false }
-        if replacingUnreadable { canReplaceSavedWorkspace = true }
-        guard canReplaceSavedWorkspace else { return false }
-        let state = currentWorkspaceState
-        lastObservedWorkspace = state
-        return workspaceStore.save(state)
-    }
-
-    func prepareWorkspaceForTermination() {
-        guard !isTerminating else { return }
-        isTerminating = true
-        if preferences.restoreWorkspaceOnLaunch { saveWorkspaceNow() }
-        else { workspaceStore.flush() } // Retry a previously failed clear on quit.
-    }
-
-    private func workspacePreferenceChanged() {
-        let enabled = preferences.restoreWorkspaceOnLaunch
-        guard enabled != restoresWorkspace else { return }
-        restoresWorkspace = enabled
-        guard hasStartedWorkspace else { return }
-        workspaceSave?.cancel()
-        workspaceSave = nil
-        canReplaceSavedWorkspace = true
-        if enabled { saveWorkspaceNow() }
-        else { workspaceStore.clear() }
-    }
-
-    deinit {
-        workspaceSave?.cancel()
-        if let preferencesObserver { NotificationCenter.default.removeObserver(preferencesObserver) }
-        if let workspacePreferencesObserver { preferences.notificationCenter.removeObserver(workspacePreferencesObserver) }
-        if let workspaceRetryObserver { NotificationCenter.default.removeObserver(workspaceRetryObserver) }
     }
 }

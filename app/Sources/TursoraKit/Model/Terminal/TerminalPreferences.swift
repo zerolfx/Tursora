@@ -7,9 +7,46 @@ extension Notification.Name {
 /// Terminal preferences are application-wide; neither navigation nor a settings
 /// edit writes shell input. Store validation and launch validation are separate
 /// because an executable can disappear after the preference was saved.
-enum TerminalPreferences {
-    static let shared = Store()
+final class TerminalPreferences {
+    static let shared = TerminalPreferences()
     static let storageKey = "terminalPreferences.v1"
+
+    private let defaults: UserDefaults
+    let notificationCenter: NotificationCenter
+    private let isExecutable: (String) -> Bool
+    var configuration: Configuration {
+        guard let data = defaults.data(forKey: Self.storageKey),
+              var decoded = try? JSONDecoder().decode(Configuration.self, from: data) else { return Configuration() }
+        // Removing a font must not silently reset the user's chosen shell.
+        if !decoded.fontName.isEmpty,
+           NSFont(name: decoded.fontName, size: 12).map(Configuration.isMonospaced) != true { decoded.fontName = "" }
+        return (try? decoded.normalized()) ?? Configuration()
+    }
+
+    init(defaults: UserDefaults = AppDefaults.shared, notificationCenter: NotificationCenter = .default,
+         isExecutable: @escaping (String) -> Bool = TerminalPreferences.isExecutableFile) {
+        self.defaults = defaults
+        self.notificationCenter = notificationCenter
+        self.isExecutable = isExecutable
+    }
+
+    func set(_ configuration: Configuration) throws {
+        let value = try configuration.normalized()
+        let previous = self.configuration
+        if value.shellMode == .custom,
+           value.shellMode != previous.shellMode || value.customShell != previous.customShell {
+            _ = try value.resolvedShell(isExecutable: isExecutable)
+        }
+        guard value != previous else { return }
+        defaults.set(try JSONEncoder().encode(value), forKey: Self.storageKey)
+        notificationCenter.post(name: .tursoraTerminalPreferencesChanged, object: self)
+    }
+
+    func reset() {
+        let changed = configuration != Configuration()
+        defaults.removeObject(forKey: Self.storageKey)
+        if changed { notificationCenter.post(name: .tursoraTerminalPreferencesChanged, object: self) }
+    }
 
     enum ShellMode: String, Codable, CaseIterable { case system, custom }
     enum Theme: String, Codable, CaseIterable {
@@ -157,44 +194,5 @@ enum TerminalPreferences {
         var isDirectory: ObjCBool = false
         return FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory)
             && !isDirectory.boolValue && FileManager.default.isExecutableFile(atPath: path)
-    }
-
-    final class Store {
-        private let defaults: UserDefaults
-        let notificationCenter: NotificationCenter
-        private let isExecutable: (String) -> Bool
-        var configuration: Configuration {
-            guard let data = defaults.data(forKey: TerminalPreferences.storageKey),
-                  var decoded = try? JSONDecoder().decode(Configuration.self, from: data) else { return Configuration() }
-            // Removing a font must not silently reset the user's chosen shell.
-            if !decoded.fontName.isEmpty,
-               NSFont(name: decoded.fontName, size: 12).map(Configuration.isMonospaced) != true { decoded.fontName = "" }
-            return (try? decoded.normalized()) ?? Configuration()
-        }
-
-        init(defaults: UserDefaults = AppDefaults.shared, notificationCenter: NotificationCenter = .default,
-             isExecutable: @escaping (String) -> Bool = TerminalPreferences.isExecutableFile) {
-            self.defaults = defaults
-            self.notificationCenter = notificationCenter
-            self.isExecutable = isExecutable
-        }
-
-        func set(_ configuration: Configuration) throws {
-            let value = try configuration.normalized()
-            let previous = self.configuration
-            if value.shellMode == .custom,
-               value.shellMode != previous.shellMode || value.customShell != previous.customShell {
-                _ = try value.resolvedShell(isExecutable: isExecutable)
-            }
-            guard value != previous else { return }
-            defaults.set(try JSONEncoder().encode(value), forKey: TerminalPreferences.storageKey)
-            notificationCenter.post(name: .tursoraTerminalPreferencesChanged, object: self)
-        }
-
-        func reset() {
-            let changed = configuration != Configuration()
-            defaults.removeObject(forKey: TerminalPreferences.storageKey)
-            if changed { notificationCenter.post(name: .tursoraTerminalPreferencesChanged, object: self) }
-        }
     }
 }

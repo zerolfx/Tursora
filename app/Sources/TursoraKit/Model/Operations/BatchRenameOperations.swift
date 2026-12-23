@@ -1,31 +1,23 @@
 import Foundation
 
-/// Applying a batch rename. Kept apart from the single-item rename because a
-/// batch can contain chains (a→b while b→c) and swaps: every item first moves
-/// to a unique temporary name, so no intermediate state can collide, and a
-/// failure rolls the whole batch back.
+/// Renaming the items of a selection. Several at once can contain chains (a→b
+/// while b→c) and swaps: every item first moves to a unique temporary name, so
+/// no intermediate state can collide, and a failure rolls the whole batch back.
 extension FileOperations {
 
     /// One requested rename. `newName` is a file name, never a path.
     struct RenameRequest: Equatable {
         let url: URL
         let newName: String
-        init(url: URL, newName: String) { self.url = url; self.newName = newName }
     }
 
-    /// The names a directory already holds, hidden files included. Returns an
-    /// empty set for an unreadable directory — the rename itself still reports
-    /// the real error.
-    static func siblingNames(in directory: URL) -> Set<String> {
-        guard let names = try? FileManager.default.contentsOfDirectory(atPath: directory.path) else { return [] }
-        return Set(names)
-    }
-
-    /// Sibling names for every directory the entries live in.
-    static func siblingNames(forEntries entries: [BatchRename.Entry]) -> [String: Set<String>] {
+    /// The names every folder of the entries already holds, hidden files
+    /// included, by the folder's path. None for an unreadable folder: the rename
+    /// itself still reports the real error.
+    static func siblingNames(of entries: [BatchRename.Entry]) -> [String: Set<String>] {
         var result: [String: Set<String>] = [:]
-        for entry in entries where result[entry.directoryKey] == nil {
-            result[entry.directoryKey] = siblingNames(in: entry.directory)
+        for folder in entries.map(\.directoryKey) where result[folder] == nil {
+            result[folder] = Set((try? FileManager.default.contentsOfDirectory(atPath: folder)) ?? [])
         }
         return result
     }
@@ -40,6 +32,11 @@ extension FileOperations {
     /// outside the batch, a permission error, …).
     @discardableResult
     static func renameBatch(_ requests: [RenameRequest], restoring: Bool = false) throws -> [(from: URL, to: URL)] {
+        // One item has nothing to collide with inside the batch.
+        if let only = requests.first, requests.count == 1 {
+            guard only.url.lastPathComponent != only.newName else { return [] }
+            return [(from: only.url, to: try rename(only.url, to: only.newName, restoring: restoring))]
+        }
         if let problem = BatchRename.overlappingProblem(requests.map { .init(url: $0.url) }) {
             throw NSError(domain: "Tursora.BatchRename", code: 1,
                           userInfo: [NSLocalizedDescriptionKey: problem.message])
@@ -91,14 +88,5 @@ extension FileOperations {
     /// two-pass scheme.
     static func reverseRenameBatch(_ pairs: [(from: URL, to: URL)]) throws -> [(from: URL, to: URL)] {
         try renameBatch(pairs.reversed().map { RenameRequest(url: $0.to, newName: $0.from.lastPathComponent) }, restoring: true)
-    }
-}
-
-extension DirectoryChanges {
-    /// A batch carries every item's rename in one broadcast, so each pane and
-    /// Info window can follow its own item to its new name.
-    static func postRenames(_ pairs: [(from: URL, to: URL)]) {
-        guard !pairs.isEmpty else { return }
-        post(affected(sources: pairs.map(\.from) + pairs.map(\.to)), renames: pairs)
     }
 }

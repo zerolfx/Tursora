@@ -3,32 +3,17 @@ import AppKit
 
 /// Cross-feature regressions: search stays transient while directory defaults,
 /// ordinary peers and cancellable file transfers retain their own identities.
-enum IntegratedSearchSmokeTests: SmokeSuite {
-    static let checkPrefix = "integrated search: "
-    static func run(completion: @escaping () -> Void) {
-        Task { @MainActor in
-            let fixture = FileManager.default.temporaryDirectory
-                .appendingPathComponent("tursora-integrated-search-" + UUID().uuidString)
-                .resolvingSymlinksInPath()
-            defer {
-                try? FileManager.default.removeItem(at: fixture)
-                TransferTasksWindowController.shared.clearFinished(nil)
-            }
-            do {
-                try FileManager.default.createDirectory(at: fixture, withIntermediateDirectories: true)
-                for policy: DirectoryViewPropertiesStore.Policy in [.perDirectory, .unified] {
-                    try await transientViews(policy: policy, in: fixture)
-                }
-                try await linkedSources(in: fixture)
-                for mode: ViewMode in [.details, .icons] {
-                    try await resultTransfers(mode: mode, in: fixture)
-                }
-                try await commandTargets(in: fixture)
-                completion()
-            } catch {
-                check("fixtures complete", false, error.localizedDescription)
-            }
-        }
+@MainActor
+enum IntegratedSearchSmokeTests: FileSuite {
+    nonisolated static let name = "Integrated search"
+    nonisolated static let checkPrefix = "integrated search: "
+
+    static func run() async throws {
+        defer { TransferTasksWindowController.shared.clearFinished(nil) }
+        for policy: DirectoryViewPropertiesStore.Policy in [.perDirectory, .unified] { try await transientViews(policy: policy) }
+        try await linkedSources()
+        for mode: ViewMode in [.details, .icons] { try await resultTransfers(mode: mode) }
+        try await commandTargets()
     }
 
     private static var folderProperties: DirectoryViewProperties {
@@ -59,22 +44,19 @@ enum IntegratedSearchSmokeTests: SmokeSuite {
         return value
     }
 
-    @MainActor private static func transientViews(policy: DirectoryViewPropertiesStore.Policy,
-                                                   in fixture: URL) async throws {
-        let fm = FileManager.default
-        let root = fixture.appendingPathComponent("views-\(policy.rawValue)")
-        let nested = root.appendingPathComponent("Nested")
-        try fm.createDirectory(at: nested, withIntermediateDirectories: true)
-        try Data("nested search result".utf8).write(to: nested.appendingPathComponent("needle.txt"))
-        try Data("ordinary source selection".utf8).write(to: root.appendingPathComponent("ordinary.txt"))
-        let store = DirectoryViewPropertiesStore(fileURL: fixture.appendingPathComponent("\(policy.rawValue)-views.json"),
-                                                 initialDefaults: folderProperties)
+    private static func transientViews(policy: DirectoryViewPropertiesStore.Policy) async throws {
+        let workspace = try SmokeWorkspace("integrated-search-views")
+        defer { workspace.remove() }
+        let root = try workspace.folder("Root")
+        try workspace.folder("Root/Nested")
+        try workspace.file("Root/Nested/needle.txt", "nested search result")
+        try workspace.file("Root/ordinary.txt", "ordinary source selection")
+        let store = workspace.viewProperties
         let key = DirectoryViewPropertiesStore.directoryKey(for: root)!
+        store.setDefault(folderProperties)
         store.save(folderProperties, forKey: key)
         store.setPolicy(policy)
-        let wc = MainWindowController(provider: LocalFileProvider(), places: PlacesModel(), initialURL: root,
-                                      viewPropertiesStore: store)
-        defer { wc.close() }
+        let wc = workspace.openWindow(at: root)
         let browser = wc.browser
         await listed(browser, at: root)
         wc.tabs.toggleSplit()
@@ -87,16 +69,14 @@ enum IntegratedSearchSmokeTests: SmokeSuite {
         await searched(browser)
         apply(searchProperties, to: browser)
         check("\(policy): changing every search view property stays temporary",
-              browser.currentViewProperties == searchProperties
+              browser.viewSettings.properties == searchProperties
               && store.properties(forKey: key) == folderProperties
               && store.defaultProperties == folderProperties
-              && peer.currentViewProperties == folderProperties
+              && peer.viewSettings.properties == folderProperties
               && browser.isSearching && !peer.isSearching)
-        let defaultAction = NSMenuItem(title: "", action: #selector(MainWindowController.useCurrentViewAsDefault(_:)), keyEquivalent: "")
-        let resetAction = NSMenuItem(title: "", action: #selector(MainWindowController.restoreFolderViewDefaults(_:)), keyEquivalent: "")
         check("\(policy): search disables directory default and reset menu entries",
-              wc.validateViewPropertiesMenuItem(defaultAction) == false
-              && wc.validateViewPropertiesMenuItem(resetAction) == false)
+              !wc.validateMenuItem(menuItem(#selector(MainWindowController.useCurrentViewAsDefault(_:))))
+              && !wc.validateMenuItem(menuItem(#selector(MainWindowController.restoreFolderViewDefaults(_:)))))
         // Direct dispatch checks the action guard independently of menu validation.
         wc.useCurrentViewAsDefault(nil)
         wc.restoreFolderViewDefaults(nil)
@@ -109,13 +89,13 @@ enum IntegratedSearchSmokeTests: SmokeSuite {
         await searched(browser)
         check("\(policy): explicit and notification refreshes preserve search context and temporary view",
               browser.isSearching && browser.model.isSearchResults && browser.model.url == nil
-              && browser.searchSession.request == request && browser.currentViewProperties == searchProperties)
+              && browser.searchSession.request == request && browser.viewSettings.properties == searchProperties)
         browser.closeSearch()
         await listed(browser, at: root)
         check("\(policy): closing search restores the folder view and original selection",
-              browser.currentViewProperties == folderProperties
+              browser.viewSettings.properties == folderProperties
               && browser.fileView.selectedItems.map(\.name) == ["ordinary.txt"]
-              && peer.currentViewProperties == folderProperties)
+              && peer.viewSettings.properties == folderProperties)
 
         // An explicit Settings/default change may update ordinary panes, but it
         // must not overwrite a search view or persist that view in response.
@@ -128,33 +108,33 @@ enum IntegratedSearchSmokeTests: SmokeSuite {
         store.setDefault(newDefault)
         if policy == .perDirectory { store.reset(key: key) }
         check("\(policy): global default and folder reset notifications leave search views untouched",
-              browser.currentViewProperties == searchProperties && browser.isSearching
-              && peer.currentViewProperties == newDefault && store.defaultProperties == newDefault)
+              browser.viewSettings.properties == searchProperties && browser.isSearching
+              && peer.viewSettings.properties == newDefault && store.defaultProperties == newDefault)
         browser.closeSearch()
         await listed(browser, at: root)
         check("\(policy): leaving search picks up the newly chosen directory default",
-              browser.currentViewProperties == newDefault && store.properties(forKey: key) == newDefault)
+              browser.viewSettings.properties == newDefault && store.properties(forKey: key) == newDefault)
         try store.flush()
     }
 
-    @MainActor private static func linkedSources(in fixture: URL) async throws {
+    private static func linkedSources() async throws {
         let fm = FileManager.default
-        let root = fixture.appendingPathComponent("linked-transfer-sources")
-        let folder = root.appendingPathComponent("target")
-        let destination = root.appendingPathComponent("destination")
-        for url in [folder, destination] { try fm.createDirectory(at: url, withIntermediateDirectories: true) }
+        let workspace = try SmokeWorkspace("integrated-search-links")
+        defer { workspace.remove() }
+        let root = workspace.root
+        let folder = try workspace.folder("target")
+        let destination = try workspace.folder("destination")
+        let bytes = Data("explicit linked child must be copied separately".utf8)
         let file = folder.appendingPathComponent("child.txt")
+        try bytes.write(to: file)
         let link = root.appendingPathComponent("linked-folder")
         let linkedChild = link.appendingPathComponent(file.lastPathComponent)
-        let bytes = Data("explicit linked child must be copied separately".utf8)
-        try bytes.write(to: file)
         try fm.createSymbolicLink(at: link, withDestinationURL: folder)
         let task = TransferTask(sources: [link, linkedChild, link], destination: destination, kind: .copy)
         check("task normalization retains a symbolic link and its explicit child as separate sources",
               task.sources.map(\.standardizedFileURL) == [link, linkedChild].map(\.standardizedFileURL))
         var result: FileOperations.TransferResult?
-        FileOperations.transfer([link, linkedChild, link], to: destination, kind: .copy,
-                                conflict: { _ in .init(resolution: .cancel) }, task: task) { result = $0 }
+        FileOperations.transfer(task, conflict: { $1(.init(resolution: .cancel)) }) { result = $0 }
         await waitUntil("linked source transfer completes") { result != nil }
         let copiedLink = destination.appendingPathComponent(link.lastPathComponent)
         let copiedChild = destination.appendingPathComponent(file.lastPathComponent)
@@ -164,11 +144,9 @@ enum IntegratedSearchSmokeTests: SmokeSuite {
               && (try? fm.destinationOfSymbolicLink(atPath: copiedLink.path)) == folder.path
               && (try? Data(contentsOf: copiedChild)) == bytes && (try? Data(contentsOf: file)) == bytes)
 
-        let container = root.appendingPathComponent("container")
-        let secondDestination = root.appendingPathComponent("intermediate-link-destination")
-        for url in [container, secondDestination] { try fm.createDirectory(at: url, withIntermediateDirectories: false) }
-        let ordinaryChild = container.appendingPathComponent("ordinary.txt")
-        try Data("included by the selected directory".utf8).write(to: ordinaryChild)
+        let container = try workspace.folder("container")
+        let secondDestination = try workspace.folder("intermediate-link-destination")
+        let ordinaryChild = try workspace.file("container/ordinary.txt", "included by the selected directory")
         let intermediateLink = container.appendingPathComponent("external")
         let externalChild = intermediateLink.appendingPathComponent(file.lastPathComponent)
         try fm.createSymbolicLink(at: intermediateLink, withDestinationURL: folder)
@@ -179,39 +157,34 @@ enum IntegratedSearchSmokeTests: SmokeSuite {
         check("intermediate-link source filtering preserves surviving input order",
               FileOperations.mutationSources([externalChild, ordinaryChild, container, externalChild]) == [externalChild, container])
         var intermediateResult: FileOperations.TransferResult?
-        FileOperations.transfer(inputs, to: secondDestination, kind: .copy,
-                                conflict: { _ in .init(resolution: .cancel) }, task: intermediateTask) { intermediateResult = $0 }
+        FileOperations.transfer(intermediateTask, conflict: { $1(.init(resolution: .cancel)) }) { intermediateResult = $0 }
         await waitUntil("intermediate linked child transfer completes") { intermediateResult != nil }
         let copiedContainer = secondDestination.appendingPathComponent(container.lastPathComponent)
         let standaloneChild = secondDestination.appendingPathComponent(file.lastPathComponent)
         check("the worker publishes the directory tree and its separately selected external child",
               intermediateTask.snapshot.state == .completed && intermediateResult?.failures.isEmpty == true
               && paths(intermediateResult?.created ?? []) == paths([copiedContainer, standaloneChild])
-              && (try? String(contentsOf: copiedContainer.appendingPathComponent(ordinaryChild.lastPathComponent))) == "included by the selected directory"
+              && text(copiedContainer.appendingPathComponent(ordinaryChild.lastPathComponent)) == "included by the selected directory"
               && (try? fm.destinationOfSymbolicLink(atPath: copiedContainer.appendingPathComponent(intermediateLink.lastPathComponent).path)) == folder.path
               && (try? Data(contentsOf: standaloneChild)) == bytes && (try? Data(contentsOf: file)) == bytes)
 
         // A selected real directory below a symlink still covers its own ordinary
         // children: only the path between that selection and its child matters.
-        let nestedTarget = folder.appendingPathComponent("nested")
-        try fm.createDirectory(at: nestedTarget, withIntermediateDirectories: false)
-        try bytes.write(to: nestedTarget.appendingPathComponent("nested.txt"))
+        try workspace.file("target/nested/nested.txt", "covered by its folder")
         let linkedNested = intermediateLink.appendingPathComponent("nested")
         let nestedChild = linkedNested.appendingPathComponent("nested.txt")
         check("a selected actual directory below a link still deduplicates its direct child",
               FileOperations.mutationSources([nestedChild, linkedNested]) == [linkedNested])
     }
 
-    @MainActor private static func resultTransfers(mode: ViewMode, in fixture: URL) async throws {
-        let fm = FileManager.default
-        let root = fixture.appendingPathComponent("transfers-\(mode.rawValue)/source")
-        let firstParent = root.appendingPathComponent("First")
-        let secondParent = root.appendingPathComponent("Second")
-        let tree = root.appendingPathComponent("needle-tree")
-        let destination = root.deletingLastPathComponent().appendingPathComponent("destination")
-        for folder in [firstParent, secondParent, tree, destination] {
-            try fm.createDirectory(at: folder, withIntermediateDirectories: true)
-        }
+    private static func resultTransfers(mode: ViewMode) async throws {
+        let workspace = try SmokeWorkspace("integrated-search-transfers")
+        defer { workspace.remove() }
+        let root = try workspace.folder("source")
+        let firstParent = try workspace.folder("source/First")
+        let secondParent = try workspace.folder("source/Second")
+        let tree = try workspace.folder("source/needle-tree")
+        let destination = try workspace.folder("destination")
         let first = firstParent.appendingPathComponent("needle.bin")
         let second = secondParent.appendingPathComponent("needle.bin")
         let child = tree.appendingPathComponent("needle-child.bin")
@@ -220,10 +193,7 @@ enum IntegratedSearchSmokeTests: SmokeSuite {
         try firstBytes.write(to: first)
         try secondBytes.write(to: second)
         try firstBytes.write(to: child)
-        let store = DirectoryViewPropertiesStore(fileURL: fixture.appendingPathComponent("transfer-\(mode.rawValue)-views.json"))
-        let wc = MainWindowController(provider: LocalFileProvider(), places: PlacesModel(), initialURL: root,
-                                      viewPropertiesStore: store)
-        defer { wc.close() }
+        let wc = workspace.openWindow(at: root)
         let browser = wc.browser
         await listed(browser, at: root)
         wc.tabs.openInOtherPane(destination)
@@ -241,16 +211,16 @@ enum IntegratedSearchSmokeTests: SmokeSuite {
         check("\(mode): recursive same-name selection keeps both exact source URLs",
               paths(browser.fileView.selectedItems.map(\.url)) == paths([first, second]))
         browser.duplicate(nil)
-        guard let task = browser.lastTransferTask,
+        guard let task = browser.lastTask,
               let row = TransferTasksWindowController.shared.row(for: task.id),
               let undo = wc.window?.undoManager else {
-            check("\(mode): search Duplicate starts the shared task controls", false); return
+            fail("\(mode): search Duplicate starts the shared task controls")
         }
         await waitUntil("\(mode) duplicate reaches interior bytes") { task.snapshot.completedBytes >= 64 * 1024 && !task.snapshot.isTerminal }
-        TransferTasksWindowController.shared.refresh()
+        TransferTaskCenter.shared.refresh()
         row.pauseButton.performClick(nil)
         await waitUntil("\(mode) duplicate pause is acknowledged") { task.snapshot.state == .paused }
-        TransferTasksWindowController.shared.refresh()
+        TransferTaskCenter.shared.refresh()
         let pausedBytes = task.snapshot.completedBytes
         try await Task.sleep(nanoseconds: 80_000_000)
         check("\(mode): search Duplicate pauses inside a file without changing the query",
@@ -280,9 +250,9 @@ enum IntegratedSearchSmokeTests: SmokeSuite {
         // Cancellation must remove its staged subtree without touching sources.
         browser.fileView.select(urls: [tree, child])
         browser.copyToOtherPane(nil)
-        guard let cancelled = browser.lastTransferTask, cancelled.id != task.id,
+        guard let cancelled = browser.lastTask, cancelled.id != task.id,
               let cancelRow = TransferTasksWindowController.shared.row(for: cancelled.id) else {
-            check("\(mode): search parent/child Copy starts an independent task", false); return
+            fail("\(mode): search parent/child Copy starts an independent task")
         }
         await waitUntil("\(mode) subtree copy reaches interior bytes") { cancelled.snapshot.completedBytes >= 64 * 1024 && !cancelled.snapshot.isTerminal }
         cancelRow.cancelButton.performClick(nil)
@@ -290,13 +260,13 @@ enum IntegratedSearchSmokeTests: SmokeSuite {
         await searched(browser)
         check("\(mode): cancelling parent/child search Copy preserves sources and publishes no partial tree",
               cancelled.snapshot.state == .cancelled
-              && (try? fm.contentsOfDirectory(atPath: destination.path)) == []
+              && exists(destination) && names(in: destination).isEmpty
               && (try? Data(contentsOf: child)) == firstBytes && !undo.canUndo && browser.isSearching)
 
         browser.fileView.select(urls: [tree, child])
         browser.copyToOtherPane(nil)
-        guard let copied = browser.lastTransferTask, copied.id != cancelled.id else {
-            check("\(mode): second parent/child Copy starts a new task", false); return
+        guard let copied = browser.lastTask, copied.id != cancelled.id else {
+            fail("\(mode): second parent/child Copy starts a new task")
         }
         let copiedTree = destination.appendingPathComponent(tree.lastPathComponent)
         let copiedChild = copiedTree.appendingPathComponent(child.lastPathComponent)
@@ -307,7 +277,7 @@ enum IntegratedSearchSmokeTests: SmokeSuite {
         check("\(mode): overlapping recursive Copy publishes one complete subtree with a single byte total",
               copied.snapshot.state == .completed && copied.snapshot.totalBytes == Int64(firstBytes.count)
               && copied.snapshot.completedBytes == Int64(firstBytes.count)
-              && (try? fm.contentsOfDirectory(atPath: destination.path)) == [tree.lastPathComponent]
+              && names(in: destination) == [tree.lastPathComponent]
               && (try? Data(contentsOf: copiedChild)) == firstBytes && browser.isSearching)
         undo.undo()
         await waitUntil("\(mode) subtree Copy undo refreshes the destination") {
@@ -319,47 +289,39 @@ enum IntegratedSearchSmokeTests: SmokeSuite {
 
     /// A command with nothing to act on, or nowhere to put it, is unavailable
     /// rather than silently doing nothing.
-    @MainActor private static func commandTargets(in fixture: URL) async throws {
-        let root = fixture.appendingPathComponent("command-targets/source")
-        let destination = root.deletingLastPathComponent().appendingPathComponent("destination")
-        for folder in [root, destination] {
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            try Data("needle".utf8).write(to: folder.appendingPathComponent("needle.txt"))
-        }
-        let store = DirectoryViewPropertiesStore(fileURL: fixture.appendingPathComponent("command-targets-views.json"))
-        let wc = MainWindowController(provider: LocalFileProvider(), places: PlacesModel(), initialURL: root,
-                                      viewPropertiesStore: store)
-        defer { wc.close() }
+    private static func commandTargets() async throws {
+        let workspace = try SmokeWorkspace("integrated-search-commands")
+        defer { workspace.remove() }
+        let root = try workspace.folder("source"), destination = try workspace.folder("destination")
+        for folder in ["source", "destination"] { try workspace.file("\(folder)/needle.txt", "needle") }
+        let wc = workspace.openWindow(at: root)
         let browser = wc.browser
         await listed(browser, at: root)
         wc.tabs.openInOtherPane(destination)
         let peer = wc.browser
         await listed(peer, at: destination)
         wc.tabs.currentPage.activate(browser)
-        func item(_ action: Selector) -> NSMenuItem { NSMenuItem(title: "", action: action, keyEquivalent: "") }
         func infoStates() -> [Bool] {
-            let more = item(#selector(MainWindowController.performFileAction(_:)))
-            more.representedObject = MainMenu.FileAction.getInfo.rawValue
-            return [browser.validateMenuItem(item(#selector(BrowserViewController.getInfo(_:)))),
-                    browser.validateMenuItem(item(#selector(BrowserViewController.getSummaryInfo(_:)))),
-                    wc.validateMenuItem(item(#selector(MainWindowController.getInfo(_:)))),
-                    wc.validateMenuItem(item(#selector(MainWindowController.getSummaryInfo(_:)))),
+            let more = menuItem(#selector(MainWindowController.performFileAction(_:)))
+            more.representedObject = FileCommand.getInfo.rawValue
+            return [browser.validateMenuItem(menuItem(#selector(BrowserViewController.getInfo(_:)))),
+                    browser.validateMenuItem(menuItem(#selector(BrowserViewController.getSummaryInfo(_:)))),
+                    wc.validateMenuItem(menuItem(#selector(MainWindowController.getInfo(_:)))),
+                    wc.validateMenuItem(menuItem(#selector(MainWindowController.getSummaryInfo(_:)))),
                     wc.validateMenuItem(more)]
         }
         func transferStates() -> [Bool] {
             let menu = browser.buildContextMenu(for: browser.fileView.selectedItems)
             menu.update()
-            return [browser.validateMenuItem(item(#selector(BrowserViewController.copyToOtherPane(_:)))),
-                    browser.validateMenuItem(item(#selector(BrowserViewController.moveToOtherPane(_:))))]
+            return [browser.validateMenuItem(menuItem(#selector(BrowserViewController.copyToOtherPane(_:)))),
+                    browser.validateMenuItem(menuItem(#selector(BrowserViewController.moveToOtherPane(_:))))]
                 + ["Copy to Other Pane", "Move to Other Pane"].map { title in menu.items.first { $0.title == title }?.isEnabled ?? false }
         }
         /// The results lie in the folder itself, so rows alone do not tell its
         /// listing from the search that was just closed.
         func closeSearch(in pane: BrowserViewController, at url: URL) async {
             pane.closeSearch()
-            await waitUntil("the folder is listed after its search") {
-                pane.model.listedURL?.standardizedFileURL == url.standardizedFileURL
-            }
+            await waitUntil("the folder is listed after its search") { samePath(pane.model.listedURL, url) }
         }
         for mode in ViewMode.allCases {
             browser.startSearch(SearchRequest(rootURL: root, name: "needle"))
@@ -369,8 +331,8 @@ enum IntegratedSearchSmokeTests: SmokeSuite {
             check("\(mode): Get Info is unavailable in search results with nothing selected",
                   infoStates() == Array(repeating: false, count: 5), "\(infoStates())")
             check("\(mode): Show Inspector stays available in search results",
-                  browser.validateMenuItem(item(#selector(BrowserViewController.showInspector(_:))))
-                    && wc.validateMenuItem(item(#selector(MainWindowController.showInspector(_:)))))
+                  browser.validateMenuItem(menuItem(#selector(BrowserViewController.showInspector(_:))))
+                    && wc.validateMenuItem(menuItem(#selector(MainWindowController.showInspector(_:)))))
             browser.fileView.select(urls: [root.appendingPathComponent("needle.txt")])
             check("\(mode): Get Info is available for a selected result",
                   infoStates() == Array(repeating: true, count: 5), "\(infoStates())")
@@ -394,38 +356,15 @@ enum IntegratedSearchSmokeTests: SmokeSuite {
         }
     }
 
-    @MainActor private static func apply(_ properties: DirectoryViewProperties, to browser: BrowserViewController) {
+    private static func apply(_ properties: DirectoryViewProperties, to browser: BrowserViewController) {
         browser.setViewMode(.details)
         browser.setZoomIndex(properties.detailsZoomIndex)
         browser.setViewMode(.icons)
         browser.setZoomIndex(properties.iconsZoomIndex)
         browser.setViewMode(properties.viewMode)
-        browser.fileList.setSort(key: properties.sortKey, ascending: properties.ascending)
+        browser.setSort(key: properties.sortKey, ascending: properties.ascending)
         browser.setGroupKey(properties.groupKey)
         browser.showsHiddenFiles = properties.showHidden
         browser.setShowsPreviews(properties.showPreviews)
     }
-
-    @MainActor private static func listed(_ browser: BrowserViewController, at url: URL) async {
-        await waitUntil("directory listing") {
-            browser.currentURL?.standardizedFileURL == url.standardizedFileURL
-                && browser.model.url?.standardizedFileURL == url.standardizedFileURL
-                && browser.model.generation > 0 && !browser.model.isSearchResults
-                && browser.model.items.allSatisfy { $0.url.deletingLastPathComponent().standardizedFileURL == url.standardizedFileURL }
-        }
-        browser.view.layoutSubtreeIfNeeded()
-    }
-
-    @MainActor private static func searched(_ browser: BrowserViewController) async {
-        await waitUntil("recursive search finishes", detail: { browser.searchSession.status.message }) {
-            browser.isSearching && browser.model.isSearchResults && !browser.searchSession.status.isSearching
-        }
-        guard case .finished = browser.searchSession.status else {
-            check("recursive search succeeds", false, browser.searchSession.status.message); return
-        }
-        browser.view.layoutSubtreeIfNeeded()
-    }
-
-    private static func exists(_ url: URL) -> Bool { FileManager.default.fileExists(atPath: url.path) }
-    private static func paths(_ urls: [URL]) -> Set<String> { Set(urls.map { $0.standardizedFileURL.path }) }
 }

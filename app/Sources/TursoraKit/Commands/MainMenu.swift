@@ -7,8 +7,9 @@ import AppKit
 enum MainMenu {
 
     static func build() -> NSMenu {
-        ShortcutDispatcher.installInputProtection()
-        let menu = makeMenu(registerSystemMenus: true)
+        let menu = makeMenu()
+        NSApp.windowsMenu = menu.item(withTitle: "Window")?.submenu
+        NSApp.helpMenu = menu.item(withTitle: "Help")?.submenu
         applyPreferences(to: menu)
         return menu
     }
@@ -21,78 +22,50 @@ enum MainMenu {
             for item in menu.items {
                 if let submenu = item.submenu {
                     visit(submenu, category: category.isEmpty ? item.title : category + " → " + item.title)
-                } else if let action = item.action {
-                    result.append(ShortcutAction(id: item.identifier!.rawValue, title: item.title,
-                        category: category, selector: NSStringFromSelector(action),
-                        representedObject: item.representedObject as? String,
+                } else if let id = item.identifier?.rawValue {
+                    result.append(ShortcutAction(id: id, title: item.title, category: category, selector: item.action,
                         defaultShortcut: item.keyEquivalent.isEmpty ? nil : .init(keyEquivalent: item.keyEquivalent,
-                            modifierFlags: item.keyEquivalentModifierMask), context: .application))
+                            modifierFlags: item.keyEquivalentModifierMask), isAlternate: item.isAlternate))
                 }
             }
         }
-        visit(makeMenu(registerSystemMenus: false), category: "")
+        visit(makeMenu(), category: "")
         return result
     }
 
-    private static func makeMenu(registerSystemMenus: Bool) -> NSMenu {
+    private static func makeMenu() -> NSMenu {
         let menu = ShortcutMenu()
-        menu.addItem(appMenu())
-        menu.addItem(fileMenu())
-        menu.addItem(editMenu())
-        menu.addItem(viewMenu())
-        menu.addItem(goMenu())
-        menu.addItem(windowMenu(registerSystemMenus: registerSystemMenus))
-        menu.addItem(helpMenu(registerSystemMenus: registerSystemMenus))
-        assignShortcutIdentifiers(in: menu)
+        for item in [appMenu(), fileMenu(), editMenu(), viewMenu(), goMenu(), windowMenu(), submenu("Help").0] { menu.addItem(item) }
         return menu
     }
 
-    private static func assignShortcutIdentifiers(in menu: NSMenu) {
+    static func applyPreferences(to menu: NSMenu) {
+        let bindings = ShortcutStore.shared.bindings
+        // The key of the row that the alternates below it would replace.
+        var base: Shortcut?
         for item in menu.items {
-            if let submenu = item.submenu { assignShortcutIdentifiers(in: submenu) }
-            guard let action = item.action else { continue }
-            var id = "menu." + NSStringFromSelector(action).replacingOccurrences(of: ":", with: "")
-            if let argument = item.representedObject as? String { id += "." + argument }
-            if item.title == "Go to Folder…" { id += ".goToFolder" }
-            item.identifier = NSUserInterfaceItemIdentifier(id)
-        }
-    }
-
-    static func applyPreferences(to menu: NSMenu, shortcuts: ShortcutStore = AppPreferences.shared.shortcuts) {
-        for item in menu.items {
-            if let submenu = item.submenu { applyPreferences(to: submenu, shortcuts: shortcuts) }
-            if let id = item.identifier?.rawValue, ShortcutCatalog.action(id) != nil {
-                let binding = shortcuts.shortcut(for: id)
+            if let submenu = item.submenu { applyPreferences(to: submenu) }
+            let action = item.identifier.flatMap { ShortcutCatalog.action($0.rawValue) }
+            let binding = action.flatMap { bindings[$0.id] }
+            if let action {
                 item.keyEquivalent = binding?.keyEquivalent ?? ""
                 item.keyEquivalentModifierMask = binding?.modifierFlags ?? []
                 // Arbitrary bindings cannot remain AppKit alternates: alternates
                 // require adjacent rows sharing an equivalent and base modifiers.
-                if ["menu.showInspector", "menu.getSummaryInfo"].contains(id) {
-                    let info = shortcuts.shortcut(for: "menu.getInfo")
-                    func compatible(_ value: AppPreferences.Shortcut?) -> Bool {
-                        guard let value, let info else { return false }
-                        return value.keyEquivalent == info.keyEquivalent
-                            && value.modifierFlags.isSuperset(of: info.modifierFlags)
-                            && value.modifierFlags != info.modifierFlags
-                    }
-                    // Summary can join Get Info only through the immediately
-                    // preceding compatible Inspector alternate. An independently
-                    // rebound/cleared Inspector starts a new menu row instead.
-                    item.isAlternate = compatible(binding) && (id == "menu.showInspector"
-                        || compatible(shortcuts.shortcut(for: "menu.showInspector")))
-                }
-                if let baseID = ["menu.moveItemsHere": "menu.paste", "menu.deselectAllFiles": "menu.selectAll"][id] {
-                    let base = shortcuts.shortcut(for: baseID)
-                    item.isAlternate = binding != nil && base != nil
-                        && binding!.keyEquivalent == base!.keyEquivalent
-                        && binding!.modifierFlags.isSuperset(of: base!.modifierFlags)
-                        && binding!.modifierFlags != base!.modifierFlags
-                }
-            }
+                // One that was rebound or cleared is a row of its own, and so
+                // are the alternates after it, which AppKit would join to it.
+                item.isAlternate = action.isAlternate && isAlternate(binding, of: base)
+                if !item.isAlternate { base = action.isAlternate ? nil : binding }
+            } else { base = nil }
             if item.action == #selector(MainWindowController.toggleTerminal(_:)) {
-                item.isHidden = !AppPreferences.experimentalTerminalEnabled
+                item.isHidden = !AppPreferences.shared.experimentalTerminalEnabled
             }
         }
+    }
+
+    private static func isAlternate(_ shortcut: Shortcut?, of base: Shortcut?) -> Bool {
+        guard let shortcut, let base else { return false }
+        return shortcut.keyEquivalent == base.keyEquivalent && shortcut.modifierFlags.isStrictSuperset(of: base.modifierFlags)
     }
 
     private static func submenu(_ title: String) -> (NSMenuItem, NSMenu) {
@@ -102,11 +75,15 @@ enum MainMenu {
         return (item, menu)
     }
 
+    /// `argument` is what the action reads from its sender, and tells apart the
+    /// IDs of the rows that share the action; `id` does so for two rows without one.
     @discardableResult
-    private static func add(_ menu: NSMenu, _ title: String, _ action: Selector?,
+    private static func add(_ menu: NSMenu, _ title: String, _ action: Selector,
                             _ key: String = "", _ mods: NSEvent.ModifierFlags = .command,
-                            symbol: String? = nil, alternate: Bool = false) -> NSMenuItem {
+                            symbol: String? = nil, alternate: Bool = false, argument: String? = nil, id: String? = nil) -> NSMenuItem {
         let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
+        item.identifier = .init(id ?? ShortcutCatalog.id(for: action, argument: argument))
+        item.representedObject = argument
         item.keyEquivalentModifierMask = mods
         item.image = MenuIcons.image(symbol)
         item.isAlternate = alternate
@@ -191,18 +168,15 @@ enum MainMenu {
 
     private static func viewMenu() -> NSMenuItem {
         let (item, menu) = submenu("View")
-        add(menu, "as Icons", #selector(BrowserViewController.viewAsIcons(_:)), "1", [.command, .option], symbol: "square.grid.2x2")
-        add(menu, "as List", #selector(BrowserViewController.viewAsList(_:)), "2", [.command, .option], symbol: "list.bullet")
-        add(menu, "as Columns", #selector(BrowserViewController.viewAsColumns(_:)), "3", [.command, .option], symbol: "rectangle.split.3x1")
+        for (index, mode) in ViewMode.menuOrder.enumerated() {
+            add(menu, "as \(mode.title)", mode.command, "\(index + 1)", [.command, .option], symbol: mode.symbol)
+        }
         add(menu, "Show View Options", #selector(MainWindowController.showViewOptions(_:)), "j", symbol: "slider.horizontal.3")
         menu.addItem(.separator())
         add(menu, "Zoom In", #selector(BrowserViewController.zoomIn(_:)), "+", symbol: "plus.magnifyingglass")
         add(menu, "Zoom Out", #selector(BrowserViewController.zoomOut(_:)), "-", symbol: "minus.magnifyingglass")
         add(menu, "Actual Size", #selector(BrowserViewController.zoomActualSize(_:)), "0")
-        // ⇧⌘P is Finder's preview pane, so the pane takes it and the
-        // thumbnail toggle moves to ⌃⌘P (D82). A user who had already
-        // customised either binding keeps their own choice: the store
-        // only supplies a default where the user set nothing.
+        // ⇧⌘P is Finder's preview pane, so the thumbnails take ⌃⌘P (D82).
         add(menu, "Show Preview", #selector(MainWindowController.togglePreviewPane(_:)), "p", [.command, .shift],
             symbol: "sidebar.right")
         add(menu, "Show Previews", #selector(BrowserViewController.togglePreviews(_:)), "p", [.command, .control])
@@ -213,12 +187,10 @@ enum MainMenu {
         add(menu, "Reload", #selector(MainWindowController.reload(_:)), "r", symbol: "arrow.clockwise")
         menu.addItem(.separator())
         add(menu, "Use Groups", #selector(MainWindowController.toggleGroups(_:)), "0", [.command, .control], symbol: "square.grid.3x1.below.line.grid.1x2")
-        menu.addItem(groupByMenuItem(applyBindings: false))
+        menu.addItem(groupByItem())
         let (sortItem, sortMenu) = submenu("Sort By")
-        for (title, key) in [("Name", "name"), ("Date Modified", "dateModified"),
-                             ("Date Created", "dateCreated"), ("Date Last Opened", "dateLastOpened"),
-                             ("Date Added", "dateAdded"), ("Size", "size"), ("Kind", "kind")] {
-            add(sortMenu, title, #selector(MainWindowController.sortBy(_:)), "", []).representedObject = key
+        for key in DirectoryModel.SortKey.allCases {
+            add(sortMenu, key.title, #selector(MainWindowController.sortBy(_:)), "", [], argument: key.rawValue)
         }
         sortMenu.addItem(.separator())
         add(sortMenu, "Ascending", #selector(MainWindowController.toggleSortOrder(_:)), "", [])
@@ -241,56 +213,45 @@ enum MainMenu {
         add(menu, "Show Sidebar", #selector(MainWindowController.toggleSidebar(_:)), "s", [.command, .control], symbol: "sidebar.leading")
         add(menu, "Show Folders", #selector(MainWindowController.toggleFoldersPanel(_:)), key(NSF7FunctionKey), [], symbol: "list.bullet.indent")
         menu.addItem(.separator())
-        // ⇧⌘P already belongs to Show Previews; ⇧⌘O is free and matches the
-        // "open quickly" convention. Customisable through the shortcut catalog.
+        // ⇧⌘P is the preview pane's; ⇧⌘O matches the "open quickly" convention.
         add(menu, "Command Palette…", #selector(MainWindowController.showCommandPalette(_:)), "o", [.command, .shift], symbol: "command")
         return item
     }
 
     /// Common file commands from Finder, scoped to the active pane by the window.
-    enum FileAction: String {
-        case newFolder, open, getInfo, quickLook, rename, duplicate, compress, extract, copy, paste, trash
-    }
-
     static func actionsMenu(target: MainWindowController) -> NSMenu {
         let menu = NSMenu(title: "More")
-        let commands: [(String, FileAction, String?)] = [
-            ("New Folder", .newFolder, "folder.badge.plus"),
-            ("Open", .open, nil),
-            ("Get Info", .getInfo, "info.circle"),
-            ("Quick Look", .quickLook, "eye"),
-            ("Rename", .rename, "pencil"),
-            ("Duplicate", .duplicate, "plus.square.on.square"),
-            ("Compress", .compress, "doc.zipper"),
-            ("Extract", .extract, "doc.zipper"),
-            ("Copy", .copy, "document.on.document|doc.on.doc"),
-            ("Paste", .paste, "document.on.clipboard|doc.on.clipboard"),
-            ("Move to Trash", .trash, "trash"),
+        let commands: [(String, FileCommand)] = [
+            ("New Folder", .newFolder), ("Open", .open), ("Get Info", .getInfo), ("Quick Look", .quickLook),
+            ("Rename", .rename), ("Duplicate", .duplicate), ("Compress", .compress), ("Extract", .extract),
+            ("Copy", .copy), ("Paste", .paste), ("Move to Trash", .trash),
         ]
-        for (title, command, symbol) in commands {
+        for (title, command) in commands {
             if command == .rename || command == .copy || command == .trash { menu.addItem(.separator()) }
-            let item = add(menu, title, #selector(MainWindowController.performFileAction(_:)), symbol: symbol)
-            item.target = target
-            item.representedObject = command.rawValue
+            add(menu, title, #selector(MainWindowController.performFileAction(_:)), symbol: command.symbol,
+                argument: command.rawValue).target = target
         }
         return menu
     }
 
-    /// Finder's Group By submenu, also used by the toolbar's Group button.
-    static func groupByMenuItem(applyBindings: Bool = true) -> NSMenuItem {
+    /// Finder's Group By submenu for the toolbar's Group button, with the person's shortcuts.
+    static func groupByMenuItem() -> NSMenuItem {
+        let item = groupByItem()
+        if let menu = item.submenu { applyPreferences(to: menu) }
+        return item
+    }
+
+    private static func groupByItem() -> NSMenuItem {
         let (item, menu) = submenu("Group By")
         item.image = MenuIcons.image("arrow.up.arrow.down")
-        let keys: [(GroupKey, String)] = [
-            (.none, ""), (.name, "1"), (.kind, "2"), (.application, ""), (.dateLastOpened, "3"),
-            (.dateAdded, "4"), (.dateModified, "5"), (.dateCreated, "6"), (.size, "7"),
-        ]
-        for (key, shortcut) in keys {
-            let mi = add(menu, key.title, #selector(MainWindowController.groupBy(_:)), shortcut, shortcut.isEmpty ? [] : [.command, .control])
-            mi.representedObject = key.rawValue
+        let shortcuts: [GroupKey: String] = [.name: "1", .kind: "2", .dateLastOpened: "3", .dateAdded: "4",
+                                             .dateModified: "5", .dateCreated: "6", .size: "7"]
+        for key in GroupKey.allCases {
+            let shortcut = shortcuts[key] ?? ""
+            add(menu, key.title, #selector(MainWindowController.groupBy(_:)), shortcut, shortcut.isEmpty ? [] : [.command, .control],
+                argument: key.rawValue)
             if key == .none { menu.addItem(.separator()) }
         }
-        assignShortcutIdentifiers(in: menu)
-        if applyBindings { applyPreferences(to: menu) }
         return item
     }
 
@@ -304,12 +265,13 @@ enum MainMenu {
         add(menu, TrashLocation.placeName, #selector(MainWindowController.goTrash(_:)), symbol: TrashLocation.symbolName)
         menu.addItem(.separator())
         add(menu, "Edit Location", #selector(MainWindowController.editLocation(_:)), "l")
-        add(menu, "Go to Folder…", #selector(MainWindowController.editLocation(_:)), "g", [.command, .shift], symbol: "arrow.forward.folder|folder")
+        add(menu, "Go to Folder…", #selector(MainWindowController.editLocation(_:)), "g", [.command, .shift], symbol: "arrow.forward.folder|folder",
+            id: ShortcutCatalog.id(for: #selector(MainWindowController.editLocation(_:)), argument: "goToFolder"))
         add(menu, "Connect to Server…", #selector(MainWindowController.connectToServer(_:)), "k", symbol: "rectangle.connected.to.line.below")
         return item
     }
 
-    private static func windowMenu(registerSystemMenus: Bool) -> NSMenuItem {
+    private static func windowMenu() -> NSMenuItem {
         let (item, menu) = submenu("Window")
         add(menu, "Minimize", #selector(NSWindow.performMiniaturize(_:)), "m")
         add(menu, "Zoom", #selector(NSWindow.performZoom(_:)))
@@ -320,13 +282,6 @@ enum MainMenu {
         add(menu, "File Operations", #selector(AppDelegate.showFileOperations(_:)))
         menu.addItem(.separator())
         add(menu, "Bring All to Front", #selector(NSApplication.arrangeInFront(_:)))
-        if registerSystemMenus { NSApp.windowsMenu = menu }
-        return item
-    }
-
-    private static func helpMenu(registerSystemMenus: Bool) -> NSMenuItem {
-        let (item, menu) = submenu("Help")
-        if registerSystemMenus { NSApp.helpMenu = menu }
         return item
     }
 }
@@ -336,7 +291,7 @@ enum MainMenu {
 /// editing / terminal event intact when no enabled menu item handles it.
 private final class ShortcutMenu: NSMenu {
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        super.performKeyEquivalent(with: AppPreferences.Shortcut.eventForMenu(event))
+        super.performKeyEquivalent(with: Shortcut.eventForMenu(event))
     }
 }
 

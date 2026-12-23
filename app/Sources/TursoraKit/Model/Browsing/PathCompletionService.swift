@@ -17,12 +17,6 @@ final class PathCompletionService: PathCompletionProviding {
         let expires: TimeInterval
         var use: Int
     }
-    private final class Token {
-        private let lock = NSLock()
-        private var cancelled = false
-        var isCancelled: Bool { lock.lock(); defer { lock.unlock() }; return cancelled }
-        func cancel() { lock.lock(); cancelled = true; lock.unlock() }
-    }
 
     private let loader: Loader
     private let matcher: Matcher
@@ -35,7 +29,7 @@ final class PathCompletionService: PathCompletionProviding {
     private var use = 0
     private var generation = 0
     private var scheduled: DispatchWorkItem?
-    private var token: Token?
+    private var token: CancellationFlag?
 
     init(debounce: TimeInterval = 0.12, cacheLifetime: TimeInterval = 1,
          cacheLimit: Int = 8, now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
@@ -79,7 +73,7 @@ final class PathCompletionService: PathCompletionProviding {
             cache[query] = cached
             cachedEntries = cached.entries
         } else { cachedEntries = nil }
-        let requestToken = Token()
+        let requestToken = CancellationFlag()
         token = requestToken
         let loader = self.loader
         let matcher = self.matcher

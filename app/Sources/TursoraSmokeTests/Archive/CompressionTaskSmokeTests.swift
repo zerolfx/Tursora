@@ -2,24 +2,21 @@ import AppKit
 import Darwin
 @testable import TursoraKit
 
+/// Compress as a File Operations task: progress, cancellation in every phase,
+/// input it may not delete, and the pane that started it.
 enum CompressionTaskSmokeTests: SmokeSuite {
+    static let name = "Compression task"
     static let checkPrefix = "compression task: "
 
-    static func run(completion: @escaping () -> Void) {
-        Task { @MainActor in
-            var fixture: URL?
-            defer { if let fixture { try? FileManager.default.removeItem(at: fixture) }; completion() }
-            do {
-                let root = try SmokeFixtures.temporaryDirectory("compression-task")
-                fixture = root
-                progressChecks(root)
-                try await stagingChecks(root)
-                try await volumeAndProtectionChecks(root)
-                try await cancellationChecks(root)
-                try await sharedCancellationChecks(root)
-                try await browserChecks(root)
-            } catch { check("unexpected error", false, "\(error)") }
-        }
+    @MainActor static func run() async throws {
+        let workspace = try SmokeWorkspace("compression-task")
+        defer { workspace.remove() }
+        progressChecks(workspace.root)
+        try await stagingChecks(workspace.root)
+        try await volumeAndProtectionChecks(workspace.root)
+        try await cancellationChecks(workspace.root)
+        try await sharedCancellationChecks(workspace.root)
+        try await browserChecks(workspace)
     }
 
     private static func progressChecks(_ root: URL) {
@@ -31,16 +28,12 @@ enum CompressionTaskSmokeTests: SmokeSuite {
         task.resetProgress()
         check("the ZIP phase cannot reuse the staging byte percentage or speed",
               task.snapshot.totalBytes == nil && task.snapshot.completedBytes == 0 && task.snapshot.bytesPerSecond == nil)
-        var result = FileOperations.TransferResult()
-        result.cancelled = true
-        task.finished(result)
-        check("the terminal state names compression", task.snapshot.phaseDetail == "Compression cancelled")
     }
 
     private static func paths(_ urls: [URL]) -> [String] { urls.map { $0.standardizedFileURL.path } }
 
     @MainActor private static func browserState(_ pane: BrowserViewController, source: URL) -> String {
-        let snapshot = pane.lastCompressionTask?.snapshot
+        let snapshot = pane.lastTask?.snapshot
         return "expected=\(source.standardizedFileURL.path) generation=\(pane.model.generation) mode=\(pane.viewMode) "
             + "location=\(pane.currentURL?.absoluteString ?? "nil") model=\(pane.model.url?.absoluteString ?? "nil") "
             + "listingError=\(pane.hasListingError) rows=\(paths(pane.model.items.map(\.url))) "
@@ -92,9 +85,7 @@ enum CompressionTaskSmokeTests: SmokeSuite {
         try require("locked input staging is removed after success", fm.contentsOfDirectory(atPath: destination.path) == [output.lastPathComponent])
         try require("the original's lock and bytes remain unchanged",
                     (fm.attributesOfItem(atPath: source.path)[.immutable] as? Bool) == true && Data(contentsOf: source) == bytes)
-        let extracted: URL = try await withCheckedThrowingContinuation { continuation in
-            FileOperations.extract(archive: output, to: destination) { continuation.resume(with: $0) }
-        }
+        let extracted = try await ArchiveFixtures.extract(output, to: destination).get()
         try require("the completed ZIP contains the exact input bytes", Data(contentsOf: extracted) == bytes)
     }
 
@@ -107,20 +98,12 @@ enum CompressionTaskSmokeTests: SmokeSuite {
         try fm.createDirectory(at: source, withIntermediateDirectories: false)
         try fm.createDirectory(at: destination, withIntermediateDirectories: false)
         try Data("protected bytes".utf8).write(to: nested)
-        func run(_ arguments: [String]) throws {
-            let tool = Process()
-            tool.executableURL = URL(fileURLWithPath: "/bin/chmod")
-            tool.arguments = arguments
-            tool.standardError = FileHandle.nullDevice
-            try tool.run()
-            tool.waitUntilExit()
-        }
-        defer { try? run(["-R", "-N", source.path, destination.path]) }
-        try run(["+a", "group:everyone deny delete", source.path, nested.path])
+        defer { [source, destination].forEach(SmokeFixtures.unprotect) }
+        for item in [source, nested] { try SmokeFixtures.protect(item) }
         func compress() async -> (Result<URL, Error>, [String]) {
             let task = TransferTask(sources: [source], destination: destination, kind: .compress)
             let result = await self.compress(source, to: destination, task: task, options: ArchiveCompressionOptions())
-            return (result, ((try? fm.contentsOfDirectory(atPath: destination.path)) ?? []).sorted())
+            return (result, destination.childNames ?? [])
         }
         let (first, afterFirst) = await compress()
         try require("a folder that denies deletion is compressed", (try? first.get())?.lastPathComponent == "Protected.zip", "\(first)")
@@ -131,7 +114,8 @@ enum CompressionTaskSmokeTests: SmokeSuite {
         ExclusiveRename.native = { _, _ in errno = ENOTSUP; return -1 }
         let (second, afterSecond) = await compress()
         try require("Compress publishes without RENAME_EXCL and still keeps the existing ZIP",
-                    (try? second.get())?.lastPathComponent == "Protected 2.zip" && afterSecond == ["Protected 2.zip", "Protected.zip"], "\(second) \(afterSecond)")
+                    (try? second.get())?.lastPathComponent == "Protected 2.zip" && afterSecond == ["Protected 2.zip", "Protected.zip"],
+                    "\(second) \(afterSecond)")
     }
 
     @MainActor private static func cancellationChecks(_ root: URL) async throws {
@@ -175,33 +159,12 @@ enum CompressionTaskSmokeTests: SmokeSuite {
         try require("child cancellation removes its private files", fm.contentsOfDirectory(atPath: destination.path).isEmpty)
     }
 
-    private final class HeldRunner: ArchiveToolRunning {
-        private let lock = NSLock()
-        private let gate = DispatchSemaphore(value: 0)
-        private var calls = 0
-        var count: Int { lock.lock(); defer { lock.unlock() }; return calls }
-        func release() { gate.signal() }
-        func run(_ arguments: [String], scratch: URL, cancellation: ArchivePreparationCancellation?) throws -> ArchiveToolRun {
-            lock.lock(); calls += 1; let first = calls == 1; lock.unlock()
-            if first, gate.wait(timeout: .now() + 10) == .timedOut { throw SmokeFailure("shared extraction gate timed out") }
-            return try SystemArchiveToolRunner.shared.run(arguments, scratch: scratch, cancellation: cancellation)
-        }
-    }
-
     @MainActor private static func sharedCancellationChecks(_ root: URL) async throws {
-        let archive = root.appendingPathComponent("shared.zip")
-        try SmokeFixtures.zip([("one.txt", "shared bytes")]).write(to: archive)
-        let runner = HeldRunner()
-        let workspace = ArchiveWorkspace(materializationPolicy: .never, preparer: { source, logical, completion in
-            let cancellation = ArchivePreparationCancellation()
-            FileOperations.prepareArchiveBrowsingSession(archive: source, logicalArchiveURL: logical,
-                runner: runner, cancellation: cancellation, completion: completion)
-            return cancellation
-        })
+        let archive = try SmokeFixtures.writeZip("shared.zip", in: root, [ZIPEntry("one.txt", "shared bytes")])
+        let runner = GatedRunner(holdFirst: true)
+        let workspace = ArchiveWorkspace(prefetchesFolders: false, runner: runner.run)
         defer { runner.release(); workspace.shutdownAll() }
-        let session: ArchiveBrowsingSession = try await withCheckedThrowingContinuation { continuation in
-            workspace.prepare(archive: archive) { continuation.resume(with: $0) }
-        }
+        let session = try await workspace.prepared(archive)
         let member = archive.appendingPathComponent("one.txt")
         var ownerResult: Result<ArchiveMaterializationResult, Error>?
         var waiterResult: Result<ArchiveMaterializationResult, Error>?
@@ -212,29 +175,22 @@ enum CompressionTaskSmokeTests: SmokeSuite {
         waiter.cancel()
         try await requireEventually("a cancelled subscriber completes before the owner is released") { waiterResult != nil }
         var wasCancelled = false
-        if case .failure(ArchiveBrowsingSession.SessionError.cancelled)? = waiterResult { wasCancelled = true }
+        if case .failure(ArchiveError.cancelled)? = waiterResult { wasCancelled = true }
         try require("the cancelled subscriber receives no bytes", wasCancelled && ownerResult == nil)
         runner.release()
         try await requireEventually("the unaffected owner finishes") { ownerResult != nil }
         let owner = try ownerResult!.get()
         try require("one extraction serves the surviving subscriber", runner.count == 1 && owner.failures.isEmpty
-                    && owner.urls.first.flatMap { try? String(contentsOf: $0) } == "shared bytes")
+                    && owner.urls.first?.fileText == "shared bytes")
         await withCheckedContinuation { continuation in workspace.shutdownAll { continuation.resume() } }
     }
 
-    @MainActor private static func browserChecks(_ root: URL) async throws {
+    @MainActor private static func browserChecks(_ workspace: SmokeWorkspace) async throws {
         let fm = FileManager.default
-        let folder = root.appendingPathComponent("browser")
-        try fm.createDirectory(at: folder, withIntermediateDirectories: false)
+        let folder = try workspace.folder("browser")
         let source = folder.appendingPathComponent("Payload.txt")
         try Data(repeating: 42, count: 32 * 1024).write(to: source)
-        let store = DirectoryViewPropertiesStore(fileURL: root.appendingPathComponent("views.json"))
-        let wc = MainWindowController(provider: LocalFileProvider(), places: PlacesModel(), initialURL: folder, viewPropertiesStore: store)
-        defer {
-            for pane in wc.tabs.pages.flatMap(\.panes) { pane.model.folderSizes.cancel(); pane.model.onChange = nil }
-            wc.close(); try? store.flush()
-        }
-        wc.window?.makeKeyAndOrderFront(nil)
+        let wc = workspace.openWindow(at: folder, key: true)
         try await requireEventually("browser fixture is listed", detail: { browserState(wc.browser, source: source) }) {
             paths(wc.browser.model.items.map(\.url)).contains(source.standardizedFileURL.path)
         }
@@ -253,7 +209,7 @@ enum CompressionTaskSmokeTests: SmokeSuite {
             pane.fileView.select(urls: [source])
             try require("\(mode): the exact source is selected", paths(pane.selectedURLs) == paths([source]), browserState(pane, source: source))
             await withCheckedContinuation { continuation in pane.compress(pane.selectedURLs) { continuation.resume() } }
-            let task = pane.lastCompressionTask
+            let task = pane.lastTask
             try require("\(mode): compression completes as a task", task?.kind == .compress && task?.snapshot.state == .completed,
                         browserState(pane, source: source))
             try require("\(mode): the actual task row is titled Compress",
@@ -274,7 +230,7 @@ enum CompressionTaskSmokeTests: SmokeSuite {
         }
         pane.compressionOptions.checkpoint = { phase, task in if phase == .compressing { task.cancel() } }
         await withCheckedContinuation { continuation in pane.compress([source]) { continuation.resume() } }
-        try require("the browser's cancelled task publishes no archive", pane.lastCompressionTask?.snapshot.state == .cancelled
+        try require("the browser's cancelled task publishes no archive", pane.lastTask?.snapshot.state == .cancelled
                     && !fm.fileExists(atPath: folder.appendingPathComponent("Payload.txt.zip").path))
         try require("headless compression never opens the task window", TransferTasksWindowController.shared.window?.isVisible != true)
     }

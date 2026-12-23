@@ -5,36 +5,40 @@ import AppKit
 /// two-pass filesystem helper (chains, swaps, case-only names, rollback), then
 /// the real sheet in both file views, with a split pane, filtering, grouping,
 /// undo/redo and search results.
-enum BatchRenameSmokeTests: SmokeSuite {
-    static let checkPrefix = "batch rename: "
-    static func run(completion: @escaping () -> Void) {
-        Task { @MainActor in
-            let fixture = FileManager.default.temporaryDirectory
-                .appendingPathComponent("tursora-batch-rename-" + UUID().uuidString)
-                .resolvingSymlinksInPath()
-            defer { try? FileManager.default.removeItem(at: fixture) }
-            do {
-                print("== batch rename ==")
-                try FileManager.default.createDirectory(at: fixture, withIntermediateDirectories: true)
-                pureNames()
-                pureLabels()
-                pureValidation()
-                try operations(in: fixture)
-                for mode in ViewMode.allCases {
-                    try await sheetFlow(mode: mode, in: fixture)
-                    try await overlappingNames(mode: mode, in: fixture)
-                }
-                try await searchResults(in: fixture)
-                completion()
-            } catch {
-                check("fixtures complete", false, error.localizedDescription)
-            }
+@MainActor
+enum BatchRenameSmokeTests: FileSuite {
+    nonisolated static let name = "Batch rename"
+    nonisolated static let checkPrefix = "batch rename: "
+
+    static func run() async throws {
+        pureNames()
+        pureLabels()
+        pureValidation()
+        try operations()
+        for mode in ViewMode.allCases {
+            try await sheetFlow(mode: mode)
+            try await overlappingNames(mode: mode)
         }
+        try await searchResults()
     }
 
     // MARK: - Pure planning
 
     private static let stamp = Date(timeIntervalSince1970: 1_789_000_000)
+
+    private static func entries(_ names: [String]) -> [BatchRename.Entry] {
+        names.map { .init(url: URL(fileURLWithPath: "/parent/" + $0)) }
+    }
+
+    private static func plan(_ names: [String], mode: BatchRename.Mode) -> [String] {
+        BatchRename.plan(entries(names), mode: mode)
+    }
+
+    /// "Name and Date", for items called a.jpg.
+    private static func plan(_ dates: [Date], _ position: BatchRename.Position) -> [String] {
+        BatchRename.plan(dates.map { .init(url: URL(fileURLWithPath: "/parent/a.jpg"), date: $0) },
+                         mode: .format(kind: .date, custom: "Custom", start: 1, position: position))
+    }
 
     private static func pureNames() {
         let boundaryEntries = entries(["a.txt", "b.txt"])
@@ -60,85 +64,83 @@ enum BatchRenameSmokeTests: SmokeSuite {
 
         let names = ["IMG_001.jpg", "IMG_002.jpg", "IMG_003.jpg"]
         check("Replace Text rewrites every occurrence in order",
-              BatchRename.plan(names: names, mode: .replace(find: "IMG_", replacement: "Photo ")) == ["Photo 001.jpg", "Photo 002.jpg", "Photo 003.jpg"])
+              plan(names, mode: .replace(find: "IMG_", replacement: "Photo ")) == ["Photo 001.jpg", "Photo 002.jpg", "Photo 003.jpg"])
         check("Replace Text can change an extension like Finder",
-              BatchRename.plan(names: ["note.txt"], mode: .replace(find: ".txt", replacement: ".md")) == ["note.md"])
+              plan(["note.txt"], mode: .replace(find: ".txt", replacement: ".md")) == ["note.md"])
         check("Replace Text with an empty Find leaves names alone",
-              BatchRename.plan(names: names, mode: .replace(find: "", replacement: "x")) == names)
+              plan(names, mode: .replace(find: "", replacement: "x")) == names)
 
         check("Add Text after name keeps the extension",
-              BatchRename.plan(names: names, mode: .add(text: " copy", position: .afterName)) == ["IMG_001 copy.jpg", "IMG_002 copy.jpg", "IMG_003 copy.jpg"])
+              plan(names, mode: .add(text: " copy", position: .afterName)) == ["IMG_001 copy.jpg", "IMG_002 copy.jpg", "IMG_003 copy.jpg"])
         check("Add Text before name keeps the extension",
-              BatchRename.plan(names: ["archive.tar.gz"], mode: .add(text: "old ", position: .beforeName)) == ["old archive.tar.gz"])
+              plan(["archive.tar.gz"], mode: .add(text: "old ", position: .beforeName)) == ["old archive.tar.gz"])
         check("Add Text with empty text leaves names alone",
-              BatchRename.plan(names: names, mode: .add(text: "", position: .afterName)) == names)
+              plan(names, mode: .add(text: "", position: .afterName)) == names)
 
         // KIO's placeholder (batchrenamejob.cpp): one run of "#" is replaced in
         // place and the run's length sets the zero padding. These pin the rules
         // that are easy to get subtly wrong.
         check("a run of # is replaced in place, padded to the run's length",
-              BatchRename.plan(names: names, mode: .format(kind: .number, custom: "Photo ###", start: 1, position: .afterName))
+              plan(names, mode: .format(kind: .number, custom: "Photo ###", start: 1, position: .afterName))
                   == ["Photo 001.jpg", "Photo 002.jpg", "Photo 003.jpg"])
         check("the run may sit anywhere, not only at the end",
-              BatchRename.plan(names: names, mode: .format(kind: .number, custom: "## - shot", start: 7, position: .afterName))
+              plan(names, mode: .format(kind: .number, custom: "## - shot", start: 7, position: .afterName))
                   == ["07 - shot.jpg", "08 - shot.jpg", "09 - shot.jpg"])
         check("a single # is the index with no padding",
-              BatchRename.plan(names: names, mode: .format(kind: .number, custom: "img #", start: 9, position: .afterName))
+              plan(names, mode: .format(kind: .number, custom: "img #", start: 9, position: .afterName))
                   == ["img 9.jpg", "img 10.jpg", "img 11.jpg"])
         check("a number wider than the run is never truncated",
-              BatchRename.plan(names: ["a.jpg"], mode: .format(kind: .number, custom: "v##", start: 1234, position: .afterName))
+              plan(["a.jpg"], mode: .format(kind: .number, custom: "v##", start: 1234, position: .afterName))
                   == ["v1234.jpg"])
         check("two separate runs are not a placeholder, so the number is appended",
-              BatchRename.plan(names: ["a.jpg"], mode: .format(kind: .number, custom: "# of #", start: 4, position: .afterName))
-                  == ["# of # 4.jpg"], "\(BatchRename.plan(names: ["a.jpg"], mode: .format(kind: .number, custom: "# of #", start: 4, position: .afterName)))")
+              plan(["a.jpg"], mode: .format(kind: .number, custom: "# of #", start: 4, position: .afterName))
+                  == ["# of # 4.jpg"], "\(plan(["a.jpg"], mode: .format(kind: .number, custom: "# of #", start: 4, position: .afterName)))")
         check("placeholderRun finds one run and rejects none or several",
               BatchRename.placeholderRun(in: "a###b")?.length == 3
                   && BatchRename.placeholderRun(in: "none") == nil
                   && BatchRename.placeholderRun(in: "#a#") == nil)
         check("a pattern with no run still yields distinct names, so a batch can apply",
-              Set(BatchRename.plan(names: names, mode: .format(kind: .number, custom: "Custom", start: 1, position: .afterName))).count == names.count)
+              Set(plan(names, mode: .format(kind: .number, custom: "Custom", start: 1, position: .afterName))).count == names.count)
         check("the extension is never part of the pattern",
-              BatchRename.plan(names: ["a.tar.gz"], mode: .format(kind: .number, custom: "x###", start: 5, position: .afterName))
-                  == ["x005.gz"], "\(BatchRename.plan(names: ["a.tar.gz"], mode: .format(kind: .number, custom: "x###", start: 5, position: .afterName)))")
+              plan(["a.tar.gz"], mode: .format(kind: .number, custom: "x###", start: 5, position: .afterName))
+                  == ["x005.gz"], "\(plan(["a.tar.gz"], mode: .format(kind: .number, custom: "x###", start: 5, position: .afterName)))")
 
         check("a bare pattern counts from the start number without padding",
-              BatchRename.plan(names: names, mode: .format(kind: .number, custom: "Custom", start: 1, position: .afterName)) == ["Custom 1.jpg", "Custom 2.jpg", "Custom 3.jpg"])
+              plan(names, mode: .format(kind: .number, custom: "Custom", start: 1, position: .afterName)) == ["Custom 1.jpg", "Custom 2.jpg", "Custom 3.jpg"])
         check("a bare pattern before the name, counting from 9",
-              BatchRename.plan(names: names, mode: .format(kind: .number, custom: "Custom", start: 9, position: .beforeName)) == ["9 Custom.jpg", "10 Custom.jpg", "11 Custom.jpg"])
+              plan(names, mode: .format(kind: .number, custom: "Custom", start: 9, position: .beforeName)) == ["9 Custom.jpg", "10 Custom.jpg", "11 Custom.jpg"])
         check("an empty pattern is just the number",
-              BatchRename.plan(names: names, mode: .format(kind: .number, custom: "", start: 1, position: .afterName)) == ["1.jpg", "2.jpg", "3.jpg"])
+              plan(names, mode: .format(kind: .number, custom: "", start: 1, position: .afterName)) == ["1.jpg", "2.jpg", "3.jpg"])
         check("a five-# run pads to five digits, as Name and Counter did",
-              BatchRename.plan(names: names, mode: .format(kind: .number, custom: "Custom #####", start: 1, position: .afterName)) == ["Custom 00001.jpg", "Custom 00002.jpg", "Custom 00003.jpg"])
+              plan(names, mode: .format(kind: .number, custom: "Custom #####", start: 1, position: .afterName)) == ["Custom 00001.jpg", "Custom 00002.jpg", "Custom 00003.jpg"])
         check("padding never truncates a wide number",
               BatchRename.padded(123_456, width: 5) == "123456" && BatchRename.padded(7, width: 5) == "00007")
         check("a negative number keeps its sign before the padding",
               BatchRename.padded(-5, width: 3) == "-005" && BatchRename.padded(-1234, width: 3) == "-1234",
               "\(BatchRename.padded(-5, width: 3)), \(BatchRename.padded(-1234, width: 3))")
-        let negative = BatchRename.plan(names: names, mode: .format(kind: .number, custom: "Photo ###", start: -1, position: .afterName))
+        let negative = plan(names, mode: .format(kind: .number, custom: "Photo ###", start: -1, position: .afterName))
         check("a run counts up through zero from a negative start",
               negative == ["Photo -001.jpg", "Photo 000.jpg", "Photo 001.jpg"], "\(negative)")
 
         let text = BatchRename.dateStamp(stamp, timeZone: TimeZone(identifier: "UTC")!)
         check("date stamp matches Finder's form", text == "2026-09-10 at 00.26.40", text)
-        let dated = BatchRename.plan(names: ["a.jpg", "b.jpg"], mode: .format(kind: .date, custom: "Custom", start: 1, position: .afterName),
-                                     dates: [stamp, stamp.addingTimeInterval(3600)])
+        let dated = plan([stamp, stamp.addingTimeInterval(3600)], .afterName)
         check("Date uses the injected date and keeps the extension",
               dated == ["Custom \(BatchRename.dateStamp(stamp)).jpg", "Custom \(BatchRename.dateStamp(stamp.addingTimeInterval(3600))).jpg"], "\(dated)")
-        let before = BatchRename.plan(names: ["a.jpg"], mode: .format(kind: .date, custom: "Custom", start: 1, position: .beforeName), dates: [stamp])
+        let before = plan([stamp], .beforeName)
         check("Date before the name", before == ["\(BatchRename.dateStamp(stamp)) Custom.jpg"], "\(before)")
-        let shared = BatchRename.plan(names: ["a.jpg", "b.jpg"], mode: .format(kind: .date, custom: "Custom", start: 1, position: .afterName),
-                                      dates: [stamp, stamp])
+        let shared = plan([stamp, stamp], .afterName)
         check("Date disambiguates a shared stamp within the batch",
               shared[0] != shared[1] && shared[1] == "Custom \(BatchRename.dateStamp(stamp)) 2.jpg", "\(shared)")
         check("plan returns one name per input",
-              BatchRename.plan(names: names, mode: .format(kind: .number, custom: "x", start: 1, position: .afterName)).count == names.count)
+              plan(names, mode: .format(kind: .number, custom: "x", start: 1, position: .afterName)).count == names.count)
     }
 
     private static func pureLabels() {
         check("menu title is singular for one item", BatchRename.menuTitle(count: 1) == "Rename" && BatchRename.menuTitle(count: 0) == "Rename")
         check("menu title is Finder's plural for several", BatchRename.menuTitle(count: 3) == "Rename 3 Items…")
         check("sheet title is Finder's label", BatchRename.sheetTitle == "Rename Finder Items:")
-        check("mode popup lists Finder's three entries", BatchRename.Mode.titles == ["Replace Text", "Add Text", "Format"])
+        check("mode popup lists Finder's three entries", BatchRename.ModeKind.allCases.map(\.rawValue) == ["Replace Text", "Add Text", "Format"])
         check("Where popup lists after name first", BatchRename.Position.allCases.map(\.title) == ["after name", "before name"])
         // Finder offers Name and Index / Name and Counter / Name and Date. The
         // first two are one rule with and without padding, and a run of "#"
@@ -148,17 +150,13 @@ enum BatchRenameSmokeTests: SmokeSuite {
         check("Name Format popup lists Number and Date",
               BatchRename.FormatKind.allCases.map(\.title) == ["Number", "Date"])
         check("both retired Finder kinds are still expressible as patterns",
-              BatchRename.plan(names: ["a.jpg", "b.jpg"], mode: .format(kind: .number, custom: "n #", start: 1, position: .afterName))
+              plan(["a.jpg", "b.jpg"], mode: .format(kind: .number, custom: "n #", start: 1, position: .afterName))
                   == ["n 1.jpg", "n 2.jpg"]
-              && BatchRename.plan(names: ["a.jpg", "b.jpg"], mode: .format(kind: .number, custom: "n #####", start: 1, position: .afterName))
+              && plan(["a.jpg", "b.jpg"], mode: .format(kind: .number, custom: "n #####", start: 1, position: .afterName))
                   == ["n 00001.jpg", "n 00002.jpg"])
     }
 
     // MARK: - Pure validation
-
-    private static func entries(_ names: [String], in directory: String = "/parent") -> [BatchRename.Entry] {
-        names.map { BatchRename.Entry(directory: URL(fileURLWithPath: directory), name: $0) }
-    }
 
     private static func pureValidation() {
         let three = entries(["a.txt", "b.txt", "c.txt"])
@@ -212,8 +210,8 @@ enum BatchRenameSmokeTests: SmokeSuite {
         check("a case-only rename of an item is allowed",
               BatchRename.validate(["A.txt", "b.txt", "c.txt"], for: three, siblings: siblings) == nil)
 
-        let split = [BatchRename.Entry(directory: URL(fileURLWithPath: "/one"), name: "draft.txt"),
-                     BatchRename.Entry(directory: URL(fileURLWithPath: "/two"), name: "draft.txt")]
+        let split = [BatchRename.Entry(url: URL(fileURLWithPath: "/one/draft.txt")),
+                     BatchRename.Entry(url: URL(fileURLWithPath: "/two/draft.txt"))]
         let splitSiblings = ["/one": Set(["draft.txt"]), "/two": Set(["draft.txt", "final.txt"])]
         check("the same new name in different directories is allowed",
               BatchRename.validate(["final.txt", "report.txt"], for: split, siblings: splitSiblings) == nil)
@@ -227,17 +225,13 @@ enum BatchRenameSmokeTests: SmokeSuite {
 
     // MARK: - The filesystem helper
 
-    private static func names(in directory: URL) -> [String] {
-        ((try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []).sorted()
-    }
-
-    private static func operations(in fixture: URL) throws {
-        let fm = FileManager.default
-        let root = fixture.appendingPathComponent("ops")
-        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+    private static func operations() throws {
+        let workspace = try SmokeWorkspace("batch-rename")
+        defer { workspace.remove() }
+        let root = workspace.root
         func reset(_ files: [String: String]) throws {
-            for name in names(in: root) { try fm.removeItem(at: root.appendingPathComponent(name)) }
-            for (name, content) in files { try Data(content.utf8).write(to: root.appendingPathComponent(name)) }
+            for name in names(in: root) { try FileManager.default.removeItem(at: root.appendingPathComponent(name)) }
+            for (name, content) in files { try workspace.file(name, content) }
         }
         func request(_ name: String, _ newName: String) -> FileOperations.RenameRequest {
             .init(url: root.appendingPathComponent(name), newName: newName)
@@ -247,8 +241,8 @@ enum BatchRenameSmokeTests: SmokeSuite {
         let chain = try FileOperations.renameBatch([request("a.txt", "b.txt"), request("b.txt", "c.txt"), request("c.txt", "d.txt")])
         check("chain a→b, b→c, c→d renames every item", names(in: root) == ["b.txt", "c.txt", "d.txt"], "\(names(in: root))")
         check("chain keeps each item's content",
-              (try? String(contentsOf: root.appendingPathComponent("b.txt"), encoding: .utf8)) == "A"
-              && (try? String(contentsOf: root.appendingPathComponent("d.txt"), encoding: .utf8)) == "C")
+              text(root.appendingPathComponent("b.txt")) == "A"
+              && text(root.appendingPathComponent("d.txt")) == "C")
         check("chain returns (from, to) pairs in request order",
               chain.map { ($0.from.lastPathComponent, $0.to.lastPathComponent) }.map { "\($0)→\($1)" } == ["a.txt→b.txt", "b.txt→c.txt", "c.txt→d.txt"])
         let back = try FileOperations.reverseRenameBatch(chain)
@@ -257,8 +251,8 @@ enum BatchRenameSmokeTests: SmokeSuite {
         try reset(["a.txt": "A", "b.txt": "B"])
         _ = try FileOperations.renameBatch([request("a.txt", "b.txt"), request("b.txt", "a.txt")])
         check("swap exchanges two names",
-              (try? String(contentsOf: root.appendingPathComponent("a.txt"), encoding: .utf8)) == "B"
-              && (try? String(contentsOf: root.appendingPathComponent("b.txt"), encoding: .utf8)) == "A")
+              text(root.appendingPathComponent("a.txt")) == "B"
+              && text(root.appendingPathComponent("b.txt")) == "A")
 
         try reset(["a.txt": "A", "b.txt": "B", "c.txt": "C"])
         let cased = try FileOperations.renameBatch([request("a.txt", "A.txt"), request("b.txt", "b.txt")])
@@ -267,21 +261,14 @@ enum BatchRenameSmokeTests: SmokeSuite {
         check("no-op batch returns no pairs", try FileOperations.renameBatch([request("c.txt", "c.txt")]).isEmpty)
 
         try reset(["a.txt": "A", "b.txt": "B", "c.txt": "C"])
-        do {
-            _ = try FileOperations.renameBatch([request("a.txt", "x.txt"), request("b.txt", "c.txt")])
-            check("occupied final name is refused instead of overwriting", false, "no error")
-        } catch {
-            check("occupied final name is refused instead of overwriting", true, "\(error)")
-        }
+        check("occupied final name is refused instead of overwriting",
+              (try? FileOperations.renameBatch([request("a.txt", "x.txt"), request("b.txt", "c.txt")])) == nil)
         check("failure rolls every item back",
               names(in: root) == ["a.txt", "b.txt", "c.txt"]
-              && (try? String(contentsOf: root.appendingPathComponent("c.txt"), encoding: .utf8)) == "C", "\(names(in: root))")
-        do {
-            _ = try FileOperations.renameBatch([request("a.txt", "x.txt"), request("b.txt", "y/z.txt")])
-            check("invalid name is refused before any change", false, "no error")
-        } catch {
-            check("invalid name is refused before any change", names(in: root) == ["a.txt", "b.txt", "c.txt"], "\(names(in: root))")
-        }
+              && text(root.appendingPathComponent("c.txt")) == "C", "\(names(in: root))")
+        check("invalid name is refused before any change",
+              (try? FileOperations.renameBatch([request("a.txt", "x.txt"), request("b.txt", "y/z.txt")])) == nil
+              && names(in: root) == ["a.txt", "b.txt", "c.txt"], "\(names(in: root))")
 
         try reset(["10:30.txt": "colon", "plain.txt": "plain"])
         let replaced = try FileOperations.renameBatch([request("10:30.txt", "A.txt"), request("plain.txt", "B.txt")])
@@ -291,52 +278,33 @@ enum BatchRenameSmokeTests: SmokeSuite {
               (try? FileOperations.renameBatch([request("plain.txt", "a:b.txt")])) == nil && names(in: root).contains("plain.txt"))
 
         try reset(["a.txt": "A", "b.txt": "B", "c.txt": "C"])
-        try Data("hidden".utf8).write(to: root.appendingPathComponent(".hidden"))
-        let siblings = FileOperations.siblingNames(in: root)
+        try workspace.file(".hidden")
+        let siblings = FileOperations.siblingNames(of: [.init(url: root.appendingPathComponent("a.txt"))])
+        check("sibling map is keyed by directory path", Array(siblings.keys) == [root.path], "\(siblings.keys)")
         check("sibling names include hidden files per directory",
-              siblings == Set([".hidden", "a.txt", "b.txt", "c.txt"]), "\(siblings.sorted())")
-        let mapped = FileOperations.siblingNames(forEntries: [BatchRename.Entry(url: root.appendingPathComponent("a.txt"))])
-        check("sibling map is keyed by directory path", mapped[root.path] == siblings, "\(mapped.keys)")
-        let parent = root.appendingPathComponent("parent")
-        let child = parent.appendingPathComponent("child.txt")
-        try fm.createDirectory(at: parent, withIntermediateDirectories: false)
-        try Data("untouched".utf8).write(to: child)
-        do {
-            _ = try FileOperations.renameBatch([.init(url: parent, newName: "renamed"), .init(url: child, newName: "other.txt")])
-            check("overlapping batch is refused before mutation", false)
-        } catch {
-            check("overlapping batch is refused before mutation",
-                  (try? String(contentsOf: child)) == "untouched" && !fm.fileExists(atPath: root.appendingPathComponent("renamed").path),
-                  "error \(error); root \(names(in: root)); parent \(names(in: parent))")
-        }
-        let overlapSheet = BatchRenameSheetController(targets: [.init(url: parent), .init(url: child)], siblings: [:])
+              siblings[root.path] == [".hidden", "a.txt", "b.txt", "c.txt"], "\(siblings)")
+        let parent = try workspace.folder("parent"), child = try workspace.file("parent/child.txt", "untouched")
+        check("overlapping batch is refused before mutation",
+              (try? FileOperations.renameBatch([.init(url: parent, newName: "renamed"), .init(url: child, newName: "other.txt")])) == nil
+              && text(child) == "untouched" && !exists(root.appendingPathComponent("renamed")),
+              "root \(names(in: root)); parent \(names(in: parent))")
+        let overlapSheet = BatchRenameSheetController(entries: [.init(url: parent), .init(url: child)], siblings: [:])
         defer { overlapSheet.close() }
-        overlapSheet.selectMode(1)
+        overlapSheet.selectMode(.add)
         overlapSheet.type(" changed", into: overlapSheet.addTextField)
-        check("overlapping sheet disables confirmation", !overlapSheet.canRename && overlapSheet.problem?.kind == .overlapping,
-              "enabled \(overlapSheet.canRename); problem \(String(describing: overlapSheet.problem)); preview \(overlapSheet.previewRows)")
-        try fm.removeItem(at: root)
+        check("overlapping sheet disables confirmation", !overlapSheet.renameButton.isEnabled && overlapSheet.problem?.kind == .overlapping,
+              "enabled \(overlapSheet.renameButton.isEnabled); problem \(String(describing: overlapSheet.problem)); preview \(overlapSheet.previewRows)")
     }
 
     // MARK: - The sheet, in all three file views
 
-    @MainActor private static func sheetFlow(mode: ViewMode, in fixture: URL) async throws {
-        let fm = FileManager.default
-        let root = fixture.appendingPathComponent("ui-\(mode)")
-        let other = fixture.appendingPathComponent("other-\(mode)")
-        try fm.createDirectory(at: root, withIntermediateDirectories: true)
-        try fm.createDirectory(at: other, withIntermediateDirectories: true)
+    private static func sheetFlow(mode: ViewMode) async throws {
+        let workspace = try SmokeWorkspace("batch-sheet")
+        defer { workspace.remove() }
+        let root = workspace.root
         let originals = ["IMG_001.jpg", "IMG_002.jpg", "IMG_003.jpg"]
-        for name in originals { try Data(name.utf8).write(to: root.appendingPathComponent(name)) }
-        try Data("dup".utf8).write(to: root.appendingPathComponent("dup.jpg"))
-
-        let store = DirectoryViewPropertiesStore(fileURL: fixture.appendingPathComponent("\(mode)-views.json"))
-        let wc = MainWindowController(provider: LocalFileProvider(), places: PlacesModel(), initialURL: root,
-                                      viewPropertiesStore: store)
-        defer { wc.close() }
-        wc.window?.setContentSize(NSSize(width: 1000, height: 640))
-        wc.window?.center()
-        wc.window?.makeKeyAndOrderFront(nil)
+        for name in originals + ["dup.jpg"] { try workspace.file(name, name) }
+        let wc = workspace.openWindow(key: true)
         let browser = wc.browser
         await listed(browser, at: root)
         browser.setViewMode(mode)
@@ -356,29 +324,28 @@ enum BatchRenameSmokeTests: SmokeSuite {
         let menuItem = NSMenuItem(title: "Rename", action: #selector(BrowserViewController.renameSelection(_:)), keyEquivalent: "")
         check("\(mode): three items enable Finder's plural title",
               browser.validateMenuItem(menuItem) && menuItem.title == "Rename 3 Items…", menuItem.title)
-        let actionsItem = MainMenu.actionsMenu(target: wc).items.first { ($0.representedObject as? String) == MainMenu.FileAction.rename.rawValue }!
+        let actionsItem = MainMenu.actionsMenu(target: wc).items.first { ($0.representedObject as? String) == FileCommand.rename.rawValue }!
         check("\(mode): Actions menu Rename validates for several items",
               wc.validateMenuItem(actionsItem) && actionsItem.title == "Rename 3 Items…", actionsItem.title)
         let contextTitles = browser.buildContextMenu(for: browser.fileView.selectedItems).items.map(\.title)
         check("\(mode): context menu offers Rename 3 Items…", contextTitles.contains("Rename 3 Items…"), contextTitles.joined(separator: ","))
 
         // Return keeps the inline editor and never opens the sheet.
-        browser.renameSelectionInline(nil)
-        check("\(mode): Return path never opens the sheet for several items", browser.batchRenameSheet == nil)
+        check("\(mode): Return path never opens the sheet for several items", !KeyCommand.rename.run(in: wc) && browser.batchRenameSheet == nil)
 
         // File ▸ Rename
         check("\(mode): File ▸ Rename dispatches to the pane",
               NSApp.sendAction(#selector(BrowserViewController.renameSelection(_:)), to: browser, from: menuItem))
         guard let sheet = browser.batchRenameSheet, let sheetWindow = sheet.window else {
-            check("\(mode): File ▸ Rename presents the sheet", false); return
+            fail("\(mode): File ▸ Rename presents the sheet")
         }
         check("\(mode): File ▸ Rename presents the sheet", true)
         check("\(mode): sheet is attached to the pane's window", sheetWindow.sheetParent === wc.window)
         check("\(mode): sheet title and default mode follow Finder",
-              sheetWindow.title == "Rename Finder Items:" && sheet.modePopup.itemTitles == BatchRename.Mode.titles && sheet.modeIndex == 0)
+              sheetWindow.title == "Rename Finder Items:" && sheet.modePopup.itemTitles == BatchRename.ModeKind.allCases.map(\.rawValue) && sheet.modeKind == .replace)
         check("\(mode): sheet lists the selection in view order", sheet.previewRows.map(\.old) == originals, "\(sheet.previewRows.map(\.old))")
         check("\(mode): preview starts unchanged and Rename is enabled",
-              sheet.previewRows.allSatisfy { $0.old == $0.new } && sheet.canRename && sheet.validationMessage == nil)
+              sheet.previewRows.allSatisfy { $0.old == $0.new } && sheet.renameButton.isEnabled && sheet.problem?.message == nil)
         check("\(mode): preview table shows one row per item", sheet.previewTable.numberOfRows == originals.count)
 
         sheet.type("IMG_", into: sheet.findField)
@@ -393,42 +360,42 @@ enum BatchRenameSmokeTests: SmokeSuite {
         sheet.type("IMG_001", into: sheet.findField)
         sheet.type("dup", into: sheet.replaceField)
         check("\(mode): collision with a sibling disables Rename with the reason",
-              !sheet.canRename && sheet.validationMessage == "The name “dup.jpg” is already taken. Please choose a different name.",
-              sheet.validationMessage ?? "nil")
+              !sheet.renameButton.isEnabled && sheet.problem?.message == "The name “dup.jpg” is already taken. Please choose a different name.",
+              sheet.problem?.message ?? "nil")
         sheet.performRename(nil)
         check("\(mode): Rename does nothing while invalid",
               browser.batchRenameSheet === sheet && names(in: root).contains("IMG_001.jpg"), "\(names(in: root))")
         sheet.type("IMG_002", into: sheet.replaceField)
         check("\(mode): duplicate within the batch disables Rename",
-              !sheet.canRename && sheet.validationMessage == "The name “IMG_002.jpg” is already taken. Please choose a different name.",
-              sheet.validationMessage ?? "nil")
+              !sheet.renameButton.isEnabled && sheet.problem?.message == "The name “IMG_002.jpg” is already taken. Please choose a different name.",
+              sheet.problem?.message ?? "nil")
         sheet.type("IMG_001.jpg", into: sheet.findField)
         sheet.type("", into: sheet.replaceField)
         check("\(mode): an empty name disables Rename",
-              !sheet.canRename && sheet.validationMessage == "The name can’t be empty.", sheet.validationMessage ?? "nil")
+              !sheet.renameButton.isEnabled && sheet.problem?.message == "The name can’t be empty.", sheet.problem?.message ?? "nil")
 
         // The other two modes
-        sheet.selectMode(1)
+        sheet.selectMode(.add)
         sheet.type(" copy", into: sheet.addTextField)
         check("\(mode): Add Text shows its panel and keeps extensions",
               sheet.previewRows.map(\.new) == ["IMG_001 copy.jpg", "IMG_002 copy.jpg", "IMG_003 copy.jpg"], "\(sheet.previewRows.map(\.new))")
-        sheet.selectMode(2)
+        sheet.selectMode(.format)
         sheet.selectFormatKind(.date)
         check("\(mode): Date hides Start numbers at and the placeholder hint",
-              !sheet.isStartNumberVisible && !sheet.isFormatHintVisible)
+              sheet.numberingRows.map(\.isHidden) == [true, true])
         sheet.selectFormatKind(.number)
         sheet.type("Photo #####", into: sheet.customFormatField)
         sheet.type("7", into: sheet.startNumberField)
         sheet.type(String(Int.max), into: sheet.startNumberField)
         check("\(mode): an overflowing start disables Rename without a preview crash",
-              !sheet.canRename && sheet.problem?.kind == .overflow && sheet.previewRows.map(\.new) == originals,
-              "enabled \(sheet.canRename); problem \(String(describing: sheet.problem)); preview \(sheet.previewRows.map(\.new))")
+              !sheet.renameButton.isEnabled && sheet.problem?.kind == .overflow && sheet.previewRows.map(\.new) == originals,
+              "enabled \(sheet.renameButton.isEnabled); problem \(String(describing: sheet.problem)); preview \(sheet.previewRows.map(\.new))")
         sheet.type(String(Int.max) + "0", into: sheet.startNumberField)
-        check("\(mode): an unrepresentable start cannot silently fall back to one", !sheet.canRename,
+        check("\(mode): an unrepresentable start cannot silently fall back to one", !sheet.renameButton.isEnabled,
               "input \(sheet.startNumberField.stringValue); problem \(String(describing: sheet.problem))")
         sheet.type("7", into: sheet.startNumberField)
         check("\(mode): a # run in the sheet previews padded numbers",
-              sheet.isStartNumberVisible && sheet.isFormatHintVisible
+              sheet.numberingRows.map(\.isHidden) == [false, false]
                   && sheet.previewRows.map(\.new) == ["Photo 00007.jpg", "Photo 00008.jpg", "Photo 00009.jpg"],
               "\(sheet.previewRows.map(\.new))")
         sheet.type("v## final", into: sheet.customFormatField)
@@ -441,7 +408,7 @@ enum BatchRenameSmokeTests: SmokeSuite {
               "\(sheet.previewRows.map(\.new))")
 
         // Apply
-        sheet.selectMode(0)
+        sheet.selectMode(.replace)
         sheet.type("IMG_", into: sheet.findField)
         sheet.type("Photo ", into: sheet.replaceField)
         let renamed = ["Photo 001.jpg", "Photo 002.jpg", "Photo 003.jpg"]
@@ -458,13 +425,12 @@ enum BatchRenameSmokeTests: SmokeSuite {
               browser.fileView.selectedItems.map(\.name).sorted() == renamed, "\(browser.fileView.selectedItems.map(\.name))")
         check("\(mode): filter and groups survive the rename",
               browser.nameFilter == "*.jpg" && browser.groupKey == .kind && browser.viewMode == mode)
-        await waitUntil("\(mode) the other pane follows the renamed items") {
+        await expectEventually("\(mode): the other pane follows the renamed selection") {
             Set(peer.model.items.map(\.name)).isSuperset(of: renamed)
         }
-        check("\(mode): the other pane follows the renamed selection", true)
 
         // Undo / redo, one group for the whole batch
-        guard let undo = wc.window?.undoManager else { check("\(mode): the window has an undo manager", false); return }
+        guard let undo = wc.window?.undoManager else { fail("\(mode): the window has an undo manager") }
         check("\(mode): undo names the batch Rename as one group", undo.canUndo && undo.undoActionName == "Rename", undo.undoActionName)
         undo.undo()
         await waitUntil("\(mode) undo restores the original names") { Set(names(in: root)).isSuperset(of: originals) }
@@ -489,11 +455,11 @@ enum BatchRenameSmokeTests: SmokeSuite {
         }
         let contextItem = browser.buildContextMenu(for: browser.fileView.selectedItems).items.first { $0.title == "Rename 3 Items…" }
         guard let contextItem, let contextAction = contextItem.action else {
-            check("\(mode): context menu carries a batch rename action", false); return
+            fail("\(mode): context menu carries a batch rename action")
         }
-        check("\(mode): context menu dispatch reaches the pane", NSApp.sendAction(contextAction, to: browser, from: contextItem))
+        check("\(mode): context menu dispatch reaches the pane", NSApp.sendAction(contextAction, to: contextItem.target, from: contextItem))
         guard let second = browser.batchRenameSheet else {
-            check("\(mode): context menu presents the sheet for the clicked items", false); return
+            fail("\(mode): context menu presents the sheet for the clicked items")
         }
         check("\(mode): context menu presents the sheet for the clicked items", second.previewRows.map(\.old).sorted() == originals)
         second.cancelRename(nil)
@@ -507,26 +473,22 @@ enum BatchRenameSmokeTests: SmokeSuite {
     /// In a chain or a swap one item's new name is another's old one, so the
     /// whole mapping applies at once: to both panes, to an Info window, and in
     /// search results.
-    @MainActor private static func overlappingNames(mode: ViewMode, in fixture: URL) async throws {
-        let root = fixture.appendingPathComponent("overlap-\(mode)")
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        for name in ["1.txt", "2.txt", "3.txt"] { try Data(name.utf8).write(to: root.appendingPathComponent(name)) }
+    private static func overlappingNames(mode: ViewMode) async throws {
+        let workspace = try SmokeWorkspace("batch-overlap")
+        defer { workspace.remove() }
+        let root = workspace.root
+        for name in ["1.txt", "2.txt", "3.txt"] { try workspace.file(name, name) }
         try FileInfo.setComment("third", for: root.appendingPathComponent("3.txt"))
-        let store = DirectoryViewPropertiesStore(fileURL: fixture.appendingPathComponent("overlap-\(mode)-views.json"))
-        let wc = MainWindowController(provider: LocalFileProvider(), places: PlacesModel(), initialURL: root,
-                                      viewPropertiesStore: store)
-        defer { wc.close() }
-        wc.window?.setContentSize(NSSize(width: 1000, height: 640))
-        wc.window?.makeKeyAndOrderFront(nil)
+        let wc = workspace.openWindow(key: true)
         let browser = wc.browser
         await listed(browser, at: root)
         let peer = wc.tabs.currentPage.split(with: root)
         await listed(peer, at: root)
         wc.tabs.currentPage.activate(browser)
-        guard let undo = wc.window?.undoManager else { check("\(mode): the window has an undo manager", false); return }
+        guard let undo = wc.window?.undoManager else { fail("\(mode): the window has an undo manager") }
         // As in the app, the renames carry the rows' own URLs.
         guard let folder = browser.model.items.first?.url.deletingLastPathComponent() else {
-            check("\(mode): the overlap fixture is listed", false); return
+            fail("\(mode): the overlap fixture is listed")
         }
         func file(_ name: String) -> URL { folder.appendingPathComponent(name) }
         func select(_ names: [String]) {
@@ -537,7 +499,7 @@ enum BatchRenameSmokeTests: SmokeSuite {
         }
         func selected(_ pane: BrowserViewController) -> [String] { pane.fileView.selectedItems.map(\.name).sorted() }
         func rename(_ pairs: [(from: String, to: String)]) {
-            browser.applyBatchRename(pairs.map { .init(url: file($0.from), newName: $0.to) })
+            browser.applyRename(pairs.map { .init(url: file($0.from), newName: $0.to) })
         }
         // The selection is right at first; what must not disturb it is the
         // refresh that follows the broadcast 0.15 s later.
@@ -569,7 +531,7 @@ enum BatchRenameSmokeTests: SmokeSuite {
         try await refreshed()
         check("\(mode): Get Info and the other pane follow a swapped file",
               info.urls.map(\.lastPathComponent) == ["3.txt"] && selected(peer) == ["3.txt"]
-                && (try? String(contentsOf: file("3.txt"), encoding: .utf8)) == "1.txt",
+                && text(file("3.txt")) == "1.txt",
               "\(info.urls.map(\.lastPathComponent)) \(selected(peer))")
         check("\(mode): a swap keeps both files selected where it was made", selected(browser) == ["1.txt", "3.txt"], "\(selected(browser))")
         undo.undo()
@@ -577,19 +539,16 @@ enum BatchRenameSmokeTests: SmokeSuite {
 
         // A listed folder's URL ends in a slash and the URL a rename builds does
         // not; Get Info has to know its folder by either.
-        for name in ["2", "3", "4"] {
-            try FileManager.default.createDirectory(at: root.appendingPathComponent(name), withIntermediateDirectories: false)
-            try Data().write(to: root.appendingPathComponent("\(name)/was \(name)"))
-        }
+        for name in ["2", "3", "4"] { try workspace.file("\(name)/was \(name)") }
         browser.reload()
         await waitUntil("\(mode): the folders of the chain are listed") { browser.model.items.filter(\.isNavigable).count == 3 }
         func listedFolder(_ name: String) -> URL? { browser.model.items.first { $0.name == name }?.url }
         func listedFolders() -> [URL] { browser.model.items.filter(\.isNavigable).map(\.url) }
         check("\(mode): folders are listed with a trailing slash", listedFolders().allSatisfy(\.hasDirectoryPath), "\(listedFolders())")
         browser.fileView.select(urls: listedFolders())
-        browser.applyBatchRename(listedFolders().map { .init(url: $0, newName: String(Int($0.lastPathComponent)! - 1)) })
+        browser.applyRename(listedFolders().map { .init(url: $0, newName: String(Int($0.lastPathComponent)! - 1)) })
         await waitUntil("\(mode): the folder chain is listed") { listedFolders().map(\.lastPathComponent).sorted() == ["1", "2", "3"] }
-        guard let second = listedFolder("2") else { check("\(mode): folder 2 is listed", false); return }
+        guard let second = listedFolder("2") else { fail("\(mode): folder 2 is listed") }
         let folderInfo = InfoWindowController(mode: .item, urls: [second])
         defer { folderInfo.close() }
         func shown() -> String { folderInfo.urls.map { "\($0.lastPathComponent) \(names(in: $0))" }.joined() }
@@ -625,28 +584,17 @@ enum BatchRenameSmokeTests: SmokeSuite {
 
     // MARK: - Search results (items in different directories)
 
-    @MainActor private static func searchResults(in fixture: URL) async throws {
-        let fm = FileManager.default
-        let root = fixture.appendingPathComponent("search")
-        let one = root.appendingPathComponent("one")
-        let two = root.appendingPathComponent("two")
-        for url in [one, two] { try fm.createDirectory(at: url, withIntermediateDirectories: true) }
-        try Data("one".utf8).write(to: one.appendingPathComponent("draft.txt"))
-        try Data("two".utf8).write(to: two.appendingPathComponent("draft.txt"))
-        try Data("existing".utf8).write(to: two.appendingPathComponent("final.txt"))
-
-        let store = DirectoryViewPropertiesStore(fileURL: fixture.appendingPathComponent("search-views.json"))
-        let wc = MainWindowController(provider: LocalFileProvider(), places: PlacesModel(), initialURL: root,
-                                      viewPropertiesStore: store)
-        defer { wc.close() }
-        wc.window?.setContentSize(NSSize(width: 1000, height: 640))
-        wc.window?.makeKeyAndOrderFront(nil)
+    private static func searchResults() async throws {
+        let workspace = try SmokeWorkspace("batch-search")
+        defer { workspace.remove() }
+        let root = workspace.root
+        let one = try workspace.folder("one"), two = try workspace.folder("two")
+        for path in ["one/draft.txt", "two/draft.txt", "two/final.txt"] { try workspace.file(path, path) }
+        let wc = workspace.openWindow(key: true)
         let browser = wc.browser
         await listed(browser, at: root)
         browser.startSearch(SearchRequest(rootURL: root, name: "draft"))
-        await waitUntil("search results arrive") {
-            browser.isSearching && !browser.searchSession.status.isSearching && browser.model.items.count == 2
-        }
+        await searched(browser)
         let drafts = browser.model.items.map(\.url).sorted { $0.path < $1.path }
         check("search: both drafts are results", drafts.count == 2 && drafts.allSatisfy { $0.lastPathComponent == "draft.txt" },
               "\(drafts.map(\.path))")
@@ -657,57 +605,37 @@ enum BatchRenameSmokeTests: SmokeSuite {
 
         // final.txt exists in "two" only: the collision is scoped to that folder.
         check("search: the sheet opens on results", browser.presentBatchRename(for: browser.fileView.selectedItems) != nil)
-        guard let sheet = browser.batchRenameSheet else { check("search: sheet present", false); return }
+        guard let sheet = browser.batchRenameSheet else { fail("search: sheet present") }
         sheet.type("draft", into: sheet.findField)
         sheet.type("final", into: sheet.replaceField)
         check("search: collision is scoped to the result's own directory (two/final.txt exists)",
-              !sheet.canRename && sheet.validationMessage == "The name “final.txt” is already taken. Please choose a different name.",
-              sheet.validationMessage ?? "nil")
+              !sheet.renameButton.isEnabled && sheet.problem?.message == "The name “final.txt” is already taken. Please choose a different name.",
+              sheet.problem?.message ?? "nil")
         sheet.cancelRename(nil)
 
-        try fm.removeItem(at: two.appendingPathComponent("final.txt"))
+        try FileManager.default.removeItem(at: two.appendingPathComponent("final.txt"))
         browser.fileView.select(urls: drafts)
         await waitUntil("the results are selected again") {
             browser.fileView.selectedItems.count == 2 && browser.fileView.selectedItems.allSatisfy { $0.name == "draft.txt" }
         }
         _ = browser.presentBatchRename(for: browser.fileView.selectedItems)
-        guard let second = browser.batchRenameSheet else { check("search: second sheet present", false); return }
+        guard let second = browser.batchRenameSheet else { fail("search: second sheet present") }
         second.type("draft", into: second.findField)
         second.type("final", into: second.replaceField)
         check("search: the same name in two directories is allowed",
-              second.canRename && second.previewRows.map(\.new) == ["final.txt", "final.txt"],
-              second.validationMessage ?? "\(second.previewRows.map(\.new))")
+              second.renameButton.isEnabled && second.previewRows.map(\.new) == ["final.txt", "final.txt"],
+              second.problem?.message ?? "\(second.previewRows.map(\.new))")
         second.performRename(nil)
-        await waitUntil("search results rename on disk") {
-            fm.fileExists(atPath: one.appendingPathComponent("final.txt").path)
-                && fm.fileExists(atPath: two.appendingPathComponent("final.txt").path)
-        }
+        await waitUntil("search results rename on disk") { [one, two].allSatisfy { names(in: $0).contains("final.txt") } }
         check("search: results rename in their own directories",
               names(in: one) == ["final.txt"] && names(in: two) == ["final.txt"], "\(names(in: one)) \(names(in: two))")
         await waitUntil("the search reruns after the rename") { !browser.searchSession.status.isSearching }
         check("search: still searching after the rename", browser.isSearching && browser.model.isSearchResults)
 
-        guard let undo = wc.window?.undoManager else { check("search: the window has an undo manager", false); return }
+        guard let undo = wc.window?.undoManager else { fail("search: the window has an undo manager") }
         undo.undo()
-        await waitUntil("search undo restores both drafts") {
-            fm.fileExists(atPath: one.appendingPathComponent("draft.txt").path)
-                && fm.fileExists(atPath: two.appendingPathComponent("draft.txt").path)
-        }
+        await waitUntil("search undo restores both drafts") { [one, two].allSatisfy { names(in: $0).contains("draft.txt") } }
         check("search: undo restores both drafts",
               names(in: one) == ["draft.txt"] && names(in: two) == ["draft.txt"], "\(names(in: one)) \(names(in: two))")
     }
-
-    // MARK: - Helpers
-
-    @MainActor private static func listed(_ pane: BrowserViewController, at url: URL) async {
-        await waitUntil("directory listing", detail: {
-            "expected \(url.standardizedFileURL.path); current \(pane.currentURL?.standardizedFileURL.path ?? "nil"); model \(pane.model.url?.standardizedFileURL.path ?? "nil"); generation \(pane.model.generation); error \(pane.hasListingError); items \(pane.model.items.map { $0.url.standardizedFileURL.path })"
-        }) {
-            pane.currentURL?.standardizedFileURL.path == url.standardizedFileURL.path
-                && pane.model.url?.standardizedFileURL.path == url.standardizedFileURL.path
-                && pane.model.generation > 0 && !pane.hasListingError
-                && !pane.isPreparingArchive && !pane.model.isSearchResults
-        }
-    }
-
 }

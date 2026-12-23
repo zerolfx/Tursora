@@ -4,12 +4,9 @@ import AppKit
 final class FoldersPanelController: NSViewController, NSOutlineViewDataSource, NSOutlineViewDelegate {
     let model: FolderTreeModel
     let outlineView = SidebarOutlineView()
-    let scrollView = NSScrollView()
+    private(set) lazy var scrollView = NSScrollView.transparent(outlineView)
     let statusLabel = NSTextField(labelWithString: "")
-    var onOpen: ((URL) -> Void)?
-    var onOpenInNewTab: ((URL) -> Void)?
-    var onOpenInOtherPane: ((URL) -> Void)?
-    var onDropFiles: (([URL], URL, NSDragOperation) -> Void)?
+    var actions = LocationActions()
     var onClose: (() -> Void)?
     var onOptionsChanged: (() -> Void)?
     private var isSynchronizing = false
@@ -27,10 +24,7 @@ final class FoldersPanelController: NSViewController, NSOutlineViewDataSource, N
     required init?(coder: NSCoder) { fatalError() }
 
     override func loadView() {
-        let background = NSVisualEffectView()
-        background.material = .sidebar
-        background.blendingMode = .behindWindow
-        view = background
+        view = SidebarOutlineView.background()
         let title = NSTextField(labelWithString: "Folders")
         title.font = .systemFont(ofSize: 11, weight: .semibold)
         title.textColor = .secondaryLabelColor
@@ -40,27 +34,15 @@ final class FoldersPanelController: NSViewController, NSOutlineViewDataSource, N
         let close = NSButton(image: NSImage(systemSymbolName: "xmark", accessibilityDescription: "Hide Folders")!, target: self, action: #selector(closePanel(_:)))
         close.isBordered = false
         close.toolTip = "Hide Folders"
-        let column = NSTableColumn(identifier: .init("folder"))
-        outlineView.addTableColumn(column)
-        outlineView.outlineTableColumn = column
-        outlineView.headerView = nil
-        outlineView.style = .sourceList
-        outlineView.rowSizeStyle = .default
         outlineView.dataSource = self
         outlineView.delegate = self
         outlineView.setAccessibilityLabel("Folders")
         outlineView.contextMenuForRow = { [weak self] row in self?.contextMenu(forRow: row) }
-        outlineView.registerForDraggedTypes([.fileURL, ArchiveEntryPromiseProvider.internalType])
-        let scroll = scrollView
-        scroll.documentView = outlineView
-        scroll.hasVerticalScroller = true
-        scroll.hasHorizontalScroller = false
-        scroll.autohidesScrollers = true
-        scroll.drawsBackground = false
+        outlineView.registerForDraggedTypes(FileDrop.types)
         statusLabel.font = .systemFont(ofSize: 10)
         statusLabel.textColor = .secondaryLabelColor
         statusLabel.lineBreakMode = .byTruncatingMiddle
-        for child in [title, options, close, scroll, statusLabel] {
+        for child in [title, options, close, scrollView, statusLabel] {
             child.translatesAutoresizingMaskIntoConstraints = false
             view.addSubview(child)
         }
@@ -76,10 +58,10 @@ final class FoldersPanelController: NSViewController, NSOutlineViewDataSource, N
             close.widthAnchor.constraint(equalToConstant: 20),
             close.heightAnchor.constraint(equalToConstant: 20),
             close.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -9),
-            scroll.topAnchor.constraint(equalTo: title.bottomAnchor, constant: 6),
-            scroll.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            scroll.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            scroll.bottomAnchor.constraint(equalTo: statusLabel.topAnchor, constant: -4),
+            scrollView.topAnchor.constraint(equalTo: title.bottomAnchor, constant: 6),
+            scrollView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            scrollView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            scrollView.bottomAnchor.constraint(equalTo: statusLabel.topAnchor, constant: -4),
             statusLabel.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 12),
             statusLabel.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -8),
             statusLabel.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -6),
@@ -167,9 +149,7 @@ final class FoldersPanelController: NSViewController, NSOutlineViewDataSource, N
             var origin = self.scrollView.contentView.bounds.origin
             if rowRect.maxY > visible.maxY { origin.y += rowRect.maxY - visible.maxY }
             else if rowRect.minY < visible.minY { origin.y -= visible.minY - rowRect.minY }
-            let proposed = NSRect(origin: origin, size: self.scrollView.contentView.bounds.size)
-            self.scrollView.contentView.scroll(to: self.scrollView.contentView.constrainBoundsRect(proposed).origin)
-            self.scrollView.reflectScrolledClipView(self.scrollView.contentView)
+            self.scrollView.scrollContent(to: origin)
         }
     }
 
@@ -216,50 +196,34 @@ final class FoldersPanelController: NSViewController, NSOutlineViewDataSource, N
     }
     func outlineViewSelectionDidChange(_ notification: Notification) {
         guard !isSynchronizing, let node = outlineView.item(atRow: outlineView.selectedRow) as? FolderTreeModel.Node else { return }
-        onOpen?(node.url)
+        actions.open(node.url)
     }
 
     func contextMenu(forRow row: Int) -> NSMenu {
         let menu = NSMenu()
         if let node = outlineView.item(atRow: row) as? FolderTreeModel.Node {
-            for (title, action) in [("Open", #selector(openFolder(_:))), ("Open in New Tab", #selector(openNewTab(_:))), ("Open in Other Pane", #selector(openOtherPane(_:)))] {
-                let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
-                item.target = self
-                item.representedObject = node.url
-                menu.addItem(item)
-            }
+            actions.addRows(to: menu, for: node.url)
             menu.addItem(.separator())
         }
-        for (title, action, checked) in [("Show Hidden Folders", #selector(toggleHidden(_:)), model.showsHiddenFolders), ("Limit to Home Directory", #selector(toggleHome(_:)), model.limitsToHome)] {
-            let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
-            item.target = self
-            item.state = checked ? .on : .off
-            menu.addItem(item)
-        }
-        let refresh = NSMenuItem(title: "Refresh Folders", action: #selector(refreshFolders(_:)), keyEquivalent: "")
-        refresh.target = self
-        menu.addItem(refresh)
+        menu.addRow("Show Hidden Folders", checked: model.showsHiddenFolders) { [weak self] in self?.toggle(\.showsHiddenFolders) }
+        menu.addRow("Limit to Home Directory", checked: model.limitsToHome) { [weak self] in self?.toggle(\.limitsToHome) }
+        menu.addRow("Refresh Folders") { [weak self] in self?.model.refresh() }
         return menu
+    }
+    private func toggle(_ option: ReferenceWritableKeyPath<FolderTreeModel, Bool>) {
+        model[keyPath: option].toggle()
+        follow(currentLocation)
+        onOptionsChanged?()
     }
     @objc private func showOptions(_ sender: NSButton) { contextMenu(forRow: -1).popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.maxY), in: sender) }
     @objc private func closePanel(_ sender: Any?) { onClose?() }
-    @objc private func openFolder(_ sender: NSMenuItem) { if let url = sender.representedObject as? URL { onOpen?(url) } }
-    @objc private func openNewTab(_ sender: NSMenuItem) { if let url = sender.representedObject as? URL { onOpenInNewTab?(url) } }
-    @objc private func openOtherPane(_ sender: NSMenuItem) { if let url = sender.representedObject as? URL { onOpenInOtherPane?(url) } }
-    @objc private func toggleHidden(_ sender: Any?) { model.showsHiddenFolders.toggle(); follow(currentLocation); onOptionsChanged?() }
-    @objc private func toggleHome(_ sender: Any?) { model.limitsToHome.toggle(); follow(currentLocation); onOptionsChanged?() }
-    @objc private func refreshFolders(_ sender: Any?) { model.refresh() }
 
     func outlineView(_ outlineView: NSOutlineView, validateDrop info: NSDraggingInfo, proposedItem item: Any?, proposedChildIndex index: Int) -> NSDragOperation {
         guard let node = item as? FolderTreeModel.Node, index == NSOutlineViewDropOnItemIndex else { return [] }
-        return DragAndDrop.validationOperation(for: info.fileURLs, into: node.url, sourceMask: info.draggingSourceOperationMask)
+        return FileDrop.validate(info, into: node.url)
     }
     func outlineView(_ outlineView: NSOutlineView, acceptDrop info: NSDraggingInfo, item: Any?, childIndex index: Int) -> Bool {
-        let urls = info.fileURLs
-        guard let node = item as? FolderTreeModel.Node, index == NSOutlineViewDropOnItemIndex, !urls.isEmpty else { return false }
-        let operation = FileOperations.dropOperation(for: urls, into: node.url, sourceMask: info.draggingSourceOperationMask)
-        guard !operation.isEmpty else { return false }
-        onDropFiles?(urls, node.url, operation)
-        return true
+        guard let node = item as? FolderTreeModel.Node, index == NSOutlineViewDropOnItemIndex else { return false }
+        return FileDrop.accept(info, into: node.url, perform: actions.dropFiles)
     }
 }

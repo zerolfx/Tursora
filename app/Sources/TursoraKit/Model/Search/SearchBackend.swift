@@ -1,5 +1,24 @@
 import Foundation
 
+protocol SearchCancellable: AnyObject {
+    func cancel()
+}
+/// Checked between filesystem calls; an OS read already in flight cannot be
+/// interrupted, but it can never publish after cancellation.
+extension CancellationFlag: SearchCancellable {}
+
+enum SearchEvent {
+    case batch([FileItem])
+    case finished(String)
+    case failed(String)
+}
+
+protocol SearchBackend {
+    /// Events may arrive on any queue, including synchronously during start.
+    @discardableResult
+    func start(_ request: SearchRequest, event: @escaping (SearchEvent) -> Void) -> SearchCancellable
+}
+
 /// A filename search always walks the filesystem, including unindexed folders.
 /// A content search goes to the system index or reads the files itself,
 /// whichever the request asks for (D85).
@@ -16,14 +35,14 @@ final class LocalSearchBackend: SearchBackend {
             task.start()
             return task
         }
-        let cancellation = SearchCancellationToken()
+        let cancellation = CancellationFlag()
         DispatchQueue.global(qos: .userInitiated).async {
             Self.walk(request, cancellation: cancellation, event: event)
         }
         return cancellation
     }
 
-    private static func walk(_ request: SearchRequest, cancellation: SearchCancellationToken,
+    private static func walk(_ request: SearchRequest, cancellation: CancellationFlag,
                              event: @escaping (SearchEvent) -> Void) {
         guard !cancellation.isCancelled else { return }
         let root: URL
@@ -51,7 +70,6 @@ final class LocalSearchBackend: SearchBackend {
         let needle = request.trimmedContent
         let scanning = request.scansContent
         var tally = ContentScanner.Tally()
-        var examined = 0
         var examinedLimit = false
         while !cancellation.isCancelled, let url = enumerator.nextObject() as? URL {
             autoreleasepool {
@@ -70,7 +88,6 @@ final class LocalSearchBackend: SearchBackend {
                 // directory: opening one as a file fails and would be
                 // reported to the user as an unreadable item.
                 guard !item.isNavigable, !item.isDirectory else { return }
-                examined += 1
                 let outcome = ContentScanner.scanFile(at: item.contentURL, for: needle)
                 tally.record(outcome)
                 switch outcome {
@@ -86,7 +103,7 @@ final class LocalSearchBackend: SearchBackend {
                 lastBatch = Date()
             }
             if count >= maximumResults { limited = true; break }
-            if scanning, examined >= maximumScannedFiles { examinedLimit = true; break }
+            if tally.scanned >= maximumScannedFiles { examinedLimit = true; break }
         }
         guard !cancellation.isCancelled else { return }
         if !batch.isEmpty { event(.batch(batch)) }
@@ -98,7 +115,7 @@ final class LocalSearchBackend: SearchBackend {
         } else if examinedLimit {
             message = "Stopped after reading \(maximumScannedFiles) files. Narrow the folder or add a name condition."
         } else if scanning {
-            message = "Scanned \(examined) file\(examined == 1 ? "" : "s")."
+            message = "Scanned \(tally.scanned) file\(tally.scanned == 1 ? "" : "s")."
         } else {
             message = "Recursive search complete."
         }
@@ -109,23 +126,6 @@ final class LocalSearchBackend: SearchBackend {
         }
         message += " Packages, linked folders and ZIP contents are not searched."
         event(.finished(message))
-    }
-}
-
-/// Cancellation is checked between filesystem calls; an OS read already in
-/// flight cannot be interrupted, but it can never publish after cancellation.
-private final class SearchCancellationToken: SearchCancellable {
-    private let lock = NSLock()
-    private var cancelled = false
-    var isCancelled: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return cancelled
-    }
-    func cancel() {
-        lock.lock()
-        cancelled = true
-        lock.unlock()
     }
 }
 
@@ -155,10 +155,10 @@ private enum SearchRoot {
 private final class SpotlightSearchTask: SearchCancellable {
     private let request: SearchRequest
     private let event: (SearchEvent) -> Void
-    private let cancellation = SearchCancellationToken()
+    private let cancellation = CancellationFlag()
     private let processing = DispatchQueue(label: "com.tursora.search.spotlight-results", qos: .userInitiated)
     private var query: NSMetadataQuery?
-    private var observer: NSObjectProtocol?
+    private var gathering: NotificationToken?
     private var timeout: DispatchWorkItem?
     private var root: URL?
     private var didGather = false
@@ -174,13 +174,8 @@ private final class SpotlightSearchTask: SearchCancellable {
     deinit {
         cancellation.cancel()
         timeout?.cancel()
-        let query = query
-        let observer = observer
-        let cleanup = {
-            query?.stop()
-            if let observer { NotificationCenter.default.removeObserver(observer) }
-        }
-        if Thread.isMainThread { cleanup() } else { DispatchQueue.main.async(execute: cleanup) }
+        guard let query else { return }
+        if Thread.isMainThread { query.stop() } else { DispatchQueue.main.async { query.stop() } }
     }
 
     func start() {
@@ -209,20 +204,19 @@ private final class SpotlightSearchTask: SearchCancellable {
         query.searchScopes = [root]
         query.predicate = request.metadataPredicate
         query.notificationBatchingInterval = 0.2
-        observer = NotificationCenter.default.addObserver(forName: .NSMetadataQueryDidFinishGathering,
-                                                           object: query, queue: .main) { [weak self] _ in
+        gathering = NotificationCenter.default.observe(.NSMetadataQueryDidFinishGathering, object: query, queue: .main) { [weak self] _ in
             self?.gathered()
         }
         let timeout = DispatchWorkItem { [weak self] in
             guard let self, !self.didGather, !self.cancellation.isCancelled else { return }
             self.cleanUpQuery()
-            self.event(.failed("Spotlight did not finish within 30 seconds. Try again or search by name. " + SearchRequest.contentLimitMessage))
+            self.event(.failed("Spotlight did not finish within 30 seconds. Try again or search by name."))
         }
         self.timeout = timeout
         DispatchQueue.main.asyncAfter(deadline: .now() + 30, execute: timeout)
         if !query.start() {
             cleanUpQuery()
-            event(.failed("Spotlight could not start this search. " + SearchRequest.contentLimitMessage))
+            event(.failed("Spotlight could not start this search."))
         }
     }
 
@@ -234,8 +228,7 @@ private final class SpotlightSearchTask: SearchCancellable {
         // Static query: stop before reading; results remain available until the
         // query is released. Do not use `results`, whose proxy has side effects.
         query.stop()
-        if let observer { NotificationCenter.default.removeObserver(observer) }
-        observer = nil
+        gathering = nil
         copyPaths(startingAt: 0, total: min(query.resultCount, LocalSearchBackend.maximumResults),
                   limited: query.resultCount > LocalSearchBackend.maximumResults)
     }
@@ -256,7 +249,7 @@ private final class SpotlightSearchTask: SearchCancellable {
                     let url = URL(fileURLWithPath: path).standardizedFileURL
                     // Defend against stale/out-of-scope index entries. Preserve
                     // the result's URL rather than reconstructing a basename.
-                    guard url.path.hasPrefix(root.path == "/" ? "/" : root.path + "/") else { return }
+                    guard url.path.isPath(inside: root.path) else { return }
                     guard isAllowedParent(of: url, root: root) else { return }
                     guard FileManager.default.fileExists(atPath: url.path), let item = FileItem(url: url) else {
                         skippedCount += 1
@@ -268,10 +261,9 @@ private final class SpotlightSearchTask: SearchCancellable {
             }
             if !items.isEmpty, !cancellation.isCancelled { event(.batch(items)) }
             if end == total, !cancellation.isCancelled {
-                var message = "Spotlight search complete. "
-                if limited { message += "Only the first \(LocalSearchBackend.maximumResults) indexed matches were checked; narrow the conditions. " }
-                if skippedCount > 0 { message += "\(skippedCount) unavailable indexed items skipped. " }
-                message += SearchRequest.contentLimitMessage
+                var message = "Spotlight search complete."
+                if limited { message += " Only the first \(LocalSearchBackend.maximumResults) indexed matches were checked; narrow the conditions." }
+                if skippedCount > 0 { message += " \(skippedCount) unavailable indexed items skipped." }
                 event(.finished(message))
             }
         }
@@ -294,7 +286,7 @@ private final class SpotlightSearchTask: SearchCancellable {
         var allowed = true
         while parent.path != root.path {
             if let cached = allowedParents[parent] { allowed = cached; break }
-            guard parent.path.hasPrefix(root.path == "/" ? "/" : root.path + "/") else { allowed = false; break }
+            guard parent.path.isPath(inside: root.path) else { allowed = false; break }
             checked.append(parent)
             guard let values = try? parent.resourceValues(forKeys: [.isSymbolicLinkKey, .isPackageKey, .isDirectoryKey]),
                   values.isDirectory == true, values.isSymbolicLink != true, values.isPackage != true else {
@@ -312,7 +304,6 @@ private final class SpotlightSearchTask: SearchCancellable {
         timeout = nil
         query?.stop()
         query = nil
-        if let observer { NotificationCenter.default.removeObserver(observer) }
-        observer = nil
+        gathering = nil
     }
 }

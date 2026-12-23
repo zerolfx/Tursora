@@ -5,21 +5,30 @@ import AppKit
 /// rather than only the model's primary array. A listing that is out of date
 /// must be noticed: a reopened folder, and an outside change to a link.
 enum DirectoryLoadingSmokeTests: SmokeSuite {
-    static var checkPrefix: String { "directory loading: " }
+    static let name = "Directory loading"
+    static let checkPrefix = "directory loading: "
 
-    static func run(completion: @escaping () -> Void) {
-        Task { @MainActor in
-            do {
-                try await failedListings()
-                try await reopenedFolder()
-                try await outsideChanges()
-                try await reloadKeepsSelection()
-            }
-            catch { fail("fixture", error.localizedDescription) }
-            completion()
-        }
+    @MainActor static func run() async throws {
+        containment()
+        try await inOwnWorkspaces("directory-loading", failedListings, reopenedFolder, outsideChanges, reloadKeepsSelection)
     }
 
+    private static func containment() {
+        check("a path is inside every folder above it, the root of the disk included",
+              "/work/a/b.txt".isPath(inside: "/work") && "/work".isPath(inside: "/"))
+        check("a folder is not inside itself, nor in a sibling whose name begins alike",
+              !"/work".isPath(inside: "/work") && !"/".isPath(inside: "/") && !"/workshop".isPath(inside: "/work"))
+        check("a folder and every path inside it are at or inside the folder, the root of the disk included",
+              "/work".isPath(atOrInside: "/work") && "/work/a".isPath(atOrInside: "/work") && "/".isPath(atOrInside: "/")
+              && "/work".isPath(atOrInside: "/") && !"/workshop".isPath(atOrInside: "/work"))
+        let root = URL(fileURLWithPath: "/work"), deep = URL(fileURLWithPath: "/work/a/b/c.txt")
+        check("the folders to open on the way to an item are the ones below the listing, outermost first",
+              ViewRestorer.ancestors(of: deep, under: root).map(\.path) == ["/work/a", "/work/a/b"]
+              && ViewRestorer.ancestors(of: root, under: root).isEmpty
+              && ViewRestorer.ancestors(of: URL(fileURLWithPath: "/other/x"), under: root).isEmpty)
+    }
+
+    /// One listing for every folder, until told to fail.
     private final class Provider: FileProvider {
         let homeURL: URL
         private let items: [FileItem]
@@ -37,51 +46,31 @@ enum DirectoryLoadingSmokeTests: SmokeSuite {
         }
     }
 
-    /// The real filesystem, counting how often each folder is listed.
-    private final class CountingProvider: FileProvider {
-        private let local = LocalFileProvider()
-        private let lock = NSLock()
-        private var counts: [String: Int] = [:]
-        var homeURL: URL { local.homeURL }
-        func displayName(for url: URL) -> String { local.displayName(for: url) }
-        func listDirectory(_ url: URL) throws -> [FileItem] {
-            lock.lock(); counts[url.lastPathComponent, default: 0] += 1; lock.unlock()
-            return try local.listDirectory(url)
-        }
-        func count(of name: String) -> Int { lock.lock(); defer { lock.unlock() }; return counts[name] ?? 0 }
-    }
-
     /// Nothing watches a folder while it is closed, so opening it again has
     /// to look. The list is driven without a pane, whose watcher would not
     /// report the change either but would make the listing counts vary.
-    @MainActor private static func reopenedFolder() async throws {
-        let fm = FileManager.default
-        let root = try SmokeFixtures.temporaryDirectory("reopened-folder")
-        defer { try? fm.removeItem(at: root) }
-        let folder = root.appendingPathComponent("Folder"), inner = folder.appendingPathComponent("Inner")
-        try fm.createDirectory(at: inner, withIntermediateDirectories: true)
-        for url in [folder.appendingPathComponent("0.txt"), inner.appendingPathComponent("deep.txt"), root.appendingPathComponent("top.txt")] {
-            try Data().write(to: url)
-        }
-        let provider = CountingProvider()
+    @MainActor private static func reopenedFolder(_ workspace: SmokeWorkspace) async throws {
+        let folder = try workspace.folder("Folder")
+        for file in ["Folder/0.txt", "Folder/Inner/deep.txt", "top.txt"] { try workspace.file(file) }
+        let provider = SmokeFixtures.RecordingProvider(home: workspace.root)
         let model = DirectoryModel(provider: provider)
         let list = FileListViewController(model: model)
         _ = list.view
         model.onChange = { [weak list] in list?.reloadData() }
         defer { model.onChange = nil; model.folderSizes.cancel() }
-        model.load(root)
+        model.load(workspace.root)
         await waitUntil("reopened fixture listed") { model.items.count == 2 }
         func rows() -> [String] { (0..<list.tableView.numberOfRows).compactMap { list.item(atRow: $0)?.name } }
         for (step, key) in [GroupKey.none, .kind].enumerated() {
             model.groupKey = key
-            guard let node = model.nodes.first(where: { $0.item.name == "Folder" }) else { check("the folder is listed", false); return }
+            guard let node = model.nodes.first(where: { $0.item.name == "Folder" }) else { fail("the folder is listed") }
             list.expand(node)
             if step == 0, let child = node.children.first(where: { $0.item.name == "Inner" }) { list.expand(child) }
             check("group by \(key.rawValue): the open folder shows its contents", rows().contains("\(step).txt"), "\(rows())")
             list.collapse(node)
-            try fm.removeItem(at: folder.appendingPathComponent("\(step).txt"))
-            try Data().write(to: folder.appendingPathComponent("\(step + 1).txt"))
-            let held = Set(try fm.contentsOfDirectory(atPath: folder.path))
+            try FileManager.default.removeItem(at: folder.appendingPathComponent("\(step).txt"))
+            try workspace.file("Folder/\(step + 1).txt")
+            let held = Set(try FileManager.default.contentsOfDirectory(atPath: folder.path))
             list.expand(node)
             check("group by \(key.rawValue): a reopened folder shows what it holds now",
                   rows().contains("\(step + 1).txt") && !rows().contains("\(step).txt")
@@ -90,48 +79,36 @@ enum DirectoryLoadingSmokeTests: SmokeSuite {
             check("group by \(key.rawValue): the folder open inside it stays open", rows().contains("deep.txt"), "\(rows())")
             // Regrouping makes new heading objects, so the list opens every
             // folder again; that is not the user opening one.
-            let listings = provider.count(of: "Folder")
+            let listings = provider.count(at: folder)
             model.setSort(key: .name, ascending: false)
             model.setSort(key: .name, ascending: true)
-            check("group by \(key.rawValue): sorting reads no folder again", provider.count(of: "Folder") == listings,
-                  "\(provider.count(of: "Folder") - listings) more listings")
+            check("group by \(key.rawValue): sorting reads no folder again", provider.count(at: folder) == listings,
+                  "\(provider.count(at: folder) - listings) more listings")
             check("group by \(key.rawValue): sorting keeps the folder open", rows().contains("\(step + 1).txt"), "\(rows())")
         }
     }
 
     /// FSEvents names the item that changed. Following it when it is a link
     /// leads to the target's folder, and once it is gone nothing resolves it.
-    @MainActor private static func outsideChanges() async throws {
+    @MainActor private static func outsideChanges(_ workspace: SmokeWorkspace) async throws {
         let fm = FileManager.default
-        let root = try SmokeFixtures.temporaryDirectory("outside-changes")
-        defer { try? fm.removeItem(at: root) }
-        try fm.createDirectory(at: root.appendingPathComponent("closed"), withIntermediateDirectories: false)
-        let regular = root.appendingPathComponent("regular.txt"), link = root.appendingPathComponent("link")
+        let root = workspace.root
+        let closed = try workspace.folder("closed"), regular = try workspace.file("regular.txt")
+        let link = root.appendingPathComponent("link")
         let moved = root.appendingPathComponent("moved-link"), dangling = root.appendingPathComponent("dangling")
-        try Data().write(to: regular)
-        let store = DirectoryViewPropertiesStore(fileURL: fm.temporaryDirectory
-            .appendingPathComponent("tursora-outside-changes-\(UUID().uuidString)").appendingPathComponent("views.json"))
-        let controller = MainWindowController(provider: LocalFileProvider(), places: PlacesModel(), initialURL: root,
-                                              viewPropertiesStore: store)
-        defer {
-            controller.close(); try? store.flush()
-            try? fm.removeItem(at: store.fileURL.deletingLastPathComponent())
-        }
-        let pane = controller.browser
+        let pane = workspace.openWindow().browser
         func shows(_ url: URL) -> Bool { pane.model.items.contains { $0.name == url.lastPathComponent } }
-        await waitUntil("outside-change fixture listed") { shows(regular) }
+        await listed(pane, at: root, names: ["closed", "regular.txt"])
 
         // The paths FSEvents reports: /private/var/…, not /var/….
-        guard let resolved = realpath(root.path, nil) else { fail("the fixture has a real path") }
-        let real = String(cString: resolved)
-        free(resolved)
+        let real = SmokeFixtures.physicalPath(root)
         try fm.createSymbolicLink(at: link, withDestinationURL: URL(fileURLWithPath: "/usr/bin"))
-        try fm.createSymbolicLink(atPath: root.appendingPathComponent("closed/link").path, withDestinationPath: "/usr/bin")
+        try fm.createSymbolicLink(atPath: closed.appendingPathComponent("link").path, withDestinationPath: "/usr/bin")
         func refreshesOnLinksAndMissingItems() -> Bool {
-            pane.isDisplaying(real + "/link") && pane.isDisplaying(real + "/missing.txt") && pane.isDisplaying(real + "/regular.txt")
+            pane.refresher.isDisplaying(real + "/link") && pane.refresher.isDisplaying(real + "/missing.txt") && pane.refresher.isDisplaying(real + "/regular.txt")
         }
         check("a link and a deleted item count as changes of the folder that lists them", refreshesOnLinksAndMissingItems(), real)
-        check("a link in a folder not on screen does not", !pane.isDisplaying(real + "/closed/link"))
+        check("a link in a folder not on screen does not", !pane.refresher.isDisplaying(real + "/closed/link"))
         await expectEventually("a new link appears by itself", timeout: 8) { shows(link) }
         guard symlink("/nonexistent/target", dangling.path) == 0 else { fail("the dangling link is created") }
         await expectEventually("a new dangling link appears by itself", timeout: 8) { shows(dangling) }
@@ -142,24 +119,16 @@ enum DirectoryLoadingSmokeTests: SmokeSuite {
 
         pane.startSearch(SearchRequest(rootURL: root, name: "nothing-matches"))
         check("a search notices links and deleted items under its root", pane.isSearching && refreshesOnLinksAndMissingItems())
-        check("a search ignores changes outside its root", !pane.isDisplaying((real as NSString).deletingLastPathComponent + "/missing.txt"))
+        check("a search ignores changes outside its root", !pane.refresher.isDisplaying((real as NSString).deletingLastPathComponent + "/missing.txt"))
         pane.closeSearch()
     }
 
-    @MainActor private static func failedListings() async throws {
-        let root = try SmokeFixtures.temporaryDirectory("failed-listing")
-        defer { try? FileManager.default.removeItem(at: root) }
-        let file = root.appendingPathComponent("retained.txt")
-        try Data("original".utf8).write(to: file)
-        let provider = Provider(root: root, items: [FileItem(url: file)!])
-        let store = DirectoryViewPropertiesStore(fileURL: root.appendingPathComponent("views.json"))
-        let controller = MainWindowController(provider: provider, places: PlacesModel(), initialURL: root,
-                                              viewPropertiesStore: store)
-        defer { controller.close(); try? store.flush() }
-        controller.window?.setContentSize(NSSize(width: 1100, height: 700))
-        controller.window?.makeKeyAndOrderFront(nil)
+    @MainActor private static func failedListings(_ workspace: SmokeWorkspace) async throws {
+        let file = try workspace.file("retained.txt", "original")
+        let provider = Provider(root: workspace.root, items: [FileItem(url: file)!])
+        let controller = workspace.openWindow(provider: provider, key: true)
         let pane = controller.browser
-        await waitUntil("initial listing") { pane.model.items.count == 1 }
+        await listed(pane, at: workspace.root, names: ["retained.txt"])
         for mode in ViewMode.allCases {
             pane.setViewMode(mode)
             pane.model.groupKey = .kind
@@ -182,7 +151,7 @@ enum DirectoryLoadingSmokeTests: SmokeSuite {
                 check("icons contains no stale native collection items",
                       (0..<collection.numberOfSections).allSatisfy { collection.numberOfItems(inSection: $0) == 0 })
             case .columns:
-                check("columns has no stale root row", pane.columnView.rowCountForTesting(0) == 0)
+                check("columns has no stale root row", pane.columnView.rowCount(inColumn: 0) == 0)
             }
             pane.fileView.select(urls: [file])
             check("\(mode) cannot select the old file after failure", pane.fileView.selectedItems.isEmpty)
@@ -211,24 +180,12 @@ enum DirectoryLoadingSmokeTests: SmokeSuite {
 
     /// An explicit Reload keeps the whole selection, by URL: one name is not
     /// enough for several items, nor for a namesake in an open subfolder.
-    @MainActor private static func reloadKeepsSelection() async throws {
-        let fm = FileManager.default
-        let root = try SmokeFixtures.temporaryDirectory("reload-selection").resolvingSymlinksInPath()
-        defer { try? fm.removeItem(at: root) }
-        let folder = root.appendingPathComponent("Files")
-        let sub = folder.appendingPathComponent("sub")
-        try fm.createDirectory(at: sub, withIntermediateDirectories: true)
-        let picked = ["a.txt", "b.txt", "c.txt"].map { folder.appendingPathComponent($0) }
-        let nested = sub.appendingPathComponent("notes.txt")
-        for file in picked + [folder.appendingPathComponent("notes.txt"), nested] { try Data(file.path.utf8).write(to: file) }
-        let store = DirectoryViewPropertiesStore(fileURL: root.appendingPathComponent("views.json"))
-        let controller = MainWindowController(provider: LocalFileProvider(), places: PlacesModel(), initialURL: folder,
-                                              viewPropertiesStore: store)
-        defer { controller.close(); try? store.flush() }
-        controller.window?.setContentSize(NSSize(width: 1100, height: 700))
-        controller.window?.makeKeyAndOrderFront(nil)
-        let pane = controller.browser
-        await waitUntil("reload fixture lists") { pane.model.items.count == 5 }
+    @MainActor private static func reloadKeepsSelection(_ workspace: SmokeWorkspace) async throws {
+        let picked = try ["a.txt", "b.txt", "c.txt"].map { try workspace.file($0, $0) }
+        let nested = try workspace.file("sub/notes.txt", "nested"), sub = nested.deletingLastPathComponent()
+        try workspace.file("notes.txt", "top")
+        let pane = workspace.openWindow(key: true).browser
+        await listed(pane, at: workspace.root, names: ["a.txt", "b.txt", "c.txt", "notes.txt", "sub"])
         func selected() -> [String] { pane.fileView.selectedItems.map { $0.url.standardizedFileURL.path }.sorted() }
         func reload(_ label: String) async {
             let generation = pane.model.generation
