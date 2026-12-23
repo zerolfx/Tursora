@@ -1,5 +1,10 @@
 import AppKit
 
+extension Notification.Name {
+    /// Posted when `BrowserViewController.cutState` is set or cleared.
+    static let tursoraCutStateChanged = Notification.Name("tursora.cutStateChanged")
+}
+
 /// Filesystem commands, transfer completion and their undo registrations.
 /// The pane keeps navigation and listing state; all mutations use FileOperations.
 extension BrowserViewController {
@@ -44,7 +49,6 @@ extension BrowserViewController {
         pb.clearContents()
         pb.writeObjects(urls as [NSURL])
         Self.cutState = cut ? (pb.changeCount, urls) : nil
-        setCutMarkers(cut ? Set(urls) : [])
     }
 
     /// Copy inside an archive. What is already extracted is written at once;
@@ -56,7 +60,6 @@ extension BrowserViewController {
         guard !readable.isEmpty, !isPreparingArchive else { return }
         let pb = NSPasteboard.general
         Self.cutState = nil
-        setCutMarkers([])
         let ready = readable.map(\.publishedContentURL)
         // A paste may be read by Finder long after this pane has moved on, so
         // the pasteboard holds hand-off copies (D103).
@@ -76,10 +79,29 @@ extension BrowserViewController {
         }
     }
 
+    /// What Paste would move. Copying anything, here or in another application,
+    /// ends a cut.
+    static var liveCutURLs: Set<URL> {
+        guard let cutState, cutState.changeCount == NSPasteboard.general.changeCount else { return [] }
+        return Set(cutState.urls)
+    }
+
     func setCutMarkers(_ urls: Set<URL>) {
         fileList.cutURLs = urls
         if viewMode == .icons { iconGrid.cutURLs = urls }
         if viewMode == .columns { columnView.cutURLs = urls }
+    }
+
+    /// The cut is app-wide, so every pane follows it, not only the one it was
+    /// made in; those others must not lose their place.
+    @objc func cutStateChanged(_ note: Notification) {
+        let urls = Self.liveCutURLs
+        let changed = urls.symmetricDifference(fileList.cutURLs)
+        guard !changed.isEmpty else { return }
+        // Nothing is drawn differently here. Selecting the same items again
+        // would still end a rename in the column view and save half a name.
+        guard model.lists(anyOf: changed) else { setCutMarkers(urls); return }
+        redrawing { setCutMarkers(urls) }
     }
 
     @objc func paste(_ sender: Any?) {
@@ -97,12 +119,13 @@ extension BrowserViewController {
         let urls = pb.fileURLs
         guard !urls.isEmpty else { return }
         let pasteboardGeneration = pb.changeCount
-        let isCut = forceMove || Self.cutState?.changeCount == pb.changeCount
+        let isCut = forceMove || !Self.liveCutURLs.isEmpty
         guard !isCut || !urls.contains(where: isArchiveContent) else { return }
-        transfer(urls, to: dest, kind: isCut ? .move : .copy) { [weak self] in
-            // A later Copy/Cut belongs to a different operation.
-            if isCut && pb.changeCount == pasteboardGeneration {
-                Self.cutState = nil; pb.clearContents(); self?.setCutMarkers([])
+        transfer(urls, to: dest, kind: isCut ? .move : .copy) { result in
+            // A later Copy/Cut belongs to a different operation. Without a
+            // journal nothing was moved, so the items can still be pasted.
+            if isCut && pb.changeCount == pasteboardGeneration && result.journal != nil {
+                Self.cutState = nil; pb.clearContents()
             }
         }
     }
@@ -125,10 +148,14 @@ extension BrowserViewController {
         FileOperations.report(result.failures, in: view.window)
     }
 
-    @objc func deletePermanently(_ sender: Any?) {
-        guard canModifySelectedItems else { return }
-        let urls = selectedURLs
-        guard !urls.isEmpty else { return }
+    @objc func deletePermanently(_ sender: Any?) { deleteImmediately(selectedURLs) }
+
+    /// Injected by checks so a headless run never opens the modal. Returning
+    /// false is Cancel.
+    static var deleteConfirmation: (([URL]) -> Bool)?
+
+    func deleteImmediately(_ urls: [URL]) {
+        guard canModifySelectedItems, !urls.isEmpty else { return }
         let alert = NSAlert()
         alert.messageText = urls.count == 1
             ? "Are you sure you want to delete “\(urls[0].lastPathComponent)”?"
@@ -137,11 +164,13 @@ extension BrowserViewController {
         alert.alertStyle = .warning
         alert.addButton(withTitle: "Delete")
         alert.addButton(withTitle: "Cancel")
-        if SmokeTest.isRequested { print("ERROR delete: confirmation unavailable during smoke test"); return }
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
-        do { try FileOperations.delete(urls) } catch { report(error, context: "delete") }
+        if let hook = Self.deleteConfirmation { guard hook(urls) else { return } }
+        else if SmokeTest.isRequested { print("ERROR delete: confirmation unavailable during smoke test"); return }
+        else { guard alert.runModal() == .alertFirstButtonReturn else { return } }
+        let failures = FileOperations.delete(urls)
         reload()
         DirectoryChanges.post(DirectoryChanges.affected(sources: urls))
+        FileOperations.report(failures, in: view.window)
     }
 
     @objc func renameSelection(_ sender: Any?) {
@@ -190,7 +219,7 @@ extension BrowserViewController {
             case .success(let url):
                 if let capturedUndo { self.registerUndoTrash([url], actionName: "Compress", undo: capturedUndo) }
                 if self.currentURL?.standardizedFileURL == destination.standardizedFileURL {
-                    self.model.reload { [weak self] in self?.fileView.select(urls: [url]) }
+                    self.reloadSelectingURLs([url])
                 }
                 DirectoryChanges.post([destination])
             case .failure(ArchiveBrowsingSession.SessionError.cancelled), .failure(TransferError.cancelled): break
@@ -224,7 +253,7 @@ extension BrowserViewController {
                 self.registerUndoTrash(created, actionName: "Extract", undo: capturedUndo)
             }
             if self.currentURL == startingURL {
-                self.model.reload { [weak self] in self?.fileView.select(urls: created) }
+                self.reloadSelectingURLs(created)
             }
             else { self.reload() }
             DirectoryChanges.post(DirectoryChanges.affected(sources: created))
@@ -273,18 +302,6 @@ extension BrowserViewController {
         next(0)
     }
 
-    private func finishArchive(_ result: Result<URL, Error>, destination: URL, actionName: String) {
-        switch result {
-        case .success(let url):
-            registerUndoTrash([url], actionName: actionName)
-            if currentURL?.standardizedFileURL == destination.standardizedFileURL {
-                model.reload { [weak self] in self?.fileView.select(urls: [url]) }
-            }
-            DirectoryChanges.post([destination])
-        case .failure(let error): report(error, context: actionName.lowercased())
-        }
-    }
-
     @objc func quickLook(_ sender: Any?) { toggleQuickLook() }
 
     func rename(_ item: FileItem, to name: String) {
@@ -292,8 +309,8 @@ extension BrowserViewController {
         do {
             let newURL = try FileOperations.rename(item.url, to: name)
             registerUndoRename(from: newURL, to: item.name, actionName: "Rename")
-            reloadSelectingURLs([newURL])
             DirectoryChanges.post(DirectoryChanges.affected(sources: [item.url]), renamed: (from: item.url, to: newURL))
+            reloadSelectingURLs([newURL])
         } catch {
             report(error, context: "rename")
             reload()
@@ -303,13 +320,29 @@ extension BrowserViewController {
     /// Drop or sidebar-drop: op is .copy or .move.
     func dropFiles(_ urls: [URL], to destination: URL, op: NSDragOperation) {
         guard !ArchiveWorkspace.shared.containsArchiveLocation(destination) else { return }
+        var urls = urls
+        let trashRoots = [TrashLocation.userTrashPath()]
+        if op != .copy, TrashLocation.isTrashDirectory(destination, roots: trashRoots) {
+            // Moving something here is Move to Trash, with its origin for Put
+            // Back. What is already inside the Trash is only being rearranged.
+            let trashed = urls.filter {
+                !isArchiveContent($0) && TrashLocation.trashRoot(containing: $0.deletingLastPathComponent(), roots: trashRoots) == nil
+            }
+            if !trashed.isEmpty {
+                let result = FileOperations.trash(trashed)
+                recordTrash(result, actionName: "Move to Trash")
+                // Not during the drop: an alert would hold up its source.
+                DispatchQueue.main.async { [weak window = view.window] in FileOperations.report(result.failures, in: window) }
+                urls.removeAll(where: trashed.contains)
+            }
+        }
         transfer(urls, to: destination, kind: op == .copy ? .copy : .move)
     }
 
     func transfer(_ urls: [URL], to destination: URL, kind: FileOperations.Kind,
                           actionName: String? = nil, duplicateInPlace: Bool = false,
                           createdDirectoryForUndo: URL? = nil,
-                          then: (() -> Void)? = nil) {
+                          then: ((FileOperations.TransferResult) -> Void)? = nil) {
         guard !ArchiveWorkspace.shared.containsArchiveLocation(destination), !urls.isEmpty else { return }
         if kind == .move && urls.contains(where: isArchiveContent) { return }
         // An archive entry is handed over as where its bytes will be, and the
@@ -374,7 +407,7 @@ extension BrowserViewController {
             } else {
                 self.reload()
             }
-            then?()
+            then?(result)
             // The source folder is usually another pane, tab or window: tell it.
             DirectoryChanges.post(DirectoryChanges.affected(sources: urls, destination: destination)
                                   + (result.journal?.affectedDirectories ?? []))
@@ -406,6 +439,11 @@ extension BrowserViewController {
     /// automatic group (undo() itself does the same), then group explicitly.
     /// Registers `body` as the undo of one operation on `manager` (default: the
     /// window's undo manager); `body` receives the pane and that manager.
+    ///
+    /// NSUndoManager does not retain its target, and the window's Undo outlives
+    /// a closed pane or tab, so the action itself holds the pane. The entries
+    /// go when the window closes. A body that registers the inverse must pass
+    /// on the manager it was given: a closed pane has no window to find it by.
     func registerUndo(on manager: UndoManager? = nil, actionName: String,
                               _ body: @escaping (BrowserViewController, UndoManager) -> Void) {
         guard let undo = manager ?? self.undo else { return }
@@ -413,9 +451,9 @@ extension BrowserViewController {
             while undo.groupingLevel > 0 { undo.endUndoGrouping() }
         }
         undo.beginUndoGrouping()
-        undo.registerUndo(withTarget: self) { [weak undo] me in
+        undo.registerUndo(withTarget: self) { [self, weak undo] _ in
             guard let undo else { return }
-            body(me, undo)
+            body(self, undo)
         }
         undo.setActionName(actionName)
         undo.endUndoGrouping()
@@ -473,10 +511,10 @@ extension BrowserViewController {
         registerUndo(on: manager, actionName: actionName) { me, undo in
             do {
                 let newName = url.lastPathComponent
-                let back = try FileOperations.rename(url, to: oldName)
+                let back = try FileOperations.rename(url, to: oldName, restoring: true)
                 me.registerUndoRename(from: back, to: newName, actionName: actionName, on: undo)
-                me.reloadSelectingURLs([back])
                 DirectoryChanges.post(DirectoryChanges.affected(sources: [url, back]), renamed: (from: url, to: back))
+                me.reloadSelectingURLs([back])
             } catch { me.report(error, context: "undo rename"); me.reload() }
         }
     }

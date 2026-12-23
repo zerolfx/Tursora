@@ -21,6 +21,7 @@ enum BatchRenameSmokeTests: SmokeSuite {
                 try operations(in: fixture)
                 for mode in ViewMode.allCases {
                     try await sheetFlow(mode: mode, in: fixture)
+                    try await overlappingNames(mode: mode, in: fixture)
                 }
                 try await searchResults(in: fixture)
                 completion()
@@ -109,6 +110,12 @@ enum BatchRenameSmokeTests: SmokeSuite {
               BatchRename.plan(names: names, mode: .format(kind: .number, custom: "Custom #####", start: 1, position: .afterName)) == ["Custom 00001.jpg", "Custom 00002.jpg", "Custom 00003.jpg"])
         check("padding never truncates a wide number",
               BatchRename.padded(123_456, width: 5) == "123456" && BatchRename.padded(7, width: 5) == "00007")
+        check("a negative number keeps its sign before the padding",
+              BatchRename.padded(-5, width: 3) == "-005" && BatchRename.padded(-1234, width: 3) == "-1234",
+              "\(BatchRename.padded(-5, width: 3)), \(BatchRename.padded(-1234, width: 3))")
+        let negative = BatchRename.plan(names: names, mode: .format(kind: .number, custom: "Photo ###", start: -1, position: .afterName))
+        check("a run counts up through zero from a negative start",
+              negative == ["Photo -001.jpg", "Photo 000.jpg", "Photo 001.jpg"], "\(negative)")
 
         let text = BatchRename.dateStamp(stamp, timeZone: TimeZone(identifier: "UTC")!)
         check("date stamp matches Finder's form", text == "2026-09-10 at 00.26.40", text)
@@ -170,6 +177,13 @@ enum BatchRenameSmokeTests: SmokeSuite {
         check("dot names are invalid",
               BatchRename.validate([".", "y.txt", "z.txt"], for: three)?.kind == .invalid
               && BatchRename.validate(["..", "y.txt", "z.txt"], for: three)?.kind == .invalid)
+        // A combining mark joins the separator into one Swift character; the
+        // file system still sees the separator.
+        check("a separator is invalid even with a combining mark on it",
+              BatchRename.validate(["x/\u{301}y.txt", "y.txt", "z.txt"], for: three)?.kind == .invalid
+                  && BatchRename.validate(["x:\u{301}y.txt", "y.txt", "z.txt"], for: three)?.kind == .invalid
+                  && !BatchRename.isValidName("x/\u{301}y", restoring: true)
+                  && BatchRename.isValidName("x:\u{301}y", restoring: true))
         let invalid = BatchRename.validate(["x/y.txt", "y.txt", "z.txt"], for: three)
         check("invalid message uses Finder's RN31 wording",
               invalid?.message == "The name “x/y.txt” can’t be used.", invalid?.message ?? "nil")
@@ -268,6 +282,14 @@ enum BatchRenameSmokeTests: SmokeSuite {
             check("invalid name is refused before any change", names(in: root) == ["a.txt", "b.txt", "c.txt"], "\(names(in: root))")
         }
 
+        try reset(["10:30.txt": "colon", "plain.txt": "plain"])
+        let replaced = try FileOperations.renameBatch([request("10:30.txt", "A.txt"), request("plain.txt", "B.txt")])
+        do { _ = try FileOperations.reverseRenameBatch(replaced) } catch { print("   reverse: \(error.localizedDescription)") }
+        check("undoing a batch restores a name with a colon", names(in: root) == ["10:30.txt", "plain.txt"], "\(names(in: root))")
+        check("a batch still cannot introduce a colon",
+              (try? FileOperations.renameBatch([request("plain.txt", "a:b.txt")])) == nil && names(in: root).contains("plain.txt"))
+
+        try reset(["a.txt": "A", "b.txt": "B", "c.txt": "C"])
         try Data("hidden".utf8).write(to: root.appendingPathComponent(".hidden"))
         let siblings = FileOperations.siblingNames(in: root)
         check("sibling names include hidden files per directory",
@@ -477,6 +499,127 @@ enum BatchRenameSmokeTests: SmokeSuite {
         check("\(mode): Cancel closes the sheet without renaming",
               browser.batchRenameSheet == nil && second.isDismissed
               && names(in: root) == (originals + ["dup.jpg"]).sorted(), "\(names(in: root))")
+    }
+
+    // MARK: - New names other items of the batch gave up
+
+    /// In a chain or a swap one item's new name is another's old one, so the
+    /// whole mapping applies at once: to both panes, to an Info window, and in
+    /// search results.
+    @MainActor private static func overlappingNames(mode: ViewMode, in fixture: URL) async throws {
+        let root = fixture.appendingPathComponent("overlap-\(mode)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        for name in ["1.txt", "2.txt", "3.txt"] { try Data(name.utf8).write(to: root.appendingPathComponent(name)) }
+        try FileInfo.setComment("third", for: root.appendingPathComponent("3.txt"))
+        let store = DirectoryViewPropertiesStore(fileURL: fixture.appendingPathComponent("overlap-\(mode)-views.json"))
+        let wc = MainWindowController(provider: LocalFileProvider(), places: PlacesModel(), initialURL: root,
+                                      viewPropertiesStore: store)
+        defer { wc.close() }
+        wc.window?.setContentSize(NSSize(width: 1000, height: 640))
+        wc.window?.makeKeyAndOrderFront(nil)
+        let browser = wc.browser
+        await listed(browser, at: root)
+        let peer = wc.tabs.currentPage.split(with: root)
+        await listed(peer, at: root)
+        wc.tabs.currentPage.activate(browser)
+        guard let undo = wc.window?.undoManager else { check("\(mode): the window has an undo manager", false); return }
+        // As in the app, the renames carry the rows' own URLs.
+        guard let folder = browser.model.items.first?.url.deletingLastPathComponent() else {
+            check("\(mode): the overlap fixture is listed", false); return
+        }
+        func file(_ name: String) -> URL { folder.appendingPathComponent(name) }
+        func select(_ names: [String]) {
+            for pane in [browser, peer] {
+                pane.setViewMode(mode)
+                pane.fileView.select(urls: names.map(file))
+            }
+        }
+        func selected(_ pane: BrowserViewController) -> [String] { pane.fileView.selectedItems.map(\.name).sorted() }
+        func rename(_ pairs: [(from: String, to: String)]) {
+            browser.applyBatchRename(pairs.map { .init(url: file($0.from), newName: $0.to) })
+        }
+        // The selection is right at first; what must not disturb it is the
+        // refresh that follows the broadcast 0.15 s later.
+        func refreshed() async throws { try await Task.sleep(nanoseconds: 600_000_000) }
+        let info = InfoWindowController(mode: .item, urls: [file("1.txt")])
+        defer { info.close() }
+
+        select(["1.txt", "2.txt", "3.txt"])
+        rename([("1.txt", "2.txt"), ("2.txt", "3.txt"), ("3.txt", "4.txt")])
+        try await refreshed()
+        check("\(mode): a chain renames on disk", names(in: root) == ["2.txt", "3.txt", "4.txt"], "\(names(in: root))")
+        check("\(mode): Get Info follows its own item through a chain", info.urls.map(\.lastPathComponent) == ["2.txt"],
+              "\(info.urls.map(\.lastPathComponent))")
+        check("\(mode): a chain leaves every comment on its file",
+              ["2.txt", "3.txt", "4.txt"].map { FileInfo.comment(for: file($0)) } == ["", "", "third"],
+              "\(["2.txt", "3.txt", "4.txt"].map { FileInfo.comment(for: file($0)) })")
+        check("\(mode): a chain keeps all three files selected", selected(browser) == ["2.txt", "3.txt", "4.txt"], "\(selected(browser))")
+        check("\(mode): a chain keeps the other pane's selection", selected(peer) == ["2.txt", "3.txt", "4.txt"], "\(selected(peer))")
+        undo.undo()
+        try await refreshed()
+        check("\(mode): undoing a chain restores the names", names(in: root) == ["1.txt", "2.txt", "3.txt"], "\(names(in: root))")
+        check("\(mode): Get Info follows the undo", info.urls.map(\.lastPathComponent) == ["1.txt"], "\(info.urls.map(\.lastPathComponent))")
+        check("\(mode): undoing a chain keeps both selections",
+              selected(browser) == ["1.txt", "2.txt", "3.txt"] && selected(peer) == ["1.txt", "2.txt", "3.txt"],
+              "\(selected(browser)) \(selected(peer))")
+
+        select(["1.txt"])
+        rename([("1.txt", "3.txt"), ("3.txt", "1.txt")])
+        try await refreshed()
+        check("\(mode): Get Info and the other pane follow a swapped file",
+              info.urls.map(\.lastPathComponent) == ["3.txt"] && selected(peer) == ["3.txt"]
+                && (try? String(contentsOf: file("3.txt"), encoding: .utf8)) == "1.txt",
+              "\(info.urls.map(\.lastPathComponent)) \(selected(peer))")
+        check("\(mode): a swap keeps both files selected where it was made", selected(browser) == ["1.txt", "3.txt"], "\(selected(browser))")
+        undo.undo()
+        try await refreshed()
+
+        // A listed folder's URL ends in a slash and the URL a rename builds does
+        // not; Get Info has to know its folder by either.
+        for name in ["2", "3", "4"] {
+            try FileManager.default.createDirectory(at: root.appendingPathComponent(name), withIntermediateDirectories: false)
+            try Data().write(to: root.appendingPathComponent("\(name)/was \(name)"))
+        }
+        browser.reload()
+        await waitUntil("\(mode): the folders of the chain are listed") { browser.model.items.filter(\.isNavigable).count == 3 }
+        func listedFolder(_ name: String) -> URL? { browser.model.items.first { $0.name == name }?.url }
+        func listedFolders() -> [URL] { browser.model.items.filter(\.isNavigable).map(\.url) }
+        check("\(mode): folders are listed with a trailing slash", listedFolders().allSatisfy(\.hasDirectoryPath), "\(listedFolders())")
+        browser.fileView.select(urls: listedFolders())
+        browser.applyBatchRename(listedFolders().map { .init(url: $0, newName: String(Int($0.lastPathComponent)! - 1)) })
+        await waitUntil("\(mode): the folder chain is listed") { listedFolders().map(\.lastPathComponent).sorted() == ["1", "2", "3"] }
+        guard let second = listedFolder("2") else { check("\(mode): folder 2 is listed", false); return }
+        let folderInfo = InfoWindowController(mode: .item, urls: [second])
+        defer { folderInfo.close() }
+        func shown() -> String { folderInfo.urls.map { "\($0.lastPathComponent) \(names(in: $0))" }.joined() }
+        check("\(mode): Get Info opens on the folder that was 3", shown() == "2 [\"was 3\"]", shown())
+        undo.undo()
+        await waitUntil("\(mode): the undone folder chain is listed") { listedFolders().map(\.lastPathComponent).sorted() == ["2", "3", "4"] }
+        check("\(mode): Get Info follows its own folder through the undo", shown() == "3 [\"was 3\"]", shown())
+        undo.redo()
+        await waitUntil("\(mode): the redone folder chain is listed") { listedFolders().map(\.lastPathComponent).sorted() == ["1", "2", "3"] }
+        check("\(mode): and through the redo", shown() == "2 [\"was 3\"]", shown())
+        folderInfo.close()
+        for url in listedFolders() { try FileManager.default.removeItem(at: url) }
+        browser.reload()
+        await waitUntil("\(mode): the folders of the chain are gone") { listedFolders().isEmpty }
+
+        // Two renames of one item before the other pane refreshes.
+        select(["2.txt"])
+        rename([("2.txt", "5.txt")])
+        rename([("5.txt", "6.txt")])
+        try await refreshed()
+        check("\(mode): the other pane follows two renames in a row", selected(peer) == ["6.txt"], "\(selected(peer))")
+        rename([("6.txt", "2.txt")])
+        try await refreshed()
+
+        browser.startSearch(SearchRequest(rootURL: root, name: "txt"))
+        await waitUntil("\(mode) overlapping search results arrive") { !browser.searchSession.status.isSearching && browser.model.items.count == 3 }
+        browser.fileView.select(urls: ["1.txt", "2.txt"].map(file))
+        rename([("1.txt", "2.txt"), ("2.txt", "7.txt")])
+        try await refreshed()
+        await waitUntil("\(mode) the search settles after a chain") { !browser.searchSession.status.isSearching }
+        check("\(mode): a chain keeps the selected search results", selected(browser) == ["2.txt", "7.txt"], "\(selected(browser))")
     }
 
     // MARK: - Search results (items in different directories)

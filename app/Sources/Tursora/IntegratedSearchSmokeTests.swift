@@ -22,6 +22,7 @@ enum IntegratedSearchSmokeTests: SmokeSuite {
                 for mode: ViewMode in [.details, .icons] {
                     try await resultTransfers(mode: mode, in: fixture)
                 }
+                try await commandTargets(in: fixture)
                 completion()
             } catch {
                 check("fixtures complete", false, error.localizedDescription)
@@ -313,6 +314,83 @@ enum IntegratedSearchSmokeTests: SmokeSuite {
         }
         check("\(mode): subtree Copy Undo retains recursive source identity and active query",
               (try? Data(contentsOf: child)) == firstBytes && exists(tree) && browser.isSearching)
+    }
+
+    /// A command with nothing to act on, or nowhere to put it, is unavailable
+    /// rather than silently doing nothing.
+    @MainActor private static func commandTargets(in fixture: URL) async throws {
+        let root = fixture.appendingPathComponent("command-targets/source")
+        let destination = root.deletingLastPathComponent().appendingPathComponent("destination")
+        for folder in [root, destination] {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try Data("needle".utf8).write(to: folder.appendingPathComponent("needle.txt"))
+        }
+        let store = DirectoryViewPropertiesStore(fileURL: fixture.appendingPathComponent("command-targets-views.json"))
+        let wc = MainWindowController(provider: LocalFileProvider(), places: PlacesModel(), initialURL: root,
+                                      viewPropertiesStore: store)
+        defer { wc.close() }
+        let browser = wc.browser
+        await listed(browser, at: root)
+        wc.tabs.openInOtherPane(destination)
+        let peer = wc.browser
+        await listed(peer, at: destination)
+        wc.tabs.currentPage.activate(browser)
+        func item(_ action: Selector) -> NSMenuItem { NSMenuItem(title: "", action: action, keyEquivalent: "") }
+        func infoStates() -> [Bool] {
+            let more = item(#selector(MainWindowController.performFileAction(_:)))
+            more.representedObject = MainMenu.FileAction.getInfo.rawValue
+            return [browser.validateMenuItem(item(#selector(BrowserViewController.getInfo(_:)))),
+                    browser.validateMenuItem(item(#selector(BrowserViewController.getSummaryInfo(_:)))),
+                    wc.validateMenuItem(item(#selector(MainWindowController.getInfo(_:)))),
+                    wc.validateMenuItem(item(#selector(MainWindowController.getSummaryInfo(_:)))),
+                    wc.validateMenuItem(more)]
+        }
+        func transferStates() -> [Bool] {
+            let menu = browser.buildContextMenu(for: browser.fileView.selectedItems)
+            menu.update()
+            return [browser.validateMenuItem(item(#selector(BrowserViewController.copyToOtherPane(_:)))),
+                    browser.validateMenuItem(item(#selector(BrowserViewController.moveToOtherPane(_:))))]
+                + ["Copy to Other Pane", "Move to Other Pane"].map { title in menu.items.first { $0.title == title }?.isEnabled ?? false }
+        }
+        /// The results lie in the folder itself, so rows alone do not tell its
+        /// listing from the search that was just closed.
+        func closeSearch(in pane: BrowserViewController, at url: URL) async {
+            pane.closeSearch()
+            await waitUntil("the folder is listed after its search") {
+                pane.model.listedURL?.standardizedFileURL == url.standardizedFileURL
+            }
+        }
+        for mode in ViewMode.allCases {
+            browser.startSearch(SearchRequest(rootURL: root, name: "needle"))
+            await searched(browser)
+            browser.setViewMode(mode)
+            browser.fileView.select(urls: [])
+            check("\(mode): Get Info is unavailable in search results with nothing selected",
+                  infoStates() == Array(repeating: false, count: 5), "\(infoStates())")
+            check("\(mode): Show Inspector stays available in search results",
+                  browser.validateMenuItem(item(#selector(BrowserViewController.showInspector(_:))))
+                    && wc.validateMenuItem(item(#selector(MainWindowController.showInspector(_:)))))
+            browser.fileView.select(urls: [root.appendingPathComponent("needle.txt")])
+            check("\(mode): Get Info is available for a selected result",
+                  infoStates() == Array(repeating: true, count: 5), "\(infoStates())")
+            await closeSearch(in: browser, at: root)
+            browser.setViewMode(mode)
+            browser.fileView.select(urls: [])
+            check("\(mode): Get Info is available for the folder itself",
+                  infoStates() == Array(repeating: true, count: 5), "\(infoStates())")
+
+            browser.fileView.select(urls: [root.appendingPathComponent("needle.txt")])
+            check("\(mode): the other pane's folder accepts Copy and Move",
+                  transferStates() == Array(repeating: true, count: 4), "\(transferStates())")
+            peer.startSearch(SearchRequest(rootURL: destination, name: "needle"))
+            await searched(peer)
+            check("\(mode): search results in the other pane accept neither Copy nor Move",
+                  transferStates() == Array(repeating: false, count: 4), "\(transferStates())")
+            await closeSearch(in: peer, at: destination)
+            wc.tabs.currentPage.activate(browser)
+            check("\(mode): Copy and Move return with the other pane's folder",
+                  transferStates() == Array(repeating: true, count: 4), "\(transferStates())")
+        }
     }
 
     @MainActor private static func apply(_ properties: DirectoryViewProperties, to browser: BrowserViewController) {

@@ -12,6 +12,7 @@ enum PreviewPaneSmokeTests: SmokeSuite {
         markdownDetection()
         Task { @MainActor in
             await paneLifecycle()
+            await reopenOnSeveralItems()
             sessionRoundTrip()
             completion()
         }
@@ -101,6 +102,16 @@ enum PreviewPaneSmokeTests: SmokeSuite {
             check("reopening on the same file shows it again, not a blank pane",
                   panel.isQuickLookVisibleForTesting && !panel.isEmptyStateVisibleForTesting,
                   "quickLook=\(panel.isQuickLookVisibleForTesting) empty=\(panel.isEmptyStateVisibleForTesting)")
+            // Nothing to show any more, but the hidden pane still holds the
+            // last document: nil matches the URL that hiding cleared.
+            for file in [note, plain] {
+                panel.show(file)
+                panel.paneHidden()
+                panel.show(nil)
+                check("reopening with nothing to show does not bring \(file.lastPathComponent) back",
+                      panel.isEmptyStateVisibleForTesting && panel.titleForTesting == "Preview" && panel.state == .empty,
+                      "title=\(panel.titleForTesting) empty=\(panel.isEmptyStateVisibleForTesting)")
+            }
         }
 
         controller.previewPanel?.show(nil)
@@ -121,6 +132,36 @@ enum PreviewPaneSmokeTests: SmokeSuite {
         // appended rather than inserted or that lookup silently shifts.
         check("the pane is appended, leaving the sidebar first",
               controller.isSidebarFirstSplitItemForTesting)
+    }
+
+    /// The same through the window: the selection changes while the pane is
+    /// hidden, and several items have no preview.
+    @MainActor
+    private static func reopenOnSeveralItems() async {
+        guard let root = try? SmokeFixtures.temporaryDirectory("preview-reopen").resolvingSymlinksInPath() else {
+            fail("the reopen fixture is available")
+        }
+        defer { try? FileManager.default.removeItem(at: root) }
+        let files = ["one.md", "two.md"].map { root.appendingPathComponent($0) }
+        for file in files { try? "# Title\n".write(to: file, atomically: true, encoding: .utf8) }
+        let controller = MainWindowController(provider: LocalFileProvider(), places: PlacesModel(), initialURL: root,
+                                              viewPropertiesStore: DirectoryViewPropertiesStore(fileURL: root.appendingPathComponent(".views.json")))
+        defer { controller.close() }
+        controller.window?.setContentSize(NSSize(width: 1200, height: 700))
+        controller.window?.makeKeyAndOrderFront(nil)
+        await waitUntil("the reopen fixture is listed") { controller.browser.model.items.count == 2 }
+        let browser = controller.browser
+        browser.fileView.select(urls: [files[0]])
+        controller.togglePreviewPane(nil)
+        check("the pane opens on the selected file", controller.previewPanel?.titleForTesting == "one.md",
+              controller.previewPanel?.titleForTesting ?? "nil")
+        controller.togglePreviewPane(nil)
+        browser.fileView.select(urls: files)
+        check("two files are selected while the pane is hidden", browser.infoTargets.count == 2 && !controller.isPreviewVisible)
+        controller.togglePreviewPane(nil)
+        check("the pane reopens empty for several items, not on the earlier file",
+              controller.previewPanel?.isEmptyStateVisibleForTesting == true && controller.previewPanel?.titleForTesting == "Preview",
+              controller.previewPanel?.titleForTesting ?? "nil")
     }
 
     /// A pane that does not survive a quit is not a pane that "stays open".

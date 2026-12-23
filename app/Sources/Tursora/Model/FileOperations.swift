@@ -148,16 +148,15 @@ enum FileOperations {
     /// concurrently from being overwritten. Unlike Foundation's moveItem, the
     /// native rename also accepts a case-only change on case-insensitive APFS.
     /// URLResourceValues.name must not be used here: it overwrites a sibling.
+    /// Undo passes `restoring`, because the name an item had need not be one
+    /// that can be typed (`BatchRename.isValidName`).
     @discardableResult
-    static func rename(_ url: URL, to name: String) throws -> URL {
-        guard url.isFileURL, BatchRename.isValidName(name), !name.contains("\0") else {
+    static func rename(_ url: URL, to name: String, restoring: Bool = false) throws -> URL {
+        guard url.isFileURL, BatchRename.isValidName(name, restoring: restoring), !name.contains("\0") else {
             throw CocoaError(.fileWriteInvalidFileName, userInfo: [NSFilePathErrorKey: url.path])
         }
         let target = url.deletingLastPathComponent().appendingPathComponent(name)
-        guard renamex_np(url.path, target.path, UInt32(RENAME_EXCL)) == 0 else {
-            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno),
-                          userInfo: [NSFilePathErrorKey: target.path])
-        }
+        try ExclusiveRename.perform(url, to: target)
         return target
     }
 
@@ -188,14 +187,22 @@ enum FileOperations {
         return result
     }
 
-    static func delete(_ urls: [URL]) throws {
-        for url in mutationSources(urls) { try FileManager.default.removeItem(at: url) }
+    /// Erases every item it can and returns the ones it could not, as `trash`
+    /// does: the user confirmed all of them.
+    static func delete(_ urls: [URL]) -> [Failure] {
+        var failures: [Failure] = []
+        for url in mutationSources(urls) {
+            do { try FileManager.default.removeItem(at: url) }
+            catch { failures.append(Failure(url: url, error: error)) }
+        }
+        return failures
     }
 
     /// Finder's drop rule, shared by the list, grid, sidebar, folder tree, tab
     /// strip and breadcrumb: ⌥ forces a copy, ⌘ forces a move even across
     /// volumes, otherwise the same volume moves and another volume copies; a
-    /// drop onto an item's own folder or onto itself does nothing.
+    /// drop onto an item's own folder or onto itself does nothing. A plain drop
+    /// on the Trash moves there from any volume.
     ///
     /// AppKit narrows the drag source's mask by the held modifier, so the
     /// modifiers arrive here as the mask itself: `.copy` for ⌥ and `.generic`
@@ -210,13 +217,17 @@ enum FileOperations {
         if sourceMask == .copy { return .copy }
         if alreadyThere { return [] }
         if sourceMask == .generic { return .move }      // ⌘ moves, whatever the volumes
+        // Move to Trash, which copies nothing across volumes either.
+        if TrashLocation.isTrashDirectory(destination, roots: [TrashLocation.userTrashPath()]) { return .move }
         return sameVolume(urls[0], destination) ? .move : .copy
     }
 
-    static func sameVolume(_ a: URL, _ b: URL) -> Bool {
+    /// `destination` may be a link to a folder on another volume, and that folder
+    /// receives the files. A dragged link is itself the item, so it is not followed.
+    static func sameVolume(_ item: URL, _ destination: URL) -> Bool {
         let ka: Set<URLResourceKey> = [.volumeIdentifierKey]
-        guard let va = try? a.resourceValues(forKeys: ka).volumeIdentifier,
-              let vb = try? b.resourceValues(forKeys: ka).volumeIdentifier else { return false }
+        guard let va = try? item.resourceValues(forKeys: ka).volumeIdentifier,
+              let vb = try? destination.resolvingSymlinksInPath().resourceValues(forKeys: ka).volumeIdentifier else { return false }
         return va.isEqual(vb)
     }
 

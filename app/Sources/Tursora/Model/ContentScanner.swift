@@ -72,10 +72,23 @@ enum ContentScanner {
         // saved as Windows-1252 and an ANSI-coloured build log are both text a
         // user expects to find. Decoding leniently keeps every ASCII byte, so
         // the NUL test above stays the one rule for "not text".
-        let text = TextThumbnailRenderer.decode(data, isTruncated: wasTruncated)
-            ?? String(decoding: data, as: UTF8.self)
+        let text = TextThumbnailRenderer.decode(data, isTruncated: wasTruncated) ?? lenientText(data)
         let matched = contains(text, needle)
         return wasTruncated ? .truncated(matched: matched) : (matched ? .match : .noMatch)
+    }
+
+    /// The text of bytes the strict decoder refused. A byte-order mark still
+    /// decides: UTF-16 read as UTF-8 has a NUL beside every letter, and no
+    /// word in it can match. Damage is replaced and an odd last byte ignored.
+    private static func lenientText(_ data: Data) -> String {
+        let bytes = Array(data)
+        let littleEndian = bytes.starts(with: [0xff, 0xfe])
+        guard littleEndian || bytes.starts(with: [0xfe, 0xff]) else { return String(decoding: bytes, as: UTF8.self) }
+        let units = stride(from: 2, to: bytes.count - 1, by: 2).map { index -> UInt16 in
+            let first = UInt16(bytes[index]), second = UInt16(bytes[index + 1])
+            return littleEndian ? first | second << 8 : first << 8 | second
+        }
+        return String(decoding: units, as: UTF16.self)
     }
 
     /// Reads `url` far enough to answer, defensively.

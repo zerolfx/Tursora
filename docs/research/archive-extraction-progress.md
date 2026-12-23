@@ -93,6 +93,10 @@ The traversal refusal — the thing the user most needs to be told — is report
 a failure and no reason. `ArchiveExtractionProgress.errorDetail(from:knownEntries:)` drops only lines
 whose whole text is `"x " + a known entry name`, and a pure check pins it.
 
+The complaints are collected as the stream is read, not read back from the log afterwards. Only the
+first 64 KB are kept for the user, and in an archive of 3,000 entries the progress lines alone fill
+that: a damaged last member was reported as a cut-off `x some folder/file` (measured).
+
 ## What Archive Utility does
 
 Finder hands ZIP expansion to `/System/Library/CoreServices/Applications/Archive Utility.app`. Its own

@@ -50,17 +50,28 @@ enum TransferSmokeTests: SmokeSuite {
                 await registryLifecycle(in: fixture)
                 try await pauseAndResume(in: fixture)
                 try await cancellationAndFailure(in: fixture)
+                try await readOnlyQuarantine(in: fixture)
                 try await independentTasks(in: fixture)
                 try await metadataAndLinks(in: fixture)
                 try await lockedMetadata(in: fixture)
+                try await readOnlyItems(in: fixture)
+                try await protectedByACL(in: fixture)
+                try await linkedDestination(in: fixture)
+                try await volumeWithoutExclusiveRename(in: fixture)
                 try await conflictsAndJournal(in: fixture)
+                try await missingSourceFolder(in: fixture)
                 try await boundaryCancellation(in: fixture)
                 try await crossVolumeMoves(in: fixture)
+                try await hardLinks(in: fixture)
                 try await opaqueAtomicMoves(in: fixture)
                 try await replayGuardBoundaries(in: fixture)
+                try await editedCopies(in: fixture)
+                try await editedOriginals(in: fixture)
                 try await changedIdentityBoundaries(in: fixture)
                 try await browserPaths(in: fixture, provider: existingWindow.provider)
                 try await failedBrowserUndoRetainsRecovery(in: fixture, provider: existingWindow.provider)
+                try await browserUndoKeepsAnEditedCopy(in: fixture, provider: existingWindow.provider)
+                try await browserRedoKeepsAnEditedOriginal(in: fixture, provider: existingWindow.provider)
                 completion()
             } catch {
                 check("transfer smoke fixtures and async operations succeed", false, "\(error as NSError), userInfo=\((error as NSError).userInfo)")
@@ -320,6 +331,208 @@ enum TransferSmokeTests: SmokeSuite {
         check("redo restores the completed copy with its locked flag", redoWorked)
     }
 
+    /// A folder without the owner write bit cannot change its parent, and an
+    /// item without it accepts no quarantine record.
+    @MainActor private static func readOnlyItems(in fixture: URL) async throws {
+        let (source, destination) = try folders("read-only", in: fixture)
+        let folder = source.appendingPathComponent("Folder"), file = source.appendingPathComponent("file.txt")
+        let copiedFolder = destination.appendingPathComponent("Folder"), copiedFile = destination.appendingPathComponent("file.txt")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        try Data("inside".utf8).write(to: folder.appendingPathComponent("inside.txt"))
+        try Data("read-only bytes".utf8).write(to: file)
+        let quarantine = Data("0083;65000000;TursoraTransferSmokeTest;".utf8)
+        for item in [folder, file] { try setAttribute("com.apple.quarantine", data: quarantine, at: item) }
+        func unlock() { for item in [folder, copiedFolder, file, copiedFile] { _ = chmod(item.path, 0o755) } }
+        defer { unlock() }
+        guard chmod(folder.path, 0o555) == 0, chmod(file.path, 0o444) == 0 else { throw POSIXError(.EIO) }
+        func mode(_ url: URL) -> Int? {
+            ((try? FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions]) as? NSNumber)?.intValue
+        }
+        func arrived() -> Bool {
+            mode(copiedFolder) == 0o555 && mode(copiedFile) == 0o444
+                && (try? String(contentsOf: copiedFolder.appendingPathComponent("inside.txt"))) == "inside"
+                && (try? String(contentsOf: copiedFile)) == "read-only bytes"
+        }
+        let result = await finished(start([folder, file], to: destination))
+        let published = result.created.count == 2 && result.failures.isEmpty && arrived()
+        let quarantined = [copiedFolder, copiedFile].allSatisfy { attribute("com.apple.quarantine", at: $0) == quarantine }
+        var undone = false, redone = false
+        if let journal = result.journal {
+            let redo = try FileOperations.replay(journal)
+            undone = published && !exists(copiedFolder) && !exists(copiedFile)
+            _ = try FileOperations.replay(redo)
+            redone = arrived()
+        }
+        let sourceKept = mode(folder) == 0o555 && mode(file) == 0o444
+        unlock()   // `check` exits on failure and would leave an undeletable fixture.
+        check("read-only items are copied with their exact permissions", published)
+        check("read-only copies keep the exact quarantine record", quarantined)
+        check("Undo removes read-only copies", undone)
+        check("Redo restores read-only copies with their exact permissions", redone)
+        check("copying read-only items leaves the originals read-only", sourceKept)
+    }
+
+    /// macOS puts "everyone deny delete" on Documents, Downloads and the other
+    /// home folders, so their copies carry it too.
+    @MainActor private static func protectedByACL(in fixture: URL) async throws {
+        let (source, destination) = try folders("deny-delete", in: fixture)
+        let folder = source.appendingPathComponent("Folder"), nested = folder.appendingPathComponent("nested.txt")
+        let file = source.appendingPathComponent("file.txt")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        try Data("nested".utf8).write(to: nested)
+        try Data("protected".utf8).write(to: file)
+        func run(_ arguments: [String]) throws {
+            let tool = Process()
+            tool.executableURL = URL(fileURLWithPath: "/bin/chmod")
+            tool.arguments = arguments
+            tool.standardError = FileHandle.nullDevice
+            try tool.run()
+            tool.waitUntilExit()
+        }
+        func unlock() { try? run(["-R", "-N", source.path, destination.path]) }
+        defer { unlock() }
+        try run(["+a", "group:everyone deny delete", folder.path, nested.path, file.path])
+        let list = accessControlList(at: folder)
+        let copies = ["Folder", "Folder/nested.txt", "file.txt"].map { destination.appendingPathComponent($0) }
+        func arrived() -> Bool { copies.allSatisfy { accessControlList(at: $0) == list } }
+        let result = await finished(start([folder, file], to: destination))
+        let published = result.created.count == 2 && result.failures.isEmpty && arrived()
+        var undone = false, redone = false
+        if let journal = result.journal {
+            let redo = try FileOperations.replay(journal)
+            undone = published && !exists(copies[0]) && !exists(copies[2])
+            _ = try FileOperations.replay(redo)
+            redone = arrived()
+        }
+
+        // A copy that is given up after staging must not strand protected
+        // private files, whose only trace would be a second failure.
+        let abandoned = source.deletingLastPathComponent().appendingPathComponent("abandoned")
+        try FileManager.default.createDirectory(at: abandoned, withIntermediateDirectories: false)
+        var storage: URL?
+        var options = TransferOptions()
+        let lookup = options.replacementDirectory
+        options.replacementDirectory = { let found = try lookup($0); storage = found; return found }
+        options.checkpoint = { point, _, _ in if point == .beforePublish { throw POSIXError(.EIO) } }
+        let failed = await finished(start([folder], to: abandoned, options: options))
+        let leftover = storage.map(exists) ?? true
+        if leftover, let storage {
+            try? run(["-R", "-N", storage.path])
+            try? FileManager.default.removeItem(at: storage)
+        }
+        // A link has a list of its own. It dangles because copyfile leaves the
+        // list of one that leads somewhere behind.
+        let link = source.appendingPathComponent("link"), copiedLink = destination.appendingPathComponent("link")
+        try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: "nowhere")
+        try run(["-h", "+a", "group:everyone deny delete", link.path])
+        let linked = await finished(start([link], to: destination))
+        let linkArrived = linked.failures.isEmpty && list != nil && accessControlList(at: link) == list && accessControlList(at: copiedLink) == list
+            && (try? FileManager.default.destinationOfSymbolicLink(atPath: copiedLink.path)) == "nowhere"
+        let linkDetail = "\(linked.failures.map { $0.error.localizedDescription }) \(accessControlList(at: link) ?? "none") \(accessControlList(at: copiedLink) ?? "none")"
+        let linkUndone = linked.journal.flatMap { try? FileOperations.replay($0) } != nil && !exists(copiedLink)
+        for item in [link, copiedLink] { try? FileOperations.clearAccessControlList(item) }
+        let sourceKept = [folder, nested, file].allSatisfy { accessControlList(at: $0) == list }
+        unlock()
+        check("deny-delete fixture has an explicit ACL", list?.contains("deny") == true)
+        check("items that deny deletion are copied with their ACL", published)
+        check("Undo removes copies that deny deletion", undone)
+        check("Redo restores copies that deny deletion with their ACL", redone)
+        check("an abandoned copy of protected items leaves no private files", failed.failures.count == 1 && failed.created.isEmpty && !leftover)
+        check("a link that denies deletion is copied with its list, and Undo removes it", linkArrived && linkUndone, linkDetail)
+        check("copying protected items leaves the originals protected", sourceKept)
+    }
+
+    @MainActor private static func linkedDestination(in fixture: URL) async throws {
+        // A second writable volume is not guaranteed, so assert the question the
+        // engine asks: storage on the volume of the linked folder, not the link.
+        let (source, destination) = try folders("linked-destination", in: fixture)
+        let file = source.appendingPathComponent("file.txt")
+        try Data("through a link".utf8).write(to: file)
+        let link = destination.deletingLastPathComponent().appendingPathComponent("link")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: destination)
+        var requested: [URL] = []
+        var options = TransferOptions()
+        let lookup = options.replacementDirectory
+        options.replacementDirectory = { requested.append($0); return try lookup($0) }
+        let result = await finished(start([file], to: link, options: options))
+        check("a copy into a linked folder stages on the linked folder's volume",
+              !requested.isEmpty && requested.allSatisfy { $0.path == destination.resolvingSymlinksInPath().path }, "\(requested.map(\.path))")
+        check("a copy into a linked folder keeps the path the user sees",
+              result.created == [link.appendingPathComponent("file.txt")] && (try? String(contentsOf: destination.appendingPathComponent("file.txt"))) == "through a link")
+    }
+
+    /// FAT and exFAT reject RENAME_EXCL, and renumber an empty file whenever its
+    /// folder entry moves. Both are injected here; no volume is mounted.
+    @MainActor private static func volumeWithoutExclusiveRename(in fixture: URL) async throws {
+        let native = ExclusiveRename.native
+        defer { ExclusiveRename.native = native }
+        var refusals = 0
+        ExclusiveRename.native = { _, _ in refusals += 1; errno = ENOTSUP; return -1 }
+        for kind: FileOperations.Kind in [.copy, .move] {
+            let (source, destination) = try folders("no-exclusive-rename-\(kind)", in: fixture)
+            let folder = source.appendingPathComponent("Folder"), file = source.appendingPathComponent("file.txt")
+            let output = destination.appendingPathComponent("file.txt"), outputFolder = destination.appendingPathComponent("Folder")
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+            try Data("inside".utf8).write(to: folder.appendingPathComponent("inside.txt"))
+            try Data("incoming".utf8).write(to: file)
+            try Data("replaced".utf8).write(to: output)
+            let result = await finished(start([folder, file], to: destination, kind: kind, conflict: { _ in .init(resolution: .replace) }))
+            func arrived() -> Bool {
+                (try? String(contentsOf: output)) == "incoming" && (try? String(contentsOf: outputFolder.appendingPathComponent("inside.txt"))) == "inside"
+                    && exists(file) == (kind == .copy) && exists(folder) == (kind == .copy)
+            }
+            check("\(kind) works without RENAME_EXCL, Replace included", result.failures.isEmpty && arrived())
+            guard let journal = result.journal else { check("\(kind) without RENAME_EXCL supplies an undo journal", false); continue }
+            let redo = try FileOperations.replay(journal)
+            check("\(kind) Undo works without RENAME_EXCL", (try? String(contentsOf: output)) == "replaced" && !exists(outputFolder) && exists(file) && exists(folder))
+            _ = try FileOperations.replay(redo)
+            check("\(kind) Redo works without RENAME_EXCL", arrived())
+        }
+        check("the injected volume refused every exclusive rename", refusals > 0)
+
+        ExclusiveRename.native = { from, to in
+            var info = stat()
+            guard lstat(from, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size == 0 else { return native(from, to) }
+            guard copyfile(from, to, nil, copyfile_flags_t(COPYFILE_ALL | COPYFILE_EXCL)) == 0 else { return -1 }
+            return unlink(from)
+        }
+        for kind: FileOperations.Kind in [.copy, .move] {
+            let (source, destination) = try folders("renumbered-empty-file-\(kind)", in: fixture)
+            let file = source.appendingPathComponent("empty"), output = destination.appendingPathComponent("empty")
+            try Data().write(to: file)
+            let result = await finished(start([file], to: destination, kind: kind))
+            guard let journal = result.journal else { check("\(kind) of an empty file supplies an undo journal", false); continue }
+            var undone = false, redone = false
+            if let redo = try? FileOperations.replay(journal) {
+                undone = !exists(output) && exists(file)
+                redone = (try? FileOperations.replay(redo)) != nil && exists(output)
+            }
+            check("\(kind) Undo recognises an empty file the volume renumbered", undone)
+            check("\(kind) Redo recognises an empty file the volume renumbered", redone)
+        }
+    }
+
+    @MainActor private static func missingSourceFolder(in fixture: URL) async throws {
+        let (source, destination) = try folders("missing-source-folder", in: fixture)
+        let first = source.appendingPathComponent("a/1.txt"), second = source.appendingPathComponent("b/2.txt")
+        for file in [first, second] {
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: false)
+            try Data(file.lastPathComponent.utf8).write(to: file)
+        }
+        try FileManager.default.removeItem(at: second.deletingLastPathComponent())
+        let running = start([first, second], to: destination)
+        let result = await finished(running)
+        let output = destination.appendingPathComponent("1.txt")
+        check("a vanished source folder fails only its own items", result.created == [output] && running.task.snapshot.state == .partial,
+              "created=\(result.created.map(\.path)), state=\(running.task.snapshot.state)")
+        check("the failure names the missing item, not the destination", result.failures.map(\.url) == [second],
+              "\(result.failures.map(\.url.path))")
+        if let journal = result.journal {
+            _ = try FileOperations.replay(journal)
+            check("the item that was copied can still be undone", !exists(output) && exists(first))
+        } else { check("a batch with a vanished source folder supplies an undo journal", false) }
+    }
+
     @MainActor private static func conflictsAndJournal(in fixture: URL) async throws {
         let fm = FileManager.default
         let (source, destination) = try folders("conflicts", in: fixture)
@@ -487,6 +700,27 @@ enum TransferSmokeTests: SmokeSuite {
         gate.release()
         let atomicResult = await finished(atomic)
         check("atomic move publishes source without pretending to stream it", atomicResult.moved.count == 1 && atomic.task.snapshot.completedBytes == 0 && !exists(atomicFile) && (try? Data(contentsOf: atomicDestination.appendingPathComponent("atomic.bin"))) == bytes)
+    }
+
+    /// Moving one hard link changes the change time of the file they share.
+    @MainActor private static func hardLinks(in fixture: URL) async throws {
+        for streamed in [false, true] {
+            let (source, destination) = try folders("hard-links-\(streamed)", in: fixture)
+            let names = ["one.txt", "two.txt"]
+            let files = names.map { source.appendingPathComponent($0) }, outputs = names.map { destination.appendingPathComponent($0) }
+            try Data("shared bytes".utf8).write(to: files[0])
+            guard link(files[0].path, files[1].path) == 0 else { throw POSIXError(.EIO) }
+            var options = TransferOptions()
+            options.forceCrossVolumeMove = streamed
+            let result = await finished(start(files, to: destination, kind: .move, options: options))
+            let numbers = Set(outputs.compactMap { (try? FileManager.default.attributesOfItem(atPath: $0.path)[.systemFileNumber]) as? Int })
+            check("both hard links to one file move together (streamed=\(streamed))", result.moved.count == 2 && result.failures.isEmpty
+                  && outputs.allSatisfy { (try? String(contentsOf: $0)) == "shared bytes" } && !files.contains(where: exists))
+            check("a same-volume move keeps hard links linked (streamed=\(streamed))", streamed || numbers.count == 1)
+            guard let journal = result.journal else { check("a hard link move supplies an undo journal", false); return }
+            _ = try FileOperations.replay(journal)
+            check("Undo returns both hard links (streamed=\(streamed))", files.allSatisfy { (try? String(contentsOf: $0)) == "shared bytes" } && !outputs.contains(where: exists))
+        }
     }
 
     @MainActor private static func opaqueAtomicMoves(in fixture: URL) async throws {
@@ -681,6 +915,133 @@ enum TransferSmokeTests: SmokeSuite {
         check("refused move-merge Redo restores the target conflict and unrelated destination sibling", (try? String(contentsOf: existing)) == "original target child" && (try? String(contentsOf: target.appendingPathComponent("keep.txt"))) == "unrelated target child" && !exists(target.appendingPathComponent("added-after-undo.txt")))
     }
 
+    /// Rewrites a file in place, as an editor that keeps the file does.
+    private static func edit(_ url: URL, _ text: String) throws {
+        let writer = try FileHandle(forWritingTo: url)
+        try writer.truncate(atOffset: 0)
+        try writer.write(contentsOf: Data(text.utf8))
+        try writer.close()
+    }
+
+    /// How a replay was refused, or nil if it went through.
+    private static func refusal(_ journal: TransferJournal?) -> TransferReplayError? {
+        guard let journal else { return nil }
+        do { _ = try FileOperations.replay(journal); return nil } catch { return error as? TransferReplayError }
+    }
+
+    /// Undoing a copy moves it to private storage that is erased later, so it
+    /// must not take edits with it. Metadata alone is no reason to refuse.
+    @MainActor private static func editedCopies(in fixture: URL) async throws {
+        let (source, destination) = try folders("edited-copy", in: fixture)
+        let folder = source.appendingPathComponent("Folder"), file = source.appendingPathComponent("file.txt")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        try Data("inside".utf8).write(to: folder.appendingPathComponent("inside.txt"))
+        try Data("copied bytes".utf8).write(to: file)
+
+        for change in ["added", "rewritten"] {
+            let target = destination.appendingPathComponent(change)
+            try FileManager.default.createDirectory(at: target, withIntermediateDirectories: false)
+            let copiedFolder = target.appendingPathComponent("Folder"), copiedFile = target.appendingPathComponent("file.txt")
+            let added = copiedFolder.appendingPathComponent("added.txt")
+            // The edited item is copied first, so Undo reaches it last.
+            let result = await finished(start(change == "added" ? [folder, file] : [file, folder], to: target))
+            if change == "added" { try Data("new work".utf8).write(to: added) } else { try edit(copiedFile, "edited bytes") }
+            let refused = refusal(result.journal)
+            check("Undo refuses a copy with \(change) contents", refused != nil)
+            check("a refused Undo keeps \(change) contents in place and the rest of the batch with them",
+                  (try? String(contentsOf: copiedFile)) == (change == "added" ? "copied bytes" : "edited bytes")
+                      && (try? String(contentsOf: copiedFolder.appendingPathComponent("inside.txt"))) == "inside"
+                      && (change == "rewritten" || (try? String(contentsOf: added)) == "new work"))
+            check("a refused Undo of a plain copy names no recovery folder",
+                  refused?.recoveryDirectories.isEmpty == true && refused?.localizedDescription.contains("retained") == false,
+                  refused?.localizedDescription ?? "")
+        }
+
+        let target = destination.appendingPathComponent("metadata")
+        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: false)
+        let copiedFolder = target.appendingPathComponent("Folder"), copiedFile = target.appendingPathComponent("file.txt")
+        let result = await finished(start([folder, file], to: target))
+        let renamed = try FileOperations.rename(copiedFile, to: "renamed.txt")
+        _ = try FileOperations.rename(renamed, to: "file.txt")
+        try setAttribute("com.tursora.smoke.opened", data: Data("now".utf8), at: copiedFile)
+        try Data("view".utf8).write(to: copiedFolder.appendingPathComponent(".DS_Store"))
+        guard let journal = result.journal else { check("edited copy fixture has an undo journal", false); return }
+        let redo = try? FileOperations.replay(journal)
+        check("Undo removes a copy that was only renamed, tagged or viewed", redo != nil && !exists(copiedFile) && !exists(copiedFolder))
+        let undo = redo.flatMap { try? FileOperations.replay($0) }
+        check("Redo restores that copy", undo != nil && (try? String(contentsOf: copiedFile)) == "copied bytes" && exists(copiedFolder.appendingPathComponent("inside.txt")))
+        try edit(copiedFile, "edited after Redo")
+        check("Undo refuses a copy edited after Redo", refusal(undo) != nil && (try? String(contentsOf: copiedFile)) == "edited after Redo")
+    }
+
+    /// Undo of a Replace puts the original back and Redo takes it away again,
+    /// into private storage that is erased later: not with edits made since.
+    @MainActor private static func editedOriginals(in fixture: URL) async throws {
+        let fm = FileManager.default
+        func text(_ url: URL) -> String? { try? String(contentsOf: url) }
+        for (label, kind, crosses) in [("copy", .copy, false), ("move", .move, false), ("cross-volume move", .move, true)] as [(String, FileOperations.Kind, Bool)] {
+            for change in ["file rewritten", "folder rewritten", "folder added to", "folder removed from", "unreadable folder added to"] {
+                let (source, destination) = try folders("edited-original-\(label)-\(change)", in: fixture)
+                let isFile = change.hasPrefix("file"), isClosed = change.hasPrefix("unreadable")
+                let incoming = source.appendingPathComponent("Item"), item = destination.appendingPathComponent("Item")
+                let incomingFile = isFile ? incoming : incoming.appendingPathComponent("incoming.txt")
+                let arrivedFile = isFile ? item : item.appendingPathComponent("incoming.txt")
+                let originalFile = isFile ? item : item.appendingPathComponent("original.txt")
+                let closed = item.appendingPathComponent("closed"), added = (isClosed ? closed : item).appendingPathComponent("added.txt")
+                if !isFile {
+                    try fm.createDirectory(at: incoming, withIntermediateDirectories: false)
+                    try fm.createDirectory(at: isClosed ? closed : item, withIntermediateDirectories: true)
+                }
+                try Data("incoming".utf8).write(to: incomingFile)
+                try Data("original".utf8).write(to: originalFile)
+                if isClosed { chmod(closed.path, 0) }
+                var options = TransferOptions()
+                options.forceCrossVolumeMove = crosses
+                let result = await finished(start([incoming], to: destination, kind: kind, options: options, conflict: { _ in .init(resolution: .replace) }))
+
+                var journal = result.journal, rounds = 0
+                for round in 1...3 {
+                    guard text(arrivedFile) == "incoming", let redo = journal.flatMap({ try? FileOperations.replay($0) }), text(originalFile) == "original" else { break }
+                    if round == 2 {
+                        // What looking at the original, renaming it and back, or tagging it leaves behind.
+                        let renamed = try FileOperations.rename(item, to: "Renamed")
+                        _ = try FileOperations.rename(renamed, to: "Item")
+                        try setAttribute("com.tursora.smoke.opened", data: Data("now".utf8), at: originalFile)
+                        if !isFile { try Data("view".utf8).write(to: item.appendingPathComponent(".DS_Store")) }
+                    }
+                    journal = try? FileOperations.replay(redo)
+                    if journal == nil { break }
+                    rounds = round
+                }
+                check("\(label): Undo and Redo of a Replace repeat while nobody edits the original (\(change))", rounds == 3 && text(arrivedFile) == "incoming", "rounds=\(rounds)")
+
+                let redo = journal.flatMap { try? FileOperations.replay($0) }
+                switch change {
+                case "folder added to": try Data("new work".utf8).write(to: added)
+                case "folder removed from": try fm.removeItem(at: originalFile)
+                case "unreadable folder added to":
+                    chmod(closed.path, 0o700)
+                    try Data("new work".utf8).write(to: added)
+                    chmod(closed.path, 0)
+                default: try edit(originalFile, "new work")
+                }
+                let refused = refusal(redo)
+                if isClosed { chmod(closed.path, 0o700) }
+                let kept: Bool
+                switch change {
+                case "folder added to", "unreadable folder added to": kept = text(added) == "new work" && text(originalFile) == "original"
+                case "folder removed from": kept = exists(item) && !exists(originalFile)
+                default: kept = text(originalFile) == "new work"
+                }
+                check("\(label): Redo refuses to take away an original edited since Undo (\(change))", redo != nil && refused != nil && kept,
+                      "undone=\(redo != nil) refused=\(refused != nil) kept=\(kept)")
+                check("\(label): that refusal leaves the incoming item where Undo put it (\(change))",
+                      text(incomingFile) == "incoming" && (isFile || !exists(arrivedFile)))
+                refused?.recoveryDirectories.forEach { try? fm.removeItem(at: $0) }
+            }
+        }
+    }
+
     @MainActor private static func browserPaths(in fixture: URL, provider: FileProvider) async throws {
         print("== transfer task controls through real browser entry points ==")
         let fm = FileManager.default
@@ -849,6 +1210,53 @@ enum TransferSmokeTests: SmokeSuite {
         check("failed controller Undo preserves both external and displaced replacement files", (try? String(contentsOf: output)) == "unrelated external file" && (try? String(contentsOf: displaced)) == "incoming replacement" && (try? String(contentsOf: file)) == "incoming replacement")
     }
 
+    @MainActor private static func browserUndoKeepsAnEditedCopy(in fixture: URL, provider: FileProvider) async throws {
+        let (source, destination) = try folders("browser-edited-copy", in: fixture)
+        let file = source.appendingPathComponent("draft.txt"), output = destination.appendingPathComponent("draft.txt")
+        try Data("first draft".utf8).write(to: file)
+        let wc = MainWindowController(provider: provider, places: PlacesModel(), initialURL: destination)
+        defer { wc.window?.undoManager?.removeAllActions(); wc.close() }
+        await listed(wc.browser, at: destination)
+        var reported: Error?
+        wc.browser.transferReplayErrorReporter = { reported = $0 }
+        wc.browser.dropFiles([file], to: destination, op: .copy)
+        guard let undo = wc.window?.undoManager else { check("edited copy fixture has a window undo manager", false); return }
+        await waitUntil("the dropped copy registers its undo") { undo.canUndo && exists(output) }
+        try Data("second draft, written into the copy".utf8).write(to: output)
+        undo.undo()
+        check("window Undo keeps a copy that was edited and reports why",
+              (try? String(contentsOf: output)) == "second draft, written into the copy" && reported is TransferReplayError)
+        TransferTasksWindowController.shared.clearFinished(nil)
+    }
+
+    @MainActor private static func browserRedoKeepsAnEditedOriginal(in fixture: URL, provider: FileProvider) async throws {
+        let (source, destination) = try folders("browser-edited-original", in: fixture)
+        let file = source.appendingPathComponent("draft.txt"), output = destination.appendingPathComponent("draft.txt")
+        try Data("incoming draft".utf8).write(to: file)
+        try Data("original draft".utf8).write(to: output)
+        let wc = MainWindowController(provider: provider, places: PlacesModel(), initialURL: destination)
+        defer { wc.window?.undoManager?.removeAllActions(); wc.close() }
+        await listed(wc.browser, at: destination)
+        var reported: TransferReplayError?
+        wc.browser.transferReplayErrorReporter = { reported = $0 as? TransferReplayError }
+        wc.browser.dropFiles([file], to: destination, op: .copy)
+        guard let task = wc.browser.lastTransferTask, let row = TransferTasksWindowController.shared.row(for: task.id),
+              let undo = wc.window?.undoManager else { check("edited original fixture starts a real controller transfer", false); return }
+        await waitUntil("the Replace conflict is available") { row.hasPendingConflict }
+        row.conflictButtons[.replace]?.performClick(nil)
+        await waitUntil("the replacement registers its undo") { task.snapshot.isTerminal && undo.canUndo }
+        undo.undo()
+        undo.redo()
+        check("window Redo replaces an untouched original again", (try? String(contentsOf: output)) == "incoming draft" && reported == nil)
+        undo.undo()
+        try edit(output, "original draft, continued")
+        undo.redo()
+        check("window Redo keeps an original edited since Undo and reports why",
+              (try? String(contentsOf: output)) == "original draft, continued" && reported != nil)
+        TransferTasksWindowController.shared.clearFinished(nil)
+        reported?.recoveryDirectories.forEach { try? FileManager.default.removeItem(at: $0) }
+    }
+
     @MainActor private static func conflictControls(in fixture: URL, provider: FileProvider) async throws {
         let (source, destination) = try folders("browser-conflict", in: fixture)
         let one = source.appendingPathComponent("one.txt"), two = source.appendingPathComponent("two.txt")
@@ -913,6 +1321,29 @@ enum TransferSmokeTests: SmokeSuite {
         return (source, destination)
     }
 
+    /// Restoring a download's quarantine record needs write permission on the
+    /// copy, which a read-only item's copied mode has already taken away.
+    @MainActor private static func readOnlyQuarantine(in fixture: URL) async throws {
+        let fm = FileManager.default
+        let (source, destination) = try folders("read-only-quarantine", in: fixture)
+        defer { ArchiveSmokeTests.unlock(source); ArchiveSmokeTests.unlock(destination) }
+        let quarantine = Data("0083;65000000;TursoraTransferSmokeTest;".utf8)
+        let folder = source.appendingPathComponent("folder"), locked = folder.appendingPathComponent("locked", isDirectory: true)
+        try fm.createDirectory(at: locked, withIntermediateDirectories: true)
+        let file = source.appendingPathComponent("file.txt"), nested = locked.appendingPathComponent("nested.txt")
+        for url in [file, nested] { try Data("read only".utf8).write(to: url) }
+        for (url, mode) in [(file, 0o444), (nested, 0o444), (locked, 0o555)] {
+            try setAttribute("com.apple.quarantine", data: quarantine, at: url)
+            try fm.setAttributes([.posixPermissions: mode], ofItemAtPath: url.path)
+        }
+        let result = await finished(start([file, folder], to: destination))
+        let copies = ["file.txt", "folder/locked/nested.txt", "folder/locked"].map { destination.appendingPathComponent($0) }
+        check("a quarantined read-only file or folder is copied, with its mode and quarantine",
+              result.failures.isEmpty && result.created.count == 2 && copies.map(ArchiveSmokeTests.mode) == [0o444, 0o444, 0o555]
+              && copies.allSatisfy { attribute("com.apple.quarantine", at: $0) == quarantine },
+              "\(copies.map(ArchiveSmokeTests.mode)) \(result.failures.map { $0.error.localizedDescription })")
+    }
+
     private static func payload() -> Data {
         let block = (0..<4096).map { UInt8(($0 &* 37 &+ $0 / 11) % 251) }
         var data = Data(capacity: 2 * 1024 * 1024)
@@ -951,7 +1382,7 @@ enum TransferSmokeTests: SmokeSuite {
     }
 
     private static func accessControlList(at url: URL) -> String? {
-        guard let acl = acl_get_file(url.path, ACL_TYPE_EXTENDED) else { return nil }
+        guard let acl = acl_get_link_np(url.path, ACL_TYPE_EXTENDED) else { return nil }
         defer { acl_free(UnsafeMutableRawPointer(acl)) }
         guard let text = acl_to_text(acl, nil) else { return nil }
         defer { acl_free(text) }

@@ -44,6 +44,7 @@ final class SearchPanelController: NSViewController, NSTextFieldDelegate, NSMenu
     private let optionRows = NSStackView()
     private var pendingSearch: DispatchWorkItem?
     private var pendingSearchGeneration = 0
+    private var isSubmittingDraft = false
     private var savedIDs: [UUID] = []
     private var storeObserver: NSObjectProtocol?
     private static let indexedTextExplanation = "Searches text indexed by macOS; only supported files. Unindexed or excluded files may be missing."
@@ -279,7 +280,10 @@ final class SearchPanelController: NSViewController, NSTextFieldDelegate, NSMenu
         contentSourcePopup.selectItem(at: ContentSource.allCases.firstIndex(of: request.contentSource) ?? 0)
         syncContentSourceAvailability()
         let hasDates = request.modifiedAfter != nil || request.modifiedBefore != nil
-        let dateChoice = !hasDates ? DateChoice.any : keepsDateChoice ? existingDateChoice : .custom
+        // The panel's own draft comes back with the choice still on screen:
+        // Custom Dates… has no bounds yet when it starts its first search.
+        let dateChoice = isSubmittingDraft ? existingDateChoice
+            : !hasDates ? .any : keepsDateChoice ? existingDateChoice : .custom
         datePopup.selectItem(at: dateChoice.rawValue)
         afterCheckbox.state = request.modifiedAfter == nil ? .off : .on
         beforeCheckbox.state = request.modifiedBefore == nil ? .off : .on
@@ -395,6 +399,8 @@ final class SearchPanelController: NSViewController, NSTextFieldDelegate, NSMenu
         let request = currentRequest
         guard !clearIfEmpty(request) else { return }
         guard validDates(request) else { return }
+        isSubmittingDraft = true
+        defer { isSubmittingDraft = false }
         onSearch?(request)
     }
 

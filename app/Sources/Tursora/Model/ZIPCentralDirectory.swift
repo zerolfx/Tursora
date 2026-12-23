@@ -50,8 +50,9 @@ enum ZIPCentralDirectory {
         defer { try? handle.close() }
         guard let size = try? handle.seekToEnd(), size >= 22 else { return [:] }
         guard let location = centralDirectoryLocation(handle: handle, fileSize: size) else { return [:] }
-        guard location.size <= UInt64(maximumDirectoryBytes),
-              location.offset + location.size <= size else { return [:] }
+        // Both come from the file: compared without adding, which can overflow.
+        guard location.size <= UInt64(maximumDirectoryBytes), location.size <= size,
+              location.offset <= size - location.size else { return [:] }
         try? handle.seek(toOffset: location.offset)
         guard let directory = try? handle.read(upToCount: Int(location.size)),
               directory.count == Int(location.size) else { return [:] }
@@ -118,7 +119,9 @@ enum ZIPCentralDirectory {
                 let size = u32(tail, index + 12)
                 let offset = u32(tail, index + 16)
                 if entries == 0xFFFF || size == 0xFFFFFFFF || offset == 0xFFFFFFFF {
-                    return zip64Location(handle: handle, endRecordAt: tailStart + UInt64(index))
+                    if let location = zip64Location(handle: handle, endRecordAt: tailStart + UInt64(index)) { return location }
+                    // A count of 65,535 is also just that many entries.
+                    if size == 0xFFFFFFFF || offset == 0xFFFFFFFF { return nil }
                 }
                 return Location(offset: UInt64(offset), size: UInt64(size))
             }

@@ -42,14 +42,31 @@ enum TerminalActivity {
     final class Session {
         let shell: Identity
         let shellNames: Set<String>
+        private let shellNameIsUnknown: Bool
 
         init?(process: LocalProcess, expectedShell: String? = nil) {
             guard process.shellPid > 1, let record = readProcess(process.shellPid),
                   record.parentPID == getpid() else { return nil }
             shell = record.identity
-            var names = TerminalActivity.standardShellNames
-            if let expectedShell { names.insert(URL(fileURLWithPath: expectedShell).lastPathComponent) }
-            shellNames = names
+            let configured = expectedShell.map(Self.idleShellNames(for:))
+            shellNames = TerminalActivity.standardShellNames.union(configured?.names ?? [])
+            shellNameIsUnknown = configured?.isScript == true
+        }
+
+        /// The names the kernel may give a configured shell that is idle: the
+        /// path's own or, for a symlink, its target's, both possibly cut to the
+        /// 31 bytes `pbi_name` holds. A script runs under the name of an
+        /// interpreter that its `#!` line does not settle.
+        static func idleShellNames(for path: String) -> (names: Set<String>, isScript: Bool) {
+            let url = URL(fileURLWithPath: path)
+            var names: Set<String> = []
+            for name in [url.lastPathComponent, url.resolvingSymlinksInPath().lastPathComponent] {
+                names.insert(name)
+                names.insert(String(decoding: name.utf8.prefix(31), as: UTF8.self))
+            }
+            let file = FileHandle(forReadingAtPath: path)
+            defer { try? file?.close() }
+            return (names, (try? file?.read(upToCount: 2)) == Data("#!".utf8))
         }
 
         func snapshot() -> TerminalActivitySnapshot {
@@ -62,7 +79,7 @@ enum TerminalActivity {
             }
             let missingShell = Self.missingShellInformation(shell: shell, table: table, shellIsAlive: TerminalActivity.isAlive(shell.pid))
             let uncertainSession = members.contains { $0.sessionID < 0 && !$0.isZombie }
-            return Self.classify(shell: shell, members: members, shellNames: shellNames,
+            return Self.classify(shell: shell, members: members, shellNames: shellNames, shellNameIsUnknown: shellNameIsUnknown,
                                  informationUnavailable: !table.isComplete || shellReused || unavailableOwned || missingShell || uncertainSession)
         }
 
@@ -84,12 +101,14 @@ enum TerminalActivity {
         }
 
         static func classify(shell: Identity, members: [ProcessRecord], shellNames: Set<String>,
-                             informationUnavailable: Bool) -> TerminalActivitySnapshot {
+                             shellNameIsUnknown: Bool = false, informationUnavailable: Bool) -> TerminalActivitySnapshot {
             let jobs = members.filter { record in
                 guard !record.isZombie else { return false }
                 // An exec'ed command keeps the shell PID and foreground group.
-                // Its executable name distinguishes it from an idle shell.
-                return record.identity != shell || record.isStopped || !shellNames.contains(record.name)
+                // Its executable name distinguishes it from an idle shell,
+                // unless the shell is a script and has no name of its own.
+                return record.identity != shell || record.isStopped
+                    || !(shellNameIsUnknown || shellNames.contains(record.name))
             }.sorted { $0.pid < $1.pid }.map {
                 TerminalActivitySnapshot.Task(pid: $0.pid, name: $0.name, isStopped: $0.isStopped)
             }

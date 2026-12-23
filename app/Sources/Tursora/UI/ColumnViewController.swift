@@ -16,11 +16,13 @@ import AppKit
 /// The browser is fed from `DirectoryModel`'s node tree, so filtering and
 /// sorting are the model's, and the root column is the same listing the list
 /// and icon views show.
-/// The one thing a plain `NSBrowser` cannot do for us: the zoom gestures every
-/// file view supports arrive at the browser, not at its view controller.
+/// What a plain `NSBrowser` cannot do for us: the zoom gestures and the
+/// middle-click every file view supports arrive at the browser, not at its
+/// view controller.
 final class ColumnBrowser: NSBrowser {
     var onCommandScroll: ((CGFloat) -> Void)?
     var onMagnify: ((CGFloat) -> Void)?
+    var onMiddleClick: ((_ row: Int, _ column: Int) -> Void)?
     /// Escape aborted an inline rename; the controller clears its flag.
     var onRenameAborted: (() -> Void)?
     override func scrollWheel(with event: NSEvent) {
@@ -28,6 +30,14 @@ final class ColumnBrowser: NSBrowser {
         else { super.scrollWheel(with: event) }
     }
     override func magnify(with event: NSEvent) { onMagnify?(event.magnification) }
+
+    override func otherMouseDown(with event: NSEvent) {
+        guard event.buttonNumber == 2 else { return super.otherMouseDown(with: event) }
+        var row = -1, column = -1
+        if getRow(&row, column: &column, for: convert(event.locationInWindow, from: nil)), row >= 0 {
+            onMiddleClick?(row, column)
+        }
+    }
 
     /// Escape while renaming cancels the edit. The field editor forwards
     /// `cancelOperation:` up its responder chain, which passes through here
@@ -71,6 +81,11 @@ final class ColumnViewController: NSViewController, FileViewing, NSBrowserDelega
     /// state of its own, and `window.firstResponder is NSTextView` is true for
     /// the breadcrumb, filter, search and tab-rename fields as well.
     private var renamingURL: URL?
+    /// The field editor reports the end of that edit: an edit that leaves the
+    /// name as it was reaches no `browser(_:setObjectValue:forItem:)`.
+    private var editingEndObserver: NSObjectProtocol? {
+        didSet { if let oldValue { NotificationCenter.default.removeObserver(oldValue) } }
+    }
 
     var viewController: NSViewController { self }
     var focusView: NSView { browser }
@@ -125,7 +140,7 @@ final class ColumnViewController: NSViewController, FileViewing, NSBrowserDelega
         set { browser.menu = newValue }
     }
     var cutURLs: Set<URL> = [] {
-        didSet { if cutURLs != oldValue { reloadData() } }
+        didSet { if model.lists(anyOf: cutURLs.symmetricDifference(oldValue)) { reloadData() } }
     }
 
     private(set) var iconSize: CGFloat = 22
@@ -174,13 +189,21 @@ final class ColumnViewController: NSViewController, FileViewing, NSBrowserDelega
             guard let self, let step = self.zoomGesture.step(magnification: amount) else { return }
             self.onZoomGesture?(step)
         }
+        browser.onMiddleClick = { [weak self] row, column in
+            guard let self, let node = self.browser.item(atRow: row, inColumn: column) as? FileNode else { return }
+            self.onOpenInNewTab?(node.item)
+        }
         // The docked pane's close button has no meaning inside a column, and
         // NSBrowser sizes a preview column through the autoresizing mask.
         preview.showsCloseButton = false
         preview.sizesItselfByAutoresizing = true
     }
 
-    deinit { preview.shutdown(); if let scrollMonitor { NSEvent.removeMonitor(scrollMonitor) } }
+    deinit {
+        preview.shutdown()
+        if let scrollMonitor { NSEvent.removeMonitor(scrollMonitor) }
+        if let editingEndObserver { NotificationCenter.default.removeObserver(editingEndObserver) }
+    }
 
     /// ⌘-scroll zooms in every file view. A column that overflows consumes
     /// the wheel in its own scroll view before the browser sees it, so the
@@ -380,7 +403,7 @@ final class ColumnViewController: NSViewController, FileViewing, NSBrowserDelega
     func select(urls: [URL]) {
         if rootJustMoved {
             rootJustMoved = false
-            guard urls.contains(where: { $0.deletingLastPathComponent().standardizedFileURL == model.url?.standardizedFileURL })
+            guard urls.contains(where: { $0.deletingLastPathComponent().itemPath == model.url?.itemPath })
             else { return }
         }
         var paths = urls.compactMap { indexPath(for: $0) }
@@ -455,7 +478,7 @@ final class ColumnViewController: NSViewController, FileViewing, NSBrowserDelega
     /// Re-open a captured edit, deferred by the caller to the next run-loop pass.
     func restoreRename(_ state: InlineRenameState) {
         guard !isReadOnly, allowsRenaming,
-              let item = model.items.first(where: { $0.url.standardizedFileURL == state.url }) else { return }
+              let item = model.node(for: state.url)?.item else { return }
         beginRename(item: item)
         guard isRenaming, let editor = view.window?.firstResponder as? NSTextView else { return }
         editor.string = state.text
@@ -466,6 +489,7 @@ final class ColumnViewController: NSViewController, FileViewing, NSBrowserDelega
     func endRename(commit: Bool) {
         guard renamingURL != nil else { return }
         renamingURL = nil
+        editingEndObserver = nil
         guard let editor = view.window?.fieldEditor(false, for: nil),
               let owner = editor.delegate as? NSControl else { return }
         if commit { owner.window?.endEditing(for: owner) } else { _ = owner.abortEditing() }
@@ -485,6 +509,12 @@ final class ColumnViewController: NSViewController, FileViewing, NSBrowserDelega
         browser.editItem(at: path, with: nil, select: true)
         if let editor = view.window?.firstResponder as? NSTextView {
             renamingURL = item.url.standardizedFileURL
+            editingEndObserver = NotificationCenter.default.addObserver(
+                forName: NSText.didEndEditingNotification, object: editor, queue: nil
+            ) { [weak self] _ in
+                self?.renamingURL = nil
+                self?.editingEndObserver = nil
+            }
             if editor.string != item.name { editor.string = item.name }
             // Finder, and both other views, preselect the base name so typing
             // replaces it and keeps the extension. Selecting the whole string
@@ -579,7 +609,7 @@ final class ColumnViewController: NSViewController, FileViewing, NSBrowserDelega
     /// The path to `url` through the loaded tree, or nil when it is not
     /// under the column root.
     private func indexPath(for url: URL) -> IndexPath? {
-        let target = url.standardizedFileURL
+        let target = url.itemPath
         var path = IndexPath()
         // Walk what the browser shows, not the live model: an open column's
         // rows are its snapshot, and an index must match those rows. A folder
@@ -587,12 +617,12 @@ final class ColumnViewController: NSViewController, FileViewing, NSBrowserDelega
         // down, so a file created in it since is found.
         var level = children(of: root)
         while true {
-            if let index = level.firstIndex(where: { $0.url.standardizedFileURL == target }) {
+            if let index = level.firstIndex(where: { $0.url.itemPath == target }) {
                 path.append(index)
                 return path
             }
             guard let ancestor = level.enumerated().first(where: {
-                target.path.hasPrefix($0.element.url.standardizedFileURL.path + "/") && $0.element.item.isNavigable
+                target.hasPrefix($0.element.url.itemPath + "/") && $0.element.item.isNavigable
             }) else { return nil }
             path.append(ancestor.offset)
             level = children(of: ancestor.element)
@@ -807,11 +837,13 @@ final class ColumnViewController: NSViewController, FileViewing, NSBrowserDelega
     }
 
     @objc private func browserDoubleClicked(_ sender: Any?) {
+        // Also sent for the space below a column's rows, where the selection
+        // is still whatever it was.
+        guard browser.clickedRow >= 0, browser.clickedColumn >= 0 else { return }
         if NSApp.currentEvent?.modifierFlags.contains(.command) == true {
             // ⌘ toggles the row's selection on the first click; the target is
             // the row under the cursor, as in the list view.
-            guard browser.clickedRow >= 0, browser.clickedColumn >= 0,
-                  let node = browser.item(atRow: browser.clickedRow, inColumn: browser.clickedColumn) as? FileNode
+            guard let node = browser.item(atRow: browser.clickedRow, inColumn: browser.clickedColumn) as? FileNode
             else { return }
             if node.item.isNavigable { onOpenInNewTab?(node.item) } else { onOpen?(node.item) }
             return

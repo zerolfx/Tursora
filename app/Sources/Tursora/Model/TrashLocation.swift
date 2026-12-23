@@ -85,6 +85,15 @@ enum TrashLocation {
         return trimmed(url.resolvingSymlinksInPath().standardizedFileURL.path)
     }
 
+    /// `canonicalPath` for an item rather than a location: only its folder is
+    /// resolved. A symbolic link is itself what was trashed, so following it
+    /// would name its target instead.
+    static func itemPath(_ url: URL) -> String {
+        let path = url.standardizedFileURL.path as NSString
+        let parent = canonicalPath(URL(fileURLWithPath: path.deletingLastPathComponent, isDirectory: true))
+        return (parent as NSString).appendingPathComponent(path.lastPathComponent)
+    }
+
     private static func realPath(_ path: String) -> String? {
         guard let resolved = realpath(path, nil) else { return nil }
         defer { free(resolved) }

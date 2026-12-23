@@ -116,9 +116,9 @@ final class TrashOrigins {
         guard !pairs.isEmpty else { return }
         mutate { entries in
             for pair in pairs {
-                let key = TrashLocation.canonicalPath(pair.trashed)
+                let key = TrashLocation.itemPath(pair.trashed)
                 entries[key] = Entry(trashedPath: key,
-                                     originalPath: TrashLocation.canonicalPath(pair.original),
+                                     originalPath: TrashLocation.itemPath(pair.original),
                                      date: date)
             }
             if entries.count > Self.entryLimit {
@@ -130,7 +130,7 @@ final class TrashOrigins {
 
     /// Where a trashed item came from, or nil when Tursora never trashed it.
     func origin(ofTrashed url: URL) -> URL? {
-        let key = TrashLocation.canonicalPath(url)
+        let key = TrashLocation.itemPath(url)
         guard let entry = queue.sync(execute: { storedEntries[key] }) else { return nil }
         return URL(fileURLWithPath: entry.originalPath)
     }
@@ -138,20 +138,12 @@ final class TrashOrigins {
     /// Drops the entries for items that were restored or erased.
     func forget(_ urls: [URL]) {
         guard !urls.isEmpty else { return }
-        let keys = urls.map(TrashLocation.canonicalPath)
+        let keys = urls.map(TrashLocation.itemPath)
         mutate { entries in for key in keys { entries.removeValue(forKey: key) } }
     }
 
-    /// Drops every entry below `root` (Empty Trash).
-    func forgetAll(under root: URL) {
-        let prefix = TrashLocation.canonicalPath(root) + "/"
-        mutate { entries in
-            entries = entries.filter { !$0.key.hasPrefix(prefix) && $0.key != String(prefix.dropLast()) }
-        }
-    }
-
-    /// Drops entries below `root` whose trashed item is gone — emptied from
-    /// Finder, restored by a drag, or erased by another tool. Returns how many
+    /// Drops entries below `root` whose trashed item is gone — emptied here or
+    /// from Finder, restored by a drag, or erased by another tool. Returns how many
     /// entries went, so a caller can skip the notification when nothing moved.
     @discardableResult
     func pruneMissing(under root: URL, exists: (URL) -> Bool = { FileOperations.itemExists($0) }) -> Int {

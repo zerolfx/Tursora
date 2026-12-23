@@ -440,8 +440,7 @@ struct ArchiveTree {
     private static func isIrregular(_ node: Node) -> Bool {
         let raw = node.rawName
         if raw.hasPrefix("/") { return true }
-        let characters = Array(raw)
-        if characters.count >= 2 && characters[1] == ":" && characters[0].isLetter { return true }
+        if hasDrivePrefix(raw) { return true }
         return normalize(raw)?.components.joined(separator: "/") != node.path
     }
 
@@ -599,12 +598,7 @@ struct ArchiveTree {
     static func normalize(_ raw: String) -> NormalizedName? {
         var text = raw
         // `C:/win.txt` extracts to `win.txt`: the whole drive prefix goes.
-        if text.count >= 2 {
-            let characters = Array(text)
-            if characters[1] == ":", characters[0].isLetter {
-                text = String(characters.dropFirst(2))
-            }
-        }
+        if hasDrivePrefix(text) { text = String(text.dropFirst(2)) }
         var escapes = false
         var components: [String] = []
         for piece in text.split(separator: "/", omittingEmptySubsequences: true) {
@@ -615,6 +609,13 @@ struct ArchiveTree {
         }
         guard !components.isEmpty else { return nil }
         return NormalizedName(components: components, escapesRoot: escapes)
+    }
+
+    /// Only an ASCII letter makes a drive prefix, as in libarchive: `上:下册.txt`
+    /// extracts under its whole name (measured).
+    static func hasDrivePrefix(_ raw: String) -> Bool {
+        let start = Array(raw.prefix(2))
+        return start.count == 2 && start[1] == ":" && start[0].isASCII && start[0].isLetter
     }
 
     /// A name the listing itself had to escape cannot be addressed back to
@@ -638,12 +639,14 @@ struct ArchiveTree {
     }
 
     /// Escaping is mandatory: unescaped `star*.txt` takes three files, escaped
-    /// takes one (measured). Over-escaping is harmless.
+    /// takes one (measured). A `^` anchors a pattern's start and a `$` its
+    /// end, so those name another entry or none. Over-escaping is harmless.
     static func escapeMember(_ raw: String) -> String {
         var escaped = ""
         for character in raw {
             if character == "\\" || character == "*" || character == "?"
-                || character == "[" || character == "]" { escaped.append("\\") }
+                || character == "[" || character == "]"
+                || character == "^" || character == "$" { escaped.append("\\") }
             escaped.append(character)
         }
         return escaped

@@ -171,7 +171,10 @@ final class PreviewPanelController: NSViewController {
     /// no-op so that holding an arrow key does not re-read the file each time;
     /// `force` is for a file that changed underneath us.
     func show(_ url: URL?, force: Bool = false) {
-        guard force || url != shownURL || state == .preparing || state == .tooLarge || state == .unavailable else { return }
+        // Hiding the pane clears `shownURL` and leaves the document, so nil can
+        // match it while an earlier file is still on show.
+        guard force || url != shownURL || state == .preparing || state == .tooLarge || state == .unavailable
+            || (url == nil && state != .empty) else { return }
         shownURL = url
         showAnywayButton.isHidden = true
         guard let url else {

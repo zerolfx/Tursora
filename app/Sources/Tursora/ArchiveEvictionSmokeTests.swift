@@ -140,6 +140,20 @@ enum ArchiveEvictionSmokeTests: SmokeSuite {
         store.removeAll()
         check("quitting removes the hand-off copies", handoffDirectory.map { !fm.fileExists(atPath: $0.path) } == true)
 
+        // A package can hold a folder its archive stores read-only.
+        let package = root.appendingPathComponent("Locked.app/c", isDirectory: true)
+        try fm.createDirectory(at: package, withIntermediateDirectories: true)
+        try Data("y".utf8).write(to: package.appendingPathComponent("y"))
+        try fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: package.path)
+        let lockedStore = ArchiveHandoffStore(root: root)
+        let lockedCopy = lockedStore.handOff(package.deletingLastPathComponent(), logical: handed.appendingPathComponent("Locked.app"))
+        let lockedDirectory = lockedStore.directoryForTesting
+        lockedStore.removeAll()
+        let lockedLeft = lockedDirectory.map { fm.fileExists(atPath: $0.path) }
+        ArchiveSmokeTests.unlock(root)
+        check("quitting removes a handed-off package that holds a read-only folder", lockedCopy != nil && lockedLeft == false,
+              "copy=\(lockedCopy?.path ?? "none") left=\(String(describing: lockedLeft))")
+
         // The real timer, including a session nobody ever showed.
         let timed = ArchiveWorkspace()
         timed.evictionSchedule = .after(0.2)

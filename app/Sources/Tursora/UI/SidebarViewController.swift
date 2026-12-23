@@ -332,11 +332,7 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
         guard !urls.isEmpty else { return [] }
 
         if let node = item as? PlaceNode, index == NSOutlineViewDropOnItemIndex, !node.place.opensAsFile {
-            // Dropping files onto a place: move on the same volume, copy otherwise; ⌥ forces copy.
-            if urls.contains(where: { $0.standardizedFileURL == node.place.url.standardizedFileURL }) { return [] }
-            let wantsCopy = info.draggingSourceOperationMask == .copy
-                || !FileOperations.sameVolume(urls[0], node.place.url)
-            return wantsCopy ? .copy : .move
+            return DragAndDrop.validationOperation(for: urls, into: node.place.url, sourceMask: info.draggingSourceOperationMask)
         }
         // Dropping folders, files or apps between favourites adds them at that
         // position; a file favourite is not a drop destination itself, so a
@@ -397,13 +393,14 @@ final class SidebarViewController: NSViewController, NSOutlineViewDataSource, NS
         let urls = info.fileURLs
         guard !urls.isEmpty else { return false }
         if let node = item as? PlaceNode, index == NSOutlineViewDropOnItemIndex, !node.place.opensAsFile {
-            let op: NSDragOperation = (info.draggingSourceOperationMask == .copy
-                || !FileOperations.sameVolume(urls[0], node.place.url)) ? .copy : .move
-            onDropFiles?(urls, node.place.url, op)
+            let operation = FileOperations.dropOperation(for: urls, into: node.place.url, sourceMask: info.draggingSourceOperationMask)
+            guard !operation.isEmpty else { return false }
+            onDropFiles?(urls, node.place.url, operation)
             return true
         }
         var at = index == NSOutlineViewDropOnItemIndex ? nil : Optional(index)
-        for url in urls {
+        // One that is already a favourite stays where it is and takes no position.
+        for url in urls where !places.isFavourite(url) {
             places.addFavourite(url, at: at)
             if at != nil { at! += 1 }
         }

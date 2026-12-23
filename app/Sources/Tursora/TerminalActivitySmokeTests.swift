@@ -13,9 +13,11 @@ enum TerminalActivitySmokeTests: SmokeSuite {
             do {
                 let root = try SmokeFixtures.temporaryDirectory("terminal-activity")
                 defer { try? FileManager.default.removeItem(at: root) }
+                try shellNameChecks(root)
                 await restartCancellationChecks(root)
                 try await jobChecks(root)
                 await execChecks(root)
+                try await scriptShellChecks(root)
                 await orphanChecks(root)
                 completion()
             } catch { check("controlled PTY fixtures complete", false, error.localizedDescription) }
@@ -76,6 +78,37 @@ enum TerminalActivitySmokeTests: SmokeSuite {
         } else { check("own process metadata is available", false) }
     }
 
+    /// A configured shell may run under another name than its path suggests.
+    private static func shellNameChecks(_ root: URL) throws {
+        let binary = root.appendingPathComponent("oils-for-unix"), link = root.appendingPathComponent("osh")
+        let long = root.appendingPathComponent("a-very-long-shell-executable-name-over-31-bytes")
+        let script = root.appendingPathComponent("script-shell")
+        for url in [binary, long] { try Data([0xcf, 0xfa, 0xed, 0xfe]).write(to: url) }
+        try Data("#!/usr/bin/env python3\n".utf8).write(to: script)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: binary)
+        let linked = TerminalActivity.Session.idleShellNames(for: link.path)
+        check("a symlinked shell is idle under its own name and its target's", linked.names == ["osh", "oils-for-unix"] && !linked.isScript, "\(linked)")
+        let truncated = TerminalActivity.Session.idleShellNames(for: long.path)
+        check("a long shell name is also recognised as the kernel shortens it",
+              truncated.names.contains("a-very-long-shell-executable-na") && !truncated.isScript, "\(truncated)")
+        let interpreted = TerminalActivity.Session.idleShellNames(for: script.path)
+        check("a script is known to run under its interpreter's name", interpreted.isScript, "\(interpreted)")
+        check("a missing shell file is not a script", !TerminalActivity.Session.idleShellNames(for: root.path + "/missing").isScript)
+
+        let shell = TerminalActivity.Identity(pid: 710101, startedSeconds: 100, startedMicroseconds: 2)
+        func record(_ identity: TerminalActivity.Identity, _ name: String, status: Int32 = SRUN) -> TerminalActivity.ProcessRecord {
+            .init(identity: identity, parentPID: getpid(), sessionID: shell.pid, name: name, status: UInt32(status))
+        }
+        let child = record(.init(pid: 710102, startedSeconds: 101, startedMicroseconds: 2), "worker")
+        func tasks(_ members: [TerminalActivity.ProcessRecord]) -> [pid_t] {
+            TerminalActivity.Session.classify(shell: shell, members: members, shellNames: interpreted.names,
+                                              shellNameIsUnknown: interpreted.isScript, informationUnavailable: false).tasks.map(\.pid)
+        }
+        check("an idle script shell is not a task under its interpreter's name", tasks([record(shell, "Python")]).isEmpty)
+        check("a script shell's jobs and a stopped script shell still are",
+              tasks([record(shell, "Python"), child]) == [child.pid] && tasks([record(shell, "Python", status: SSTOP)]) == [shell.pid])
+    }
+
     @MainActor private static func jobChecks(_ root: URL) async throws {
         let probe = await ready(root)
         let session = TerminalActivity.Session(process: probe.process)!
@@ -132,6 +165,23 @@ enum TerminalActivitySmokeTests: SmokeSuite {
         }
         await stop(probe.process, session: session)
         check("exec'ed command is reaped during confirmed shutdown", TerminalActivity.readProcess(shell.pid) == nil)
+    }
+
+    @MainActor private static func scriptShellChecks(_ root: URL) async throws {
+        // tail stands in for an interpreter that no list of shells names.
+        let script = root.appendingPathComponent("idle-script-shell")
+        try "#!/usr/bin/tail -f\n".write(to: script, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script.path)
+        let probe = Probe()
+        probe.process.startProcess(executable: script.path, args: [], environment: ["PATH=/usr/bin:/bin"], currentDirectory: root.path)
+        await expectEventually("a script shell runs under its interpreter's name") {
+            TerminalActivity.readProcess(probe.process.shellPid)?.name == "tail"
+        }
+        let unnamed = TerminalActivity.Session(process: probe.process)!
+        let session = TerminalActivity.Session(process: probe.process, expectedShell: script.path)!
+        check("an idle script shell needs no confirmation once it is the configured one",
+              unnamed.snapshot().requiresConfirmation && !session.snapshot().requiresConfirmation, "\(session.snapshot().tasks)")
+        await stop(probe.process, session: session)
     }
 
     @MainActor private static func orphanChecks(_ root: URL) async {

@@ -35,6 +35,10 @@ enum MarkdownRenderer {
     /// The largest source we will lay out. A preview pane is not an editor,
     /// and TextKit 1 with tables gets slow long before this.
     static let maxSourceCharacters = 512_000
+    /// Rows may leave out their trailing cells, so a few kilobytes of source
+    /// can name a table with half a million blank ones. Past this many in one
+    /// document, blank cells are no longer filled in.
+    private static let maxBlankCells = 5_000
 
     /// Markdown source to styled text. `baseURL` only resolves relative link
     /// targets so the view can decide what to do with them; nothing is loaded
@@ -67,8 +71,8 @@ enum MarkdownRenderer {
         var identity: Int = 0
         var pieces: [(text: String, inline: InlinePresentationIntent?, link: URL?)] = []
         /// The enclosing list item, so a item made of several blocks — a
-        /// paragraph then a code sample, say — is marked once rather than on
-        /// every block it contains.
+        /// paragraph then a code sample, or text around a nested list — is
+        /// marked once rather than on every block it contains.
         var listItemIdentity: Int?
         var wantsMarker = false
         /// Identity of the enclosing table intent. Two tables separated only by
@@ -76,8 +80,37 @@ enum MarkdownRenderer {
         var tableIdentity: Int?
     }
 
+    /// The table being walked. `nextCell` counts its cells row by row.
+    private struct OpenTable {
+        let identity: Int
+        let kind: PresentationIntent.Kind
+        let columns: Int
+        var nextCell = 0
+    }
+
     private static func style(_ parsed: AttributedString, theme: Theme) -> NSAttributedString {
         var blocks: [Block] = []
+        var markedItems: Set<Int> = []
+        var table: OpenTable?
+        var blankCellsLeft = maxBlankCells
+        // The parser emits no run for a blank cell, and a text table does not
+        // keep the place of a missing one: the cells after it would slide into
+        // the wrong columns. A no-break space gives it a paragraph to style.
+        func fillBlankCells(upTo end: Int) {
+            guard let table, end > table.nextCell, blankCellsLeft >= end - table.nextCell else { return }
+            blankCellsLeft -= end - table.nextCell
+            for position in table.nextCell..<end {
+                let row = position / table.columns
+                blocks.append(Block(kinds: [.tableCell(columnIndex: position % table.columns),
+                                            row == 0 ? .tableHeaderRow : .tableRow(rowIndex: row), table.kind],
+                                    identity: -1, pieces: [("\u{a0}", nil, nil)], tableIdentity: table.identity))
+            }
+        }
+        func closeTable() {
+            guard let open = table else { return }
+            fillBlankCells(upTo: (open.nextCell + open.columns - 1) / open.columns * open.columns)
+            table = nil
+        }
         for run in parsed.runs {
             let text = String(parsed[run.range].characters)
             guard !text.isEmpty else { continue }
@@ -97,15 +130,31 @@ enum MarkdownRenderer {
                     if case .listItem = $0.kind { return true }
                     return false
                 })?.identity
-                block.wantsMarker = block.listItemIdentity != nil
-                    && block.listItemIdentity != blocks.last?.listItemIdentity
+                block.wantsMarker = block.listItemIdentity.map { markedItems.insert($0).inserted } ?? false
                 block.tableIdentity = components.first(where: {
                     if case .table = $0.kind { return true }
                     return false
                 })?.identity
+                if table?.identity != block.tableIdentity { closeTable() }
+                var row = 0
+                var column: Int?
+                for component in components {
+                    switch component.kind {
+                    case .tableCell(let index): column = index
+                    case .tableRow(let index): row = index
+                    case .table(let columns) where table == nil:
+                        table = OpenTable(identity: component.identity, kind: component.kind, columns: max(1, columns.count))
+                    default: break
+                    }
+                }
+                if let open = table, let column {
+                    fillBlankCells(upTo: row * open.columns + column)
+                    table?.nextCell = row * open.columns + column + 1
+                }
                 blocks.append(block)
             }
         }
+        closeTable()
         return assemble(blocks, theme: theme)
     }
 
@@ -163,6 +212,8 @@ enum MarkdownRenderer {
             switch kind {
             case .header(let level):
                 size = theme.headingSizes[max(0, min(level, theme.headingSizes.count) - 1)]
+                weight = .semibold
+            case .tableHeaderRow:
                 weight = .semibold
             case .codeBlock:
                 size = theme.codeSize
@@ -304,12 +355,10 @@ enum MarkdownRenderer {
         guard let table, range.length > 0 else { return }
         var column = 0
         var row = 0
-        var isHeader = false
         for kind in block.kinds {
             switch kind {
             case .tableCell(let index): column = index
             case .tableRow(let index): row = index
-            case .tableHeaderRow: isHeader = true
             default: break
             }
         }
@@ -332,9 +381,5 @@ enum MarkdownRenderer {
             }
         }
         out.addAttribute(.paragraphStyle, value: style, range: range)
-        if isHeader {
-            out.addAttribute(.font, value: NSFont.systemFont(ofSize: theme.bodySize, weight: .semibold),
-                             range: range)
-        }
     }
 }

@@ -11,6 +11,7 @@ enum ColumnViewSmokeTests: SmokeSuite {
         modeModel()
         Task { @MainActor in
             await paneBehaviour()
+            await renamesAndDoubleClicks()
             completion()
         }
     }
@@ -486,6 +487,126 @@ enum ColumnViewSmokeTests: SmokeSuite {
         let again = BrowserViewController(provider: provider, initialURL: root, viewPropertiesStore: store)
         _ = again.view
         check("a new pane on the folder opens in columns", again.viewMode == .columns && again.fileView === again.columnView)
+    }
+
+    /// `NSBrowser` reports neither the end of an unchanged edit nor where a
+    /// double-click landed, so the controller has to notice both by itself.
+    @MainActor
+    private static func renamesAndDoubleClicks() async {
+        let fm = FileManager.default
+        guard let root = try? SmokeFixtures.temporaryDirectory("columns-rename") else { fail("the rename fixture exists") }
+        defer { try? fm.removeItem(at: root) }
+        let docs = root.appendingPathComponent("Docs"), nested = docs.appendingPathComponent("nested.txt")
+        let top = root.appendingPathComponent("top.txt")
+        try? fm.createDirectory(at: docs, withIntermediateDirectories: true)
+        for file in [nested, top] { try? Data("x".utf8).write(to: file) }
+        let store = DirectoryViewPropertiesStore(fileURL: root.appendingPathComponent("views.json"))
+        let controller = MainWindowController(provider: LocalFileProvider(), places: PlacesModel(), initialURL: root,
+                                              viewPropertiesStore: store)
+        defer { controller.close(); try? store.flush() }
+        controller.window?.setContentSize(NSSize(width: 1300, height: 700))
+        controller.window?.makeKeyAndOrderFront(nil)
+        let pane = controller.browser
+        await waitUntil("rename fixture listed") { pane.model.items.contains { $0.name == "top.txt" } }
+        pane.setViewMode(.columns)
+        guard let window = controller.window, let content = window.contentView else { fail("the rename fixture has a window") }
+        content.layoutSubtreeIfNeeded()
+        let columns = pane.columnView, browser = columns.browser
+
+        func edit(_ url: URL) -> NSTextView? {
+            columns.select(urls: [url])
+            window.makeFirstResponder(browser)
+            if let item = pane.model.node(for: url)?.item { columns.beginRename(item: item) }
+            return columns.isRenaming ? window.firstResponder as? NSTextView : nil
+        }
+
+        for ending in ["Return", "clicking away"] {
+            let editor = edit(top)
+            check("a rename opens before \(ending)", editor?.string == "top.txt", editor?.string ?? "no editor")
+            if ending == "Return" { editor?.insertNewline(nil) } else { window.makeFirstResponder(browser) }
+            await drainMainQueue()
+            check("\(ending) with the name unchanged ends the rename", !columns.isRenaming)
+            check("\(ending) with the name unchanged gives the file commands back", pane.hasFileViewFocus,
+                  "first responder \(String(describing: window.firstResponder))")
+        }
+        // A rename believed to be still open made the next refresh capture
+        // whichever field was being typed into, and reopen as a rename.
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 160, height: 24))
+        content.addSubview(field)
+        window.makeFirstResponder(field)
+        (window.firstResponder as? NSTextView)?.insertText("typed", replacementRange: NSRange(location: 0, length: 0))
+        columns.reloadData()
+        await drainMainQueue()
+        await drainMainQueue()
+        check("a refresh leaves another field's typing alone",
+              field.currentEditor()?.string == "typed" && !columns.isRenaming,
+              "editor \(field.currentEditor()?.string ?? "gone"), renaming \(columns.isRenaming)")
+        field.removeFromSuperview()
+        columns.endRename(commit: false)
+
+        for file in [top, nested] {
+            let name = file.lastPathComponent, editor = edit(file)
+            check("\(name): a rename opens", editor?.string == name, editor?.string ?? "no editor")
+            editor?.string = "half"
+            let generation = pane.model.generation
+            pane.refreshPreservingSelection()
+            await expectEventually("\(name): a refresh carries the typing across", timeout: 5, detail: {
+                "renaming \(columns.isRenaming), editor \((window.firstResponder as? NSTextView)?.string ?? "none")"
+            }) {
+                pane.model.generation > generation && columns.isRenaming
+                    && (window.firstResponder as? NSTextView)?.string == "half"
+            }
+            columns.endRename(commit: false)
+            check("\(name): the refresh renamed nothing", fm.fileExists(atPath: file.path))
+        }
+
+        columns.select(urls: [docs])
+        content.layoutSubtreeIfNeeded()
+        // AppKit drops a click on a window that is not key, which would let the
+        // empty-space check below pass without testing anything.
+        await waitUntil("the column window is key before it is clicked") {
+            if !window.isKeyWindow { NSApp.activate(ignoringOtherApps: true); window.makeKeyAndOrderFront(nil) }
+            return window.isKeyWindow
+        }
+        var opened: [String] = []
+        let open = columns.onOpen
+        columns.onOpen = { opened.append($0.name) }
+        let area = browser.frame(ofColumn: 1), row = browser.frame(ofRow: 0, inColumn: 1)
+        doubleClick(browser.convert(NSPoint(x: area.midX, y: browser.isFlipped ? area.maxY - 40 : area.minY + 40), to: nil),
+                    in: window)
+        check("a double-click below a column's rows opens nothing", opened.isEmpty, "opened \(opened)")
+        doubleClick(browser.convert(NSPoint(x: row.midX, y: row.midY), to: nil), in: window)
+        check("a double-click on a row opens it", opened == ["nested.txt"], "opened \(opened)")
+        columns.onOpen = open
+
+        // The selection survives a move to the folder that holds it, also when
+        // the new root's URL lacks the slash a listing gives a folder, as an
+        // archive's root does.
+        columns.select(urls: [nested])
+        var kept: [String]?
+        pane.model.load(URL(fileURLWithPath: docs.path, isDirectory: false)) { kept = columns.selectedItems.map(\.name) }
+        await waitUntil("the bare root is listed") { kept != nil }
+        check("a root without a trailing slash keeps the selection it holds", kept == ["nested.txt"], "\(kept ?? [])")
+    }
+
+    /// Both presses of a double-click, delivered to the view under the point.
+    /// The releases are queued first: the control tracks the mouse until it
+    /// sees one.
+    @MainActor
+    private static func doubleClick(_ point: NSPoint, in window: NSWindow) {
+        for clicks in 1...2 {
+            func event(_ type: NSEvent.EventType) -> NSEvent? {
+                NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                                   timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                                   context: nil, eventNumber: 0, clickCount: clicks, pressure: 1)
+            }
+            guard let down = event(.leftMouseDown), let up = event(.leftMouseUp), let content = window.contentView,
+                  let hit = content.hitTest(content.superview?.convert(point, from: nil) ?? point) else {
+                check("a synthetic click finds a view", false, "\(point)"); return
+            }
+            NSApp.postEvent(up, atStart: false)
+            hit.mouseDown(with: down)
+        }
     }
 
     private static func menuItem(for action: Selector) -> NSMenuItem? {

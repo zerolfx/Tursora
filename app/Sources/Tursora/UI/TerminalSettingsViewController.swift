@@ -253,7 +253,7 @@ final class TerminalSettingsViewController: NSViewController {
         _ = save { $0.fontName = name }
     }
     @objc func changeFontSize(_ sender: Any?) {
-        guard let size = Double(fontSize.stringValue), size.isFinite else {
+        guard let size = TerminalPreferences.parseFontSize(fontSize.stringValue), size.isFinite else {
             message.stringValue = "Use a font size from 8 to 36 points."
             return
         }

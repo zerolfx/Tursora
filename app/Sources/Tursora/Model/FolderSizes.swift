@@ -36,9 +36,11 @@ final class FolderSizes {
     /// One recursive walk stops here rather than measuring an unbounded tree;
     /// the folder then keeps its item count and reports no size.
     static let entryLimit = 500_000
-    /// Cached folders kept before the whole cache is dropped. Browsing is
-    /// local and repetitive, so a plain cap beats per-entry bookkeeping.
-    static let cacheLimit = 4096
+    /// Cached folders kept besides the ones being listed, before all but the
+    /// listed ones are dropped. Browsing is local and repetitive, so a plain
+    /// cap beats per-entry bookkeeping; the listed ones stay because dropping
+    /// them blanks their rows and, under a Size sort, asks for them again.
+    var cacheLimit = 4096
 
     /// Finder's wording for a folder's contents (`I_ITEMS_V2` "^0 item" and
     /// `I_ITEMS_V1` / `I_ITEMS_V3` "^0 items" in Finder's string table).
@@ -88,13 +90,19 @@ final class FolderSizes {
 
     private var cache: [CacheKey: Metrics] = [:]
     private var inFlight: [CacheKey: Int] = [:]
+    /// Changed while being measured, so the result may miss the change.
+    private var staleInFlight: Set<CacheKey> = []
+    private var listedKeys: Set<CacheKey> = []
     private var generation = 0
     private var token = Token()
     private var notifyScheduled = false
     private var lastItems: [FileItem] = []
     private var lastAllowsRecursiveSizes = true
+    /// For tests: each request goes through every folder on screen.
+    private(set) var requestCount = 0
     private var observer: NSObjectProtocol?
-    private let queue = DispatchQueue(label: "com.tursora.folder-sizes", qos: .utility)
+    /// Serial, so `queue.sync` waits for the measurements asked for so far.
+    let queue = DispatchQueue(label: "com.tursora.folder-sizes", qos: .utility)
 
     init() {
         // A file operation anywhere under a measured folder changes its size
@@ -144,16 +152,19 @@ final class FolderSizes {
     /// Ask for the folders a listing is showing. Idempotent: cached folders and
     /// folders already being measured are skipped, so every re-sort can call it.
     func request(_ items: [FileItem], allowsRecursiveSizes recursive: Bool) {
+        requestCount += 1
         lastItems = items
         lastAllowsRecursiveSizes = recursive
         let wantsSize = calculatesAllSizes && recursive && allowsRecursiveSizes
         var seeded = false
+        listedKeys = []
         for item in items where item.isNavigable {
+            let key = self.key(for: item)
+            listedKeys.insert(key)
             // A lazily mounted archive folder is counted from its tree, never
             // from disk: until it is entered it holds only its skeleton. It is
             // never walked for a size either, so nothing needs scheduling.
             if let count = item.archiveChildCount {
-                let key = self.key(for: item)
                 if cache[key]?.itemCount != count {
                     cache[key, default: Metrics()].itemCount = count
                     seeded = true
@@ -165,7 +176,6 @@ final class FolderSizes {
             if item.isArchiveEntry { continue }
             let itemWantsSize = wantsSize
             guard let contentURL = item.publishedContentURL else { continue }
-            let key = self.key(for: item)
             let cached = cache[key]
             let wantsCount = cached?.itemCount == nil
             let needsSize = itemWantsSize && cached?.byteSize == nil
@@ -184,6 +194,7 @@ final class FolderSizes {
         token = Token()
         generation &+= 1
         inFlight.removeAll()
+        staleInFlight.removeAll()
     }
 
     /// Drop what a change under these directories invalidates: the folder
@@ -191,10 +202,12 @@ final class FolderSizes {
     func invalidate(_ directories: [URL]) {
         let changed = directories.map { $0.standardizedFileURL.resolvingSymlinksInPath().path }
         guard !changed.isEmpty else { return }
-        let removed = cache.keys.filter { key in
+        func isStale(_ key: CacheKey) -> Bool {
             let resolved = URL(fileURLWithPath: key.path).resolvingSymlinksInPath().path
             return changed.contains { $0 == resolved || $0.hasPrefix(resolved == "/" ? "/" : resolved + "/") }
         }
+        staleInFlight.formUnion(inFlight.keys.filter(isStale))
+        let removed = cache.keys.filter(isStale)
         guard !removed.isEmpty else { return }
         for key in removed { cache.removeValue(forKey: key) }
         rerequest()
@@ -207,6 +220,7 @@ final class FolderSizes {
         cancel()
         cache.removeAll()
         lastItems = []
+        listedKeys = []
     }
 
     // MARK: - Private
@@ -234,11 +248,12 @@ final class FolderSizes {
     private func finish(_ key: CacheKey, _ metrics: Metrics?, _ generation: Int) {
         if inFlight[key] == generation { inFlight.removeValue(forKey: key) }
         guard generation == self.generation, let metrics else { return }
+        if staleInFlight.remove(key) != nil { rerequest(); return }
         var merged = cache[key] ?? Metrics()
         if let count = metrics.itemCount { merged.itemCount = count }
         if let bytes = metrics.byteSize { merged.byteSize = bytes }
         guard merged != cache[key] else { return }
-        if cache.count >= Self.cacheLimit { cache.removeAll() }
+        if cache.count >= cacheLimit + listedKeys.count { cache = cache.filter { listedKeys.contains($0.key) } }
         cache[key] = merged
         scheduleNotify()
     }

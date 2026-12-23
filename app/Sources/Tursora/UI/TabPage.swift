@@ -56,7 +56,7 @@ final class TabPage: NSViewController, NSSplitViewDelegate {
     @discardableResult
     func split(with url: URL? = nil, side: PaneSide = .right) -> BrowserViewController {
         if isSplit { return inactive! }
-        let pane = makePane(at: url ?? active.currentURL ?? provider.homeURL)
+        let pane = makePane(at: url ?? active.chromeLocationURL)
         insert(pane, side: side)
         return pane
     }
@@ -83,6 +83,8 @@ final class TabPage: NSViewController, NSSplitViewDelegate {
     func closePane(_ pane: BrowserViewController) {
         guard isSplit, let i = panes.firstIndex(where: { $0 === pane }) else { return }
         let wasActive = pane === active
+        // Before the pane leaves `panes`, as in TabsController.closeTab.
+        pane.fileView.endRename(commit: true)
         pane.addressBar.endEditing(returnFocus: false)
         pane.searchPanel.cancelPendingSearch()
         pane.suspendPendingNavigation()

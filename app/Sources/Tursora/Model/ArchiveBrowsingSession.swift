@@ -394,7 +394,9 @@ extension FileOperations {
         // which caches for the run-loop pass (AGENTS.md rule 5).
         guard let attributes = try? FileManager.default.attributesOfFileSystem(forPath: directory.path),
               let free = (attributes[.systemFreeSize] as? NSNumber)?.int64Value else { return nil }
-        let needed = Int64(min(Double(bytes) * headroom, Double(Int64.max)))
+        // `Double(Int64.max)` is 2^63, one past the largest Int64.
+        let wanted = Double(bytes) * headroom
+        let needed = wanted < Double(Int64.max) ? Int64(wanted) : .max
         return needed > free ? .insufficientSpace(needed: needed, available: free) : nil
     }
 
@@ -428,8 +430,8 @@ extension FileOperations {
                 Darwin.close(descriptor)
                 guard acquired else { continue }        // a live process owns it
             }
-            // removeItem removes symlinks themselves; it never traverses them.
-            try? fm.removeItem(at: url)
+            // This removes symlinks themselves; it never traverses them.
+            discardArchiveStorage(url)
         }
     }
 
@@ -440,7 +442,7 @@ extension FileOperations {
         clonefile(source.path, clone.path, UInt32(CLONE_NOFOLLOW)) == 0
     }
 
-    static func prepareArchiveBrowsingSession(archive: URL, logicalArchiveURL: URL? = nil,
+    static func prepareArchiveBrowsingSession(archive requested: URL, logicalArchiveURL: URL? = nil,
         listing: ArchiveListing = BSDTarArchiveListing(),
         runner: ArchiveToolRunning = SystemArchiveToolRunner.shared,
         cancellation: ArchivePreparationCancellation = ArchivePreparationCancellation(),
@@ -454,7 +456,11 @@ extension FileOperations {
                 try cancellation.checkCancellation()
                 // Before a byte is staged: refuse an archive we cannot read and
                 // one that is password-protected.
-                try FileOperations.checkArchiveForBrowsing(archive)
+                try FileOperations.checkArchiveForBrowsing(requested)
+                // Everything below reads the file a symbolic link leads to:
+                // cloning a link clones the link. Its own name was checked
+                // first, since that is the one the user opened as a ZIP.
+                let archive = requested.resolvingSymlinksInPath()
                 try cancellation.checkCancellation()
                 try fm.createDirectory(at: storage, withIntermediateDirectories: false,
                                        attributes: [.posixPermissions: 0o700])
@@ -514,12 +520,12 @@ extension FileOperations {
                 try materializeArchiveMembers(archive: source, into: root, scratch: storage,
                                               members: tree.symbolicLinkMembers, noRecursion: true,
                                               cancellation: cancellation)
-                try? propagateArchiveQuarantine(from: archive, to: root, cancellation: cancellation)
+                try? settleExtractedItems(from: archive, in: root, cancellation: cancellation)
                 // Kind strings for rows whose bytes are not here yet, asked of
                 // the system through empty probes beside the root (D97).
                 let catalog = ArchiveTypeCatalog.probing(tree, in: storage.appendingPathComponent(".tursora-kind-probes"))
                 try cancellation.checkpoint(.beforePublication)
-                let session = ArchiveBrowsingSession(archive: logicalArchiveURL ?? archive, storage: storage,
+                let session = ArchiveBrowsingSession(archive: logicalArchiveURL ?? requested, storage: storage,
                                                      root: root, fileID: id, lock: lock, tree: tree,
                                                      typeCatalog: catalog, source: source,
                                                      sourceIdentity: identity, sourceIsLocal: sourceIsLocal,
@@ -541,7 +547,7 @@ extension FileOperations {
         guard let attributes = try? fm.attributesOfItem(atPath: storage.path),
               attributes[.type] as? FileAttributeType == .typeDirectory,
               (attributes[.systemFileNumber] as? NSNumber)?.uint64Value == fileID else { return }
-        // removeItem removes symlinks themselves; it does not traverse their targets.
-        try? fm.removeItem(at: storage)
+        // This removes symlinks themselves; it does not traverse their targets.
+        discardArchiveStorage(storage)
     }
 }

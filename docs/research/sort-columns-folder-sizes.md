@@ -182,6 +182,12 @@ do not persist.
   `isBrowsingArchive`), `request(allowsRecursiveSizes:)` (passed in by `DirectoryModel` according to `isSearchResults`),
   and the per-item `isArchiveEntry` — all three block the recursive traversal, while the item count works as usual.
 
+- **One request per event**: a request goes through every folder listed, and Option-click opens a whole tree in one
+  event, so the list asks once after the event instead of once per folder. The reload that follows the results finds the
+  open folders in one walk of the tree. With one request and one search per folder, a review of the previous build
+  measured the main thread blocked for 8 to 10 s and then 4.6 s at 1,000 folders. On 2026-12-23 a debug build with a
+  real pane took 0.33 s to open 976 folders and 0.67 s for 1,966, and then blocked for at most 0.16 s at a time.
+
 The Size column text goes through `FolderSizes.displaySize(for:)`; Size sorting goes through `sortValue(for:)`, and when
 a new value arrives `DirectoryModel.folderMetricsDidChange` re-sorts if the sort key is `.size` and otherwise only
 redraws.
@@ -201,6 +207,8 @@ redraws.
   - The calculator: item counts (dotfiles skipped, symlinks included), recursive bytes (symlinks skipped, hidden bytes
     included, subdirectories descended into), ZIP / search counting items only, no delivery and no re-sort after
     cancellation, and `reset()`.
+  - Opening a tree of 301 folders at once, and closing and reopening its top folder: one request each, every folder
+    counted, and a reload that compares each row once (counted, not timed).
   - A real list: the header menu entries and their checkmarks, ticking/unticking columns, per-directory memory and
     "restore defaults", the "N items" text in the Size column, the byte total appearing asynchronously after turning
     calculation on and the re-sort of Size sorting, no rows of the old directory left behind after navigating away, and
@@ -215,7 +223,8 @@ redraws.
 - Recursive sizes add up logical bytes (`.fileSizeKey`), not disk usage; this matches the basis used for file rows, but
   it will differ from the "on disk" number in Finder's Get Info.
 - One `FolderSizes` has a single serial queue: if one directory contains a huge subtree, the folders behind it queue up.
-- Above 4096 entries the cache is cleared wholesale rather than evicted by LRU.
+- With 4096 entries besides the folders being listed, everything but the listed folders is dropped at once rather than
+  evicted by LRU.
 - The Version / Comments / Tags columns are not implemented; column widths do not persist.
 - The `nil` semantics of `dateModified` keep the old behaviour (bottom when ascending, top when descending); only the
   three new keys sink to the bottom in both directions.

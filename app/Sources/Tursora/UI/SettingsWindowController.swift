@@ -503,8 +503,9 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTa
 /// reports a conflict instead of executing it (especially Quit or Close).
 final class ShortcutRecorderButton: NSButton {
     var shortcut = AppPreferences.Shortcut.defaultFilter {
-        didSet { if !isRecording { title = shortcut.displayString } }
+        didSet { if !isRecording { title = idleTitle } }
     }
+    private var idleTitle: String { shortcut.keyEquivalent.isEmpty ? "Record Shortcut…" : shortcut.displayString }
     var onChange: ((AppPreferences.Shortcut) -> String?)?
     private(set) var isRecording = false
     private var keyMonitor: Any?
@@ -512,7 +513,7 @@ final class ShortcutRecorderButton: NSButton {
     init() {
         super.init(frame: .zero)
         bezelStyle = .rounded
-        title = shortcut.displayString
+        title = idleTitle
         toolTip = "Record shortcut; press Escape to cancel"
         target = self
         action = #selector(startRecording(_:))
@@ -537,7 +538,7 @@ final class ShortcutRecorderButton: NSButton {
         isRecording = false
         if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
         keyMonitor = nil
-        title = shortcut.displayString
+        title = idleTitle
     }
 
     @discardableResult

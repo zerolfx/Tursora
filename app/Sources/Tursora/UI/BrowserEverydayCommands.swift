@@ -38,7 +38,7 @@ extension BrowserViewController {
         do {
             let folder = try FileOperations.createFolder(in: parent)
             transfer(urls, to: folder, kind: .move, actionName: "New Folder with Selection",
-                     createdDirectoryForUndo: folder) { [weak self] in
+                     createdDirectoryForUndo: folder) { [weak self] _ in
                 guard let self, self.currentURL?.standardizedFileURL == parent.standardizedFileURL else { return }
                 self.selectAndRenameCreatedFolder(folder)
             }

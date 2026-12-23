@@ -47,8 +47,8 @@ extension BrowserViewController {
                 for pair in pairs { print("   renamed \(pair.from.lastPathComponent) → \(pair.to.lastPathComponent)") }
             }
             registerUndoBatchRename(pairs)
-            reloadSelectingURLs(selectionAfter(plan, pairs: pairs))
             DirectoryChanges.postRenames(pairs)
+            reloadSelectingURLs(selectionAfter(plan, pairs: pairs))
         } catch {
             report(error, context: "batch rename")
             reload()
@@ -66,14 +66,15 @@ extension BrowserViewController {
     /// One undo group for the whole batch: undo renames every item back (in
     /// reverse order, through the same two-pass helper, so chains, swaps and
     /// case-only renames replay), and registers the redo.
-    func registerUndoBatchRename(_ pairs: [(from: URL, to: URL)], actionName: String = "Rename") {
+    func registerUndoBatchRename(_ pairs: [(from: URL, to: URL)], actionName: String = "Rename",
+                                 on manager: UndoManager? = nil) {
         guard !pairs.isEmpty else { return }
-        registerUndo(actionName: actionName) { me, _ in
+        registerUndo(on: manager, actionName: actionName) { me, undo in
             do {
                 let replayed = try FileOperations.reverseRenameBatch(pairs)
-                me.registerUndoBatchRename(replayed, actionName: actionName)
-                me.reloadSelectingURLs(replayed.map(\.to))
+                me.registerUndoBatchRename(replayed, actionName: actionName, on: undo)
                 DirectoryChanges.postRenames(replayed)
+                me.reloadSelectingURLs(replayed.map(\.to))
             } catch {
                 me.report(error, context: "undo batch rename")
                 me.reload()

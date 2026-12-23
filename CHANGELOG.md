@@ -4,6 +4,83 @@ User-visible changes are recorded here. Add changes under Unreleased, then move 
 
 ## [Unreleased]
 
+### Fixed
+
+**Data safety**
+
+- **Delete Immediately** in the Trash's context menu deletes the item you clicked, not a different selected item. It continues past an item it cannot delete and reports every failure together.
+- An open Get Info window no longer overwrites a Finder comment that was changed elsewhere. After a batch rename in which items take over each other's names, the selection and Get Info windows stay with the right files and folders, also after Undo.
+- Undoing a copy or a duplicate no longer takes your edits with it: if you changed the copy, or added or removed files inside a copied folder, Undo leaves it in place and says why. Redo of a Replace does the same for an original you edited after Undo had put it back.
+- In Get Info, Locked, Hide extension and permissions on a symbolic link change the link itself, not the file it points to.
+- Opening a name that begins or ends with a space for renaming and leaving it alone, even with Escape, no longer renames the file.
+
+**Crashes**
+
+- Undo no longer crashes after the split pane or tab that made the change has been closed, and Redo stays available there for batch renames and Put Back.
+- Closing a tab or a split pane while renaming a file no longer crashes; the typed name is saved.
+- Get Summary Info no longer crashes when one of its files replaces another or one of two hard links is removed.
+- A damaged or crafted ZIP that claims impossible sizes or positions no longer crashes Tursora, nor does grouping by size on a file of an exabyte or more.
+
+**Files and folders**
+
+- Copying, moving, renaming, compressing and extracting now work on exFAT and FAT volumes such as USB sticks and camera cards, where they failed with "Operation not supported".
+- Documents, Downloads, Pictures and other folders that macOS protects from deletion can be copied, duplicated and compressed, as can read-only folders. Their permissions are kept and no hidden temporary files stay behind. A ZIP of such a folder can be extracted and browsed; the protection stored in it is not applied.
+- Copying into a folder opened through a link to another disk works, and dragging files onto such a link copies them instead of moving them.
+- One pasted item whose folder has disappeared no longer stops the others, and several hard links to the same file can be moved together.
+- Dragging files onto the Trash now works like Move to Trash: they can be put back, a name already in the Trash needs no question, and files from another volume are moved to that volume's Trash instead of being copied into yours.
+- Put Back returns a symbolic link to its own original folder, and items that Empty Trash could not erase can still be put back.
+- Dropping files on a sidebar place or a tab follows the same rules as everywhere else: ⌘ moves even across volumes. Folders dropped between favourites land where you drop them.
+- Cancelling a paste of cut files, or one that fails before moving anything, keeps them on the clipboard. Cut items are dimmed in every pane, tab and window that shows them, without moving what those are scrolled to, and restored everywhere after the paste or the next copy in Tursora.
+- Undoing a rename restores an original name that contains a colon, and batch rename writes negative numbers as "Photo -001" instead of "Photo 0-1".
+
+**Browsing**
+
+- A new folder is selected and ready to rename wherever the pane's location came from, including the sidebar's Downloads and a typed path, and however long the folder takes to list.
+- Reload keeps every selected item selected. Going back, forward or up quickly through slow folders keeps each folder's own selection and scroll position, and a new or revealed file, the result of a paste, Duplicate, Compress, Extract or Undo, and the next item after Move to Trash are still selected when the folder changes while loading.
+- What you select or scroll to while a folder is being refreshed stays; the old selection and position used to come back. In column view a refresh keeps the scroll position of every column.
+- A folder no longer scrolls back to the selection while item counts and folder sizes are being calculated.
+- List view: a folder that you collapse and open again shows its current contents, folders inside an expanded folder show their item count or size, and renaming works after you drag the Name column elsewhere.
+- Column view: leaving a rename without changing the name ends it properly, a refresh no longer discards a name you are typing, and double-clicking the empty space below the files opens nothing.
+- ⌘-double-click in icon view and middle-click in column view open a folder in a background tab, as in the other views.
+- Symbolic links created, renamed or deleted outside Tursora now show up by themselves, as do files deleted from folders such as /tmp.
+- Move to Trash selects the item after the one it removed, also from the context menu, at the end of a group and for an expanded folder.
+- Folders with more than about 4,000 subfolders show all their item counts without refreshing endlessly, and a size that was being calculated while its folder changed is calculated again.
+- With the Japanese calendar, grouping by date no longer mixes years of different eras.
+- Commands that could not do anything are now disabled: Rename, Duplicate and Move to Trash in the Trash, Copy and Move to Other Pane when that pane cannot take files, and Get Info when nothing is selected in a ZIP or a search.
+- New Tab, Detach Tab and Split View keep the location of a tab whose ZIP could not be opened, instead of going to the home folder.
+- Get Info shows the available space of disk images and other volumes that reported none, and its window on a link whose original is missing no longer closes by itself.
+
+**Address bar and search**
+
+- Typing a folder's full name and pressing Return opens that folder, not a longer-named one beside it such as `Proj-site` for `Proj`. Symbolic links to folders are completed too.
+- Clicking a folder in the completion list fills it in; it used to close the editor and lose the path. Editing the middle of a path no longer deletes the rest of it, and the first Backspace is no longer undone, also after ⌘→ or a click at the end of a completed name.
+- Folder names with accents, Korean letters or a trailing space can be typed, and folders reached through a symbolic link list their subfolders.
+- Choosing **Custom Dates…** in Search Options keeps the date fields open; they used to disappear after half a second.
+- Search results no longer jump back to an earlier selection or to the top of the list while more results arrive, and the status shows one count that matches the rows on screen. A search that runs again after a change returns to where you were.
+- Searching by name finds symbolic links whose target is missing, and Scan Files finds text in UTF-16 files that contain a control character or a stray byte.
+
+**ZIP archives**
+
+- A downloaded ZIP that holds read-only files, folders or applications, or folders stored without read permission, can be extracted, browsed and copied from; it no longer fails with "Permission denied".
+- Files whose names begin with `^`, end with `$` or have a colon after a single non-English letter, such as `上:下册.txt`, can be opened and copied out. A symbolic link named like a ZIP opens the ZIP it leads to.
+- Leaving a password-protected file out of a copy no longer drops a file with the same path ending elsewhere in the archive, and a ZIP with exactly 65,535 items shows its dates.
+- When extracting a large ZIP fails, the message names the damaged file and the reason. Quick Look on a damaged file no longer keeps extracting it over and over.
+- **Compress** accepts a symbolic link that leads to the current folder or one above it, and temporary copies of a ZIP with read-only folders are removed when no longer needed.
+
+**Preview**
+
+- Markdown tables with blank cells keep their columns lined up, code and italics show in table headers, and text that continues a list item after a nested list no longer repeats its number or bullet.
+- Reopening the preview pane with nothing to preview shows an empty pane instead of the previous document.
+
+**Terminal and shortcuts**
+
+- Typing `cd` twice in a row no longer jumps back to the first folder, `cd -` returns to the previous folder, and `cd ..` in zsh moves the browser after you browsed into a folder.
+- With "Terminal follows the browser folder" turned off, the browser follows the shell back to the folder the terminal started in. Searching, or showing the same folder again, also in a new tab or split, no longer moves the terminal.
+- Folders with accented or non-Latin names stay in sync with a bash terminal, bash also stays in sync when your startup file contains `set -u`, a fish terminal loads your login configuration again, and restarting the terminal after the Mac's network name changed keeps the browser following it.
+- Closing a window or quitting no longer warns about a running task when a custom shell that is a script or a symlink is only sitting at its prompt.
+- Shortcuts such as ⌃F can be recorded again, and ⌃Tab and function-key shortcuts work after you click into the Markdown preview.
+- The terminal font size accepts numbers as your system writes them, such as 12,5. The terminal's tooltip follows a changed folder-sync setting at once.
+
 ## [0.6.0] - 2026-12-17
 
 ### Added

@@ -83,7 +83,7 @@ final class FileListViewController: NSViewController, FileViewing, NSOutlineView
     /// Items marked by ⌘X are drawn faded until pasted or the pasteboard changes.
     var cutURLs: Set<URL> = [] {
         didSet {
-            guard cutURLs != oldValue else { return }
+            guard model.lists(anyOf: cutURLs.symmetricDifference(oldValue)) else { return }
             let selected = selectedItems.map(\.url)
             reloadData()
             select(urls: selected)
@@ -298,6 +298,10 @@ final class FileListViewController: NSViewController, FileViewing, NSOutlineView
     private var expandedURLs: Set<URL> = []
     var expandedFolderURLs: [URL] { Array(expandedURLs) }
 
+    /// True while `reloadData` puts expanded folders back, which reads what
+    /// the model holds; only the user opening a folder lists it again.
+    private var isReexpanding = false
+
     /// Reload, keeping folders that were expanded expanded. When the change is
     /// a fresh listing (not just a re-sort) their contents are re-listed too.
     func reloadData() {
@@ -310,15 +314,20 @@ final class FileListViewController: NSViewController, FileViewing, NSOutlineView
         if model.isSearchResults { expandedURLs = [] }
         let refresh = model.generation != shownGeneration
         shownGeneration = model.generation
-        // Shorter paths first so a parent is refreshed before its children.
-        let nodes = expandedURLs.sorted { $0.path.count < $1.path.count }.compactMap { model.node(for: $0) }
+        // Parents come first, so each is refreshed before its children.
+        let nodes = model.nodes(atPaths: Set(expandedURLs.map(\.itemPath)))
         // Refresh BEFORE reloadData: the outline view keeps the same node
         // objects expanded across a reload and re-reads their children right
         // then, so the fresh listing has to be in place already.
-        if refresh { for n in nodes { model.loadChildren(of: n, refresh: true) } }
+        if refresh, !nodes.isEmpty {
+            for n in nodes { model.loadChildren(of: n, refresh: true) }
+            model.requestFolderMetrics()
+        }
+        isReexpanding = true
         tableView.reloadData()
         if model.isGrouped { for g in model.groups { tableView.expandItem(g) } }   // groups are always open
         for n in nodes where tableView.row(forItem: n) >= 0 { tableView.expandItem(n) }
+        isReexpanding = false
         expandedURLs = Set(nodes.map { $0.url.standardizedFileURL })
         if let interrupted {
             DispatchQueue.main.async { [weak self] in self?.restoreRename(interrupted) }
@@ -342,9 +351,14 @@ final class FileListViewController: NSViewController, FileViewing, NSOutlineView
         return tableView.selectedRowIndexes.contains(clicked) ? selectedItems : [item]
     }
 
+    /// The next row that is a file or folder and does not go away with the
+    /// selection, as a selected folder's own children do.
     func itemAfterSelection() -> FileItem? {
         guard let last = tableView.selectedRowIndexes.last else { return nil }
-        return item(atRow: last + 1)
+        let folders = selectedItems.filter(\.isNavigable).map { $0.url.itemPath + "/" }
+        return ((last + 1)..<tableView.numberOfRows).lazy.compactMap { self.item(atRow: $0) }.first { item in
+            !folders.contains { item.url.itemPath.hasPrefix($0) }
+        }
     }
 
     func beginRename(item: FileItem) {
@@ -368,9 +382,9 @@ final class FileListViewController: NSViewController, FileViewing, NSOutlineView
 
     func frameOnScreen(for url: URL) -> NSRect {
         guard let node = model.node(for: url), let window = tableView.window else { return .zero }
-        let row = tableView.row(forItem: node)
-        guard row >= 0 else { return .zero }
-        return window.convertToScreen(tableView.convert(tableView.frameOfCell(atColumn: 0, row: row), to: nil))
+        let row = tableView.row(forItem: node), column = nameColumn
+        guard row >= 0, column >= 0 else { return .zero }
+        return window.convertToScreen(tableView.convert(tableView.frameOfCell(atColumn: column, row: row), to: nil))
     }
 
     func forwardKey(_ event: NSEvent) { tableView.keyDown(with: event) }
@@ -403,9 +417,9 @@ final class FileListViewController: NSViewController, FileViewing, NSOutlineView
     }
 
     func select(urls: [URL]) {
-        let targets = Set(urls.map { $0.standardizedFileURL })
+        let targets = Set(urls.map(\.itemPath))
         let rows = IndexSet((0..<tableView.numberOfRows).filter {
-            item(atRow: $0).map { targets.contains($0.url.standardizedFileURL) } ?? false
+            item(atRow: $0).map { targets.contains($0.url.itemPath) } ?? false
         })
         tableView.selectRowIndexes(rows, byExtendingSelection: false)
         if let first = rows.first { tableView.scrollRowToVisible(first) }
@@ -465,6 +479,9 @@ final class FileListViewController: NSViewController, FileViewing, NSOutlineView
 
     // MARK: - Rename
 
+    /// Where the Name column is now; its header can be dragged elsewhere.
+    private var nameColumn: Int { tableView.column(withIdentifier: Column.name.id) }
+
     /// Start editing the name cell, with the base name (not the extension)
     /// selected — Finder's behaviour. The field is made editable only for the
     /// duration of the edit, so an ordinary click never starts one by itself.
@@ -475,12 +492,14 @@ final class FileListViewController: NSViewController, FileViewing, NSOutlineView
         // A row that arrived in this run-loop pass has no cell until the
         // outline view lays out, and `makeIfNecessary` cannot conjure one.
         tableView.layoutSubtreeIfNeeded()
-        guard let cell = tableView.view(atColumn: 0, row: row, makeIfNecessary: true) as? NSTableCellView,
+        let column = nameColumn
+        guard column >= 0,
+              let cell = tableView.view(atColumn: column, row: row, makeIfNecessary: true) as? NSTableCellView,
               let field = cell.textField else { return }
         renameTarget = (field, item)
         field.stringValue = item.name
         field.isEditable = true
-        tableView.editColumn(0, row: row, with: nil, select: true)
+        tableView.editColumn(column, row: row, with: nil, select: true)
         // `editColumn` opens no editor without a key window. Leaving
         // `renameTarget` set would make `isRenaming` lie and arm the field.
         guard let editor = field.currentEditor() else {
@@ -502,7 +521,9 @@ final class FileListViewController: NSViewController, FileViewing, NSOutlineView
         renameTarget = nil
         let item = target.item
         let newName = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        if isReadOnly || !allowsRenaming || item.isArchiveEntry || !item.canAccess || newName.isEmpty || newName == item.name || newName.contains("/") {
+        // A name left alone is no rename, even one that trimming would change.
+        if isReadOnly || !allowsRenaming || item.isArchiveEntry || !item.canAccess || newName.isEmpty
+            || field.stringValue == item.name || newName == item.name || newName.contains("/") {
             field.stringValue = item.displayName            // revert
             return
         }
@@ -570,7 +591,24 @@ final class FileListViewController: NSViewController, FileViewing, NSOutlineView
 
     func outlineViewItemWillExpand(_ notification: Notification) {
         guard let node = notification.userInfo?["NSObject"] as? FileNode else { return }
-        model.loadChildren(of: node)
+        // Nothing watches a closed folder, so what it held last time is no answer.
+        model.loadChildren(of: node, refresh: !isReexpanding)
+        if !isReexpanding { requestExpandedFolderMetrics() }
+    }
+
+    private var metricsRequestPending = false
+
+    /// Option-click, or opening a folder with open ones inside, expands many
+    /// folders in one event, and a request goes through every folder listed.
+    /// One request after the event covers them all.
+    private func requestExpandedFolderMetrics() {
+        guard !metricsRequestPending else { return }
+        metricsRequestPending = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.metricsRequestPending = false
+            self.model.requestFolderMetrics()
+        }
     }
 
     func outlineViewItemDidExpand(_ notification: Notification) {
@@ -840,8 +878,9 @@ final class FileOutlineView: NSOutlineView {
         guard allowsRenaming, row >= 0, event.clickCount == 1,
               event.modifierFlags.intersection(.deviceIndependentFlagsMask).isEmpty,
               selectedRowIndexes == IndexSet(integer: row),
-              column(at: point) == 0,
-              let cell = view(atColumn: 0, row: row, makeIfNecessary: false) as? NSTableCellView,
+              let name = outlineTableColumn, let nameColumn = tableColumns.firstIndex(of: name),
+              column(at: point) == nameColumn,
+              let cell = view(atColumn: nameColumn, row: row, makeIfNecessary: false) as? NSTableCellView,
               let field = cell.textField else { return false }
         return field.frame.contains(convert(point, to: cell))
     }

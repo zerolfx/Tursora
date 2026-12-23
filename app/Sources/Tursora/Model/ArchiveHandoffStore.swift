@@ -98,7 +98,7 @@ final class ArchiveHandoffStore {
         origins.removeAll()
         lock.unlock()
         ArchiveBrowsingSession.releaseStorageLock(descriptor)
-        if let directory { try? FileManager.default.removeItem(at: directory) }
+        if let directory { FileOperations.discardArchiveStorage(directory) }
     }
 
     var directoryForTesting: URL? { lock.lock(); defer { lock.unlock() }; return directory }

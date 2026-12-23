@@ -109,8 +109,6 @@ Smoke-suite consolidation is implemented: status geometry, common IME/model rule
 
 - Info windows cascade the way main windows did before D116's fix: `InfoWindowController.present` asks the last Info window for the cascade step, which moves that window to where it already is and, if it is tiled, untiles it. Not measured for Info windows.
 
-- In the column view every directory-change broadcast reloads every open column, so a column's scroll position is lost when a file appears or vanishes anywhere in the chain; the selection and the open chain are restored, and each column is listed once per reload rather than on every delegate callback. Keeping per-column scroll needs a per-column diff against the listing snapshot, deferred (2026-09-15).
-
 - ⌘W does not close the Settings window; a window-level close command and a matching regression check still need to be added; found during this round's CUA pass on 2026-09-12.
 
 
@@ -122,6 +120,24 @@ Smoke-suite consolidation is implemented: status geometry, common IME/model rule
 - A browser pane loses the selection after an **external** rename (the Info window can follow by inode, a pane cannot yet).
 - Folder size in the Info window does not update live as the contents change (to avoid an FSEvents storm).
 - The Size bucket boundaries and the Kind group order used by grouping are still inferred.
+
+Found by the bug sweep of 2026-12-22 and left alone ([record](research/bug-sweep-2026-12-22.md)):
+
+- A streamed Move of many files to another volume takes time that grows with the square of the count: 1,000 files took 12 s and 4,000 took 175 s in a debug build. The journal check that runs per file is the likely place to start.
+- The result count in the search panel goes stale when hidden files are toggled or a name filter is typed after a search; the status bar's count is right.
+- Emptying the Trash in Finder leaves Tursora's own record of where those items came from until the next Empty Trash in Tursora.
+- Batch rename refuses a selection in which a name that would not change contains `:`.
+- ⌘-double-click on a file in the list view does nothing.
+- An empty row at the end of a Markdown table is not drawn in the preview.
+- `FolderMerge.lists` compares URLs including the trailing slash, and `ArchiveTree.packageBytes` adds member sizes without an overflow check. Both were seen by reading only; no failing input is known.
+- A bash or fish shell that reads a folder request in the instant before the request is withdrawn still moves the browser (D125).
+- `AppPreferences.Shortcut.conflictingMenuTitle` treats a Globe-key menu item as a plain one, as the recorder used to. Only tests call it with a menu.
+- After another application replaces the clipboard, panes already open keep showing a cut item dimmed until the next Cut or Copy in Tursora. Paste already moves nothing by then.
+- Turning **Show file extensions** on or off, zooming and changing previews still lose the vertical scroll position in the column view (by reading).
+- Return in the address bar checks the typed path on the main thread, so a path on a volume that no longer answers can block the window.
+- A ZIP that carries an access control list cannot be extracted onto exFAT or FAT, because the archive tool refuses, and nothing can be extracted into a folder that hands “deny delete” down to new items ([record](research/finder-archives.md)).
+- Thumbnails of ZIP entries that deny deletion keep their temporary bytes until the ZIP's session closes, not only until the thumbnail is made (D100) (by reading).
+- A smoke suite that runs last in a filtered run can leave its fixture in `$TMPDIR`.
 
 ## Search limits and follow-ups
 

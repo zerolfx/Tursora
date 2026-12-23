@@ -62,11 +62,16 @@ extension FileOperations {
             .appendingPathComponent(".tursora-export-\(UUID().uuidString)", isDirectory: true)
         try fm.createDirectory(at: staging, withIntermediateDirectories: false,
                                attributes: [.posixPermissions: 0o700])
-        defer { try? fm.removeItem(at: staging) }
+        defer { discardArchiveStorage(staging) }
         let copy = staging.appendingPathComponent(destination.lastPathComponent)
         try fm.copyItem(at: source, to: copy)
+        // The copy brings the source's access control list along, and one that
+        // denies deletion refuses the move below.
+        try? settleExtractedItem(copy, quarantine: nil, access: InheritedAccess(in: staging))
         // Same destination volume: no partially copied folder is published,
         // and an existing destination is never replaced by a file promise.
+        let lockedMode = unlockStagedFolder(copy.path)
         try fm.moveItem(at: copy, to: destination)
+        if let lockedMode { chmod(destination.path, lockedMode) }
     }
 }

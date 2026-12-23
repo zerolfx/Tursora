@@ -139,6 +139,9 @@ final class TabsController: NSViewController {
     @discardableResult
     func closeTab(at index: Int) -> Bool {
         guard pages.count > 1, pages.indices.contains(index) else { return false }
+        // Detaching the page would commit a name being typed when the page is
+        // already out of `pages`. Commit it while indices and window are valid.
+        pages[index].panes.forEach { $0.fileView.endRename(commit: true) }
         let previous = currentPage
         let page = pages.remove(at: index)
         page.panes.forEach { $0.addressBar.endEditing(returnFocus: false) }

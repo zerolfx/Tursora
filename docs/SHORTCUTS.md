@@ -12,7 +12,7 @@ Conflicts identify the current owner and keep the previous value. Clear or chang
 
 Command or Control combinations and function keys can be recorded; the File View alternatives additionally accept Return, Tab, Space and Escape combinations. Plain Escape cancels recording, so use Reset to restore an Escape default. Known macOS-reserved shortcuts are rejected. The recorder uses the active keyboard layout for characters, displays named special keys, and checks equivalent combinations using the current keyboard layout without rewriting literal punctuation. For example, Plus and Shift–Equals conflict on a US layout, but remain distinct when another layout places Plus on an unshifted key.
 
-Command bindings use AppKit's normal menu validation and responder chain, including standard editing commands in text fields. Control-only and function-key bindings pass through to text fields and SwiftTerm while typing, except the configured **Show/Hide Terminal** command, which remains available from the shell. File View alternatives only act while a file view — the list, the icon grid or a column — has focus. Native text editing, filename/path completion, arrow selection, dialog confirmation/cancellation, shell/readline controls and mouse/trackpad gestures remain owned by those native views; this catalog customizes Tursora's application commands.
+Command bindings use AppKit's normal menu validation and responder chain, including standard editing commands in text fields. Control-only and function-key bindings pass through to text fields and SwiftTerm while typing, except the configured **Show/Hide Terminal** command, which remains available from the shell. Read-only text, such as the Markdown preview, does not hold them back. File View alternatives only act while a file view — the list, the icon grid or a column — has focus. Native text editing, filename/path completion, arrow selection, dialog confirmation/cancellation, shell/readline controls and mouse/trackpad gestures remain owned by those native views; this catalog customizes Tursora's application commands.
 
 Return/Enter rename and Space Quick Look are separately listed alternatives to their menu commands. **Open Selection (Alternative)** is a third File View row and ships with no binding: give it Return and Return opens the selection — entering a folder, launching a file with its default application — instead of renaming. A key has one owner, so clear Rename's Return first; Rename then stays reachable from File ▸ Rename, the context menu and the slow double-click on an already-selected name. Rebound, Return does exactly what ⌘↓ does, which includes opening every item of a large selection at once. Control-Tab, Control-Shift-Tab, the nine tab positions and Command-Equals also have individually editable rows. Clearing a primary menu binding does not silently clear a separately listed alternative. **Use Groups** retains Control-Command-0; **Group By → None** has no factory binding, removing the former duplicate.
 
@@ -59,13 +59,13 @@ Right-click the running app's Dock icon for **New Window**, **Downloads** or **A
 | Item | Shortcut | Icon | Does |
 |---|---|---|---|
 | Undo / Redo | ⌘Z / ⇧⌘Z | `arrow.uturn.backward` / `.forward` | Window undo manager; each file operation is its own group |
-| Cut | ⌘X | `scissors` | App-wide cut state; cut rows drawn at 0.45 alpha |
-| Copy / Paste | ⌘C / ⌘V | `document.on.document` / `document.on.clipboard` | Paste = move if the pasteboard still matches the cut, else copy |
+| Cut | ⌘X | `scissors` | App-wide cut state; cut rows drawn at 0.45 alpha in every pane |
+| Copy / Paste | ⌘C / ⌘V | `document.on.document` / `document.on.clipboard` | Paste = move if the pasteboard still matches the cut, else copy; the cut ends once something has moved |
 | Move Items Here (⌥ alternate of Paste) | ⌥⌘V | — | Moves copied local file URLs; rejects archive sources; keeps newer clipboard content |
 | Deselect All (⌥ alternate of Select All) | ⌥⌘A | — | Clears selection only with file-view focus; closes dependent columns in Column mode |
 | Invert Selection | — (assignable) | — | Complements displayed selectable items in the focused view, excluding filtered items and group headings |
 | Select All | ⌘A | `character.textbox` | |
-| Copy to Other Pane / Move to Other Pane | ⇧⌘C / ⇧⌘M | — | Split only (Finder uses ⇧⌘C for Computer) |
+| Copy to Other Pane / Move to Other Pane | ⇧⌘C / ⇧⌘M | — | Split only, with an ordinary folder in the other pane (Finder uses ⇧⌘C for Computer) |
 
 ### View
 | Item | Shortcut | Icon | Does |
@@ -141,9 +141,9 @@ Each pane has its own visible address bar above its search and file content. Cli
 | Input | Effect |
 |---|---|
 | ⌘L / ⇧⌘G / click on empty bar space | Edit mode, path selected; placeholder "Type a folder path — ⌘L" |
-| Typing | Inline completion filled only while typing forward, tail selected; candidate list (max 8 rows) below the field |
+| Typing | Inline completion filled only while typing forward at the end of the text, tail selected; candidate list (max 8 rows) below the field |
 | ⇥ / ⇧⇥ | Accept the offered completion; otherwise normal focus move |
-| → | Accept the inline tail if present |
+| → / ⌘→ / ⌥→ / ⌃E / click past the text | Accept the inline tail if present |
 | ↓ / ↑ | Move the popup selection, wrapping |
 | Return | Accept a pending completion, then navigate; non-folder → beep |
 | Esc | Hides the popup if open, otherwise leaves edit mode |
@@ -219,7 +219,7 @@ Updates provides **Automatically check for updates** (daily, default on), **Auto
 
 With **Terminal panel** enabled, F4 and the toolbar **Terminal** button toggle a window-wide panel below the file panes; there is no footer status control. Toggling never starts a shell by itself.
 
-First opening starts an interactive shell in the active folder; inside a ZIP, it uses the original ZIP's containing folder rather than a temporary snapshot. The compact one-row header keeps the restart and hide controls; the confirmed shell folder, a pending directory request and errors are exposed through its tooltip and accessibility description. A zsh session follows navigation at its next empty prompt; other shells use **Restart in Current Folder**. Nothing types `cd` into the running session. F4, the toolbar toggle and the panel close button only hide the terminal; show it again to resume the same shell and output. Disabling terminal access in Settings hides existing sessions without stopping them; re-enable it to show them again.
+First opening starts an interactive shell in the active folder; inside a ZIP, it uses the original ZIP's containing folder rather than a temporary snapshot. The compact one-row header keeps the restart and hide controls; the confirmed shell folder, a pending directory request and errors are exposed through its tooltip and accessibility description. A zsh session follows navigation at an empty prompt at once, bash and fish at the next prompt they draw; other shells use **Restart in Current Folder**. Nothing types `cd` into the running session. F4, the toolbar toggle and the panel close button only hide the terminal; show it again to resume the same shell and output. Disabling terminal access in Settings hides existing sessions without stopping them; re-enable it to show them again.
 
 Restart, window close and application quit stop their owned sessions. Foreground, background or stopped jobs, and activity that cannot be established, require confirmation with **Cancel** as the default. Cancel leaves the session and current work intact. Application quit checks hidden terminals in every window before saving the final workspace or cancelling transfers. Sessions are not restored after quitting; detection limits and verification are in the [lifecycle record](research/terminal-session-lifecycle.md).
 

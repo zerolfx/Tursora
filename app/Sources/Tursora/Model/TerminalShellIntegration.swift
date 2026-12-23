@@ -76,7 +76,8 @@ enum TerminalShellIntegration {
         done
         unset _ts_TOKEN_startup
         # Byte-wise percent encoding: LC_ALL=C makes ${#s} and ${s:i:1} count
-        # octets, so a UTF-8 path encodes the way a file URL expects.
+        # octets, so a UTF-8 path encodes the way a file URL expects. bash 3.2
+        # sign-extends an octet above 7F, so only the last two digits count.
         _ts_TOKEN_osc7() {
           local LC_ALL=C
           local location="$PWD" encoded="" char hex index
@@ -84,23 +85,32 @@ enum TerminalShellIntegration {
             char="${location:index:1}"
             case "$char" in
               [A-Za-z0-9/._-]) encoded="$encoded$char" ;;
-              *) printf -v hex '%%%02X' "'$char"; encoded="$encoded$hex" ;;
+              *) printf -v hex '%02X' "'$char"; encoded="$encoded%${hex: -2}" ;;
             esac
           done
           printf '\033]7;file://%s%s\a' "$HOSTNAME" "$encoded"
         }
         # The request is data: it is read NUL-delimited, never run as a command.
         # A request is consumed only once it has been applied, so a manual cd
-        # afterwards is not undone at the next prompt.
+        # afterwards is not undone at the next prompt. The user's files may have
+        # set nounset, so a variable that can be unset is read with a default.
         _ts_TOKEN_apply() {
           local number target
           [ -r ROOT/request ] || return 0
           { IFS= read -r -d '' number && IFS= read -r -d '' target; } < ROOT/request || return 0
           case "$number" in ''|*[!0-9]*) return 0 ;; esac
           case "$target" in /*) ;; *) return 0 ;; esac
-          [ "$number" = "$_ts_TOKEN_last" ] && return 0
-          builtin cd -- "$target" 2>/dev/null && _ts_TOKEN_last="$number"
-          return 0
+          [ "$number" = "${_ts_TOKEN_last:-}" ] && return 0
+          if [ "$PWD" != "$target" ]; then
+            builtin cd -- "$target" 2>/dev/null || return 0
+          elif ! [ . -ef "$target" ]; then
+            # Another folder has taken the place of the one the shell is in.
+            # The cd makes OLDPWD this same path, so it is put back.
+            local previous="${OLDPWD:-}"
+            builtin cd -- "$target" 2>/dev/null || return 0
+            [ -z "$previous" ] || OLDPWD="$previous"
+          fi
+          _ts_TOKEN_last="$number"
         }
         _ts_TOKEN_prompt() {
           local _ts_TOKEN_status=$?
@@ -108,7 +118,7 @@ enum TerminalShellIntegration {
           _ts_TOKEN_osc7
           return $_ts_TOKEN_status
         }
-        if [ -n "$PROMPT_COMMAND" ]; then
+        if [ -n "${PROMPT_COMMAND:-}" ]; then
           PROMPT_COMMAND="$PROMPT_COMMAND"$'\n'"_ts_TOKEN_prompt"
         else
           PROMPT_COMMAND="_ts_TOKEN_prompt"

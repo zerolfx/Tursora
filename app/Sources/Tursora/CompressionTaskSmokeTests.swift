@@ -13,6 +13,7 @@ enum CompressionTaskSmokeTests: SmokeSuite {
                 fixture = root
                 progressChecks(root)
                 try await stagingChecks(root)
+                try await volumeAndProtectionChecks(root)
                 try await cancellationChecks(root)
                 try await sharedCancellationChecks(root)
                 try await browserChecks(root)
@@ -94,6 +95,42 @@ enum CompressionTaskSmokeTests: SmokeSuite {
             FileOperations.extract(archive: output, to: destination) { continuation.resume(with: $0) }
         }
         try require("the completed ZIP contains the exact input bytes", Data(contentsOf: extracted) == bytes)
+    }
+
+    /// The staged input keeps "everyone deny delete" from a folder such as
+    /// Documents, and FAT or exFAT refuse the exclusive rename that publishes.
+    @MainActor private static func volumeAndProtectionChecks(_ root: URL) async throws {
+        let fm = FileManager.default
+        let source = root.appendingPathComponent("Protected"), destination = root.appendingPathComponent("protected-output")
+        let nested = source.appendingPathComponent("nested.txt")
+        try fm.createDirectory(at: source, withIntermediateDirectories: false)
+        try fm.createDirectory(at: destination, withIntermediateDirectories: false)
+        try Data("protected bytes".utf8).write(to: nested)
+        func run(_ arguments: [String]) throws {
+            let tool = Process()
+            tool.executableURL = URL(fileURLWithPath: "/bin/chmod")
+            tool.arguments = arguments
+            tool.standardError = FileHandle.nullDevice
+            try tool.run()
+            tool.waitUntilExit()
+        }
+        defer { try? run(["-R", "-N", source.path, destination.path]) }
+        try run(["+a", "group:everyone deny delete", source.path, nested.path])
+        func compress() async -> (Result<URL, Error>, [String]) {
+            let task = TransferTask(sources: [source], destination: destination, kind: .compress)
+            let result = await self.compress(source, to: destination, task: task, options: ArchiveCompressionOptions())
+            return (result, ((try? fm.contentsOfDirectory(atPath: destination.path)) ?? []).sorted())
+        }
+        let (first, afterFirst) = await compress()
+        try require("a folder that denies deletion is compressed", (try? first.get())?.lastPathComponent == "Protected.zip", "\(first)")
+        try require("its protected staging copy is removed after success", afterFirst == ["Protected.zip"], "\(afterFirst)")
+
+        let native = ExclusiveRename.native
+        defer { ExclusiveRename.native = native }
+        ExclusiveRename.native = { _, _ in errno = ENOTSUP; return -1 }
+        let (second, afterSecond) = await compress()
+        try require("Compress publishes without RENAME_EXCL and still keeps the existing ZIP",
+                    (try? second.get())?.lastPathComponent == "Protected 2.zip" && afterSecond == ["Protected 2.zip", "Protected.zip"], "\(second) \(afterSecond)")
     }
 
     @MainActor private static func cancellationChecks(_ root: URL) async throws {

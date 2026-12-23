@@ -41,7 +41,7 @@ final class IconGridViewController: NSViewController, FileViewing, NSCollectionV
         set { collectionView.menu = newValue }
     }
     var cutURLs: Set<URL> = [] {
-        didSet { if cutURLs != oldValue { reloadData() } }
+        didSet { if model.lists(anyOf: cutURLs.symmetricDifference(oldValue)) { reloadData() } }
     }
 
     private(set) var iconSize: CGFloat = 64
@@ -120,9 +120,9 @@ final class IconGridViewController: NSViewController, FileViewing, NSCollectionV
     }
 
     private func indexPath(for url: URL) -> IndexPath? {
-        let target = url.standardizedFileURL
+        let target = url.itemPath
         for (s, g) in model.groups.enumerated() {
-            if let i = g.nodes.firstIndex(where: { $0.url.standardizedFileURL == target }) { return IndexPath(item: i, section: s) }
+            if let i = g.nodes.firstIndex(where: { $0.url.itemPath == target }) { return IndexPath(item: i, section: s) }
         }
         return nil
     }
@@ -241,7 +241,7 @@ final class IconGridViewController: NSViewController, FileViewing, NSCollectionV
     /// pass so the pane's own `select(urls:)` has already run.
     func restoreRename(_ state: InlineRenameState) {
         guard !isReadOnly, allowsRenaming,
-              let item = model.items.first(where: { $0.url.standardizedFileURL == state.url }) else { return }
+              let item = model.items.first(where: { $0.url.itemPath == state.url.itemPath }) else { return }
         beginRename(item: item)
         guard let target = renameTarget, let editor = target.field.currentEditor() else { return }
         editor.string = state.text
@@ -346,6 +346,9 @@ final class IconGridViewController: NSViewController, FileViewing, NSCollectionV
         if let previous = cell.thumbnailToken { thumbnailCanceller(previous); cell.thumbnailToken = nil }
         cell.configure(item: item, iconSize: iconSize, faded: cutURLs.contains(item.url), showsLocation: model.isSearchResults)
         cell.onDoubleClick = { [weak self] in self?.onOpen?(item) }
+        cell.onCommandDoubleClick = { [weak self] in
+            if item.isNavigable { self?.onOpenInNewTab?(item) } else { self?.onOpen?(item) }
+        }
         cell.onMiddleClick = { [weak self] in self?.onOpenInNewTab?(item) }
         if item.canAccess, showPreviews, iconSize >= ZoomLevel.previewThreshold, ThumbnailProvider.canPreview(item) {
             let scale = collectionView.window?.backingScaleFactor ?? 2
@@ -446,7 +449,9 @@ final class IconGridViewController: NSViewController, FileViewing, NSCollectionV
         renameTarget = nil
         let item = target.item
         let newName = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        if isReadOnly || !allowsRenaming || item.isArchiveEntry || !item.canAccess || newName.isEmpty || newName == item.name || newName.contains("/") {
+        // A name left alone is no rename, even one that trimming would change.
+        if isReadOnly || !allowsRenaming || item.isArchiveEntry || !item.canAccess || newName.isEmpty
+            || field.stringValue == item.name || newName == item.name || newName.contains("/") {
             field.stringValue = item.displayName
             return
         }
@@ -541,6 +546,7 @@ final class FileCollectionItem: NSCollectionViewItem {
     let label = NSTextField(wrappingLabelWithString: "")
     let locationLabel = NSTextField(wrappingLabelWithString: "")
     var onDoubleClick: (() -> Void)?
+    var onCommandDoubleClick: (() -> Void)?
     var onMiddleClick: (() -> Void)?
     private var iconSize: CGFloat = 64
     private(set) var thumbnailRequestID = UUID()
@@ -567,7 +573,10 @@ final class FileCollectionItem: NSCollectionViewItem {
         }
 
         override func mouseDown(with event: NSEvent) {
-            if event.clickCount == 2 { owner?.onDoubleClick?(); return }
+            if event.clickCount == 2 {
+                if event.modifierFlags.contains(.command) { owner?.onCommandDoubleClick?() } else { owner?.onDoubleClick?() }
+                return
+            }
             super.mouseDown(with: event)
         }
         override func otherMouseDown(with event: NSEvent) {

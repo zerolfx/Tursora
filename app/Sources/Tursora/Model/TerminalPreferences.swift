@@ -126,6 +126,19 @@ enum TerminalPreferences {
         var errorDescription: String? { message }
     }
 
+    /// The size field shows its value in the system locale, so `12,5` or local
+    /// digits must read back. The point form goes first: it works everywhere,
+    /// and a locale may use the point to group digits.
+    static func parseFontSize(_ text: String, locale: Locale = .current) -> Double? {
+        let text = text.trimmingCharacters(in: .whitespaces)
+        if let size = Double(text) { return size }
+        let formatter = NumberFormatter()
+        formatter.locale = locale
+        formatter.numberStyle = .decimal
+        formatter.usesGroupingSeparator = false
+        return formatter.number(from: text)?.doubleValue
+    }
+
     static func shellPathShapeError(_ path: String) -> String? {
         guard path.hasPrefix("/"), path.utf8.count <= 4096,
               !path.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else {

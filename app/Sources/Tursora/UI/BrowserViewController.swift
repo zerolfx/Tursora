@@ -5,6 +5,9 @@ import Quartz
 protocol BrowserHost: AnyObject {
     var places: PlacesModel { get }
     var isSplit: Bool { get }
+    /// The other pane shows a folder that takes files: not search results, a
+    /// ZIP or the Trash.
+    var canTransferToOtherPane: Bool { get }
     func openInNewTab(_ url: URL, activate: Bool)
     func openInNewWindow(_ url: URL)
     func openInOtherPane(_ url: URL)
@@ -58,7 +61,9 @@ final class BrowserViewController: NSViewController, NSMenuDelegate, NSMenuItemV
     var usesGroups: Bool { model.groupKey != .none }
 
     /// ⌘X state is app-wide: cut in one tab, paste in another.
-    static var cutState: (changeCount: Int, urls: [URL])?
+    static var cutState: (changeCount: Int, urls: [URL])? {
+        didSet { NotificationCenter.default.post(name: .tursoraCutStateChanged, object: nil) }
+    }
 
     var onLocationChanged: ((URL) -> Void)?
     /// Includes pending navigation, before a ZIP has finished preparing.
@@ -66,11 +71,22 @@ final class BrowserViewController: NSViewController, NSMenuDelegate, NSMenuItemV
     /// The pane took focus or was clicked — the tab page activates it.
     var onFocus: (() -> Void)?
 
-    let searchSession = SearchSession()
+    let searchSession: SearchSession
     let searchPanel = SearchPanelController()
     var isSearching = false
-    var searchReloadCompletions: [() -> Void] = []
-    var searchSelection: [URL] = []
+    /// See BrowserViewRestoration.swift for the rules of these five.
+    var restoration: ViewRestoration?
+    /// What the listing now replacing the rows is to put back; nil when they
+    /// belong to the folder the pane has left.
+    var arrivingView: ArrivingView?
+    var isReplacingRows = false
+    /// Old path → new URL for items the rows on screen still show under their
+    /// old names, so the selection follows them instead of being dropped. The
+    /// path as it is: `standardizedFileURL` answers differently once the old
+    /// name is gone.
+    var pendingRenames: [String: URL] = [:]
+    /// The new paths among them that the listing now running may have missed.
+    var renamedSinceListing: Set<String> = []
     var searchPanelHeight: NSLayoutConstraint?
     private(set) var currentURL: URL?
     private var workspaceNavigationURL: URL
@@ -148,7 +164,9 @@ final class BrowserViewController: NSViewController, NSMenuDelegate, NSMenuItemV
     private var refreshDebounce: DispatchWorkItem?
 
     init(provider: FileProvider, initialURL: URL,
-         viewPropertiesStore: DirectoryViewPropertiesStore = .shared) {
+         viewPropertiesStore: DirectoryViewPropertiesStore = .shared,
+         searchBackend: SearchBackend = LocalSearchBackend()) {
+        searchSession = SearchSession(backend: searchBackend)
         workspaceNavigationURL = ArchiveWorkspace.shared.logicalURL(for: initialURL)
         self.viewPropertiesStore = viewPropertiesStore
         let initialProperties = viewPropertiesStore.properties(forKey: Self.persistenceKey(for: initialURL))
@@ -185,18 +203,24 @@ final class BrowserViewController: NSViewController, NSMenuDelegate, NSMenuItemV
         case .columns: fileView = columnView
         case .details: break
         }
+        setCutMarkers(Self.liveCutURLs)
         contextMenu.delegate = self
         statusBar.onZoomChanged = { [weak self] index in self?.setZoomIndex(index) }
         NotificationCenter.default.addObserver(self, selector: #selector(directoriesChanged(_:)),
                                                name: .tursoraDirectoriesChanged, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(cutStateChanged(_:)),
+                                               name: .tursoraCutStateChanged, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(workspaceScrollChanged(_:)),
                                                name: NSView.boundsDidChangeNotification, object: nil)
 
         model.onChange = { [weak self] in
             guard let self else { return }
-            let selected = self.fileView.selectedItems.map(\.url)
-            self.fileView.reloadData()
-            self.fileView.select(urls: selected)
+            // Folder counts and sizes arrive while the user reads. They leave
+            // the rows where they are, and columns show neither.
+            let metricsOnly = self.model.isApplyingFolderMetrics
+            if !metricsOnly || self.viewMode != .columns || self.model.sortKey == .size {
+                self.redrawing(keepingPosition: metricsOnly) { self.fileView.reloadData() }
+            }
             self.errorLabel.isHidden = self.lastError == nil
             self.updateStatus()
             self.persistViewProperties()
@@ -214,6 +238,8 @@ final class BrowserViewController: NSViewController, NSMenuDelegate, NSMenuItemV
             self.dismissLocationNotice()
             self.host?.contentsDidChange(in: self)
         }
+        model.onListingWillArrive = { [weak self] in self?.listingWillArrive() }
+        model.onListingDidArrive = { [weak self] in self?.listingDidArrive() }
         observeViewProperties()
         // Deferred so the owner can wire onLocationChanged first.
         DispatchQueue.main.async { [weak self] in
@@ -254,15 +280,18 @@ final class BrowserViewController: NSViewController, NSMenuDelegate, NSMenuItemV
     }
 
     /// FSEvents reports real paths (/private/var/…) even when we watch through
-    /// a symlink (/var/…), so compare with symlinks resolved on both sides.
-    private func isDisplaying(_ path: String) -> Bool {
+    /// a symlink (/var/…), so compare with symlinks resolved on both sides. The
+    /// changed item can be a link itself, which resolves to somewhere else, or
+    /// be gone, which resolves to nothing; its folder is resolved apart from it.
+    func isDisplaying(_ path: String) -> Bool {
+        let item = URL(fileURLWithPath: path)
+        let real = item.resolvingSymlinksInPath().path
+        let parent = item.deletingLastPathComponent().resolvingSymlinksInPath().path
         if isSearching, let root = searchSession.request?.effectiveRootURL.resolvingSymlinksInPath().path {
-            let real = URL(fileURLWithPath: path).resolvingSymlinksInPath().path
-            return real == root || real.hasPrefix(root == "/" ? "/" : root + "/")
+            return [real, parent].contains { $0 == root || $0.hasPrefix(root == "/" ? "/" : root + "/") }
         }
-        let real = URL(fileURLWithPath: path).resolvingSymlinksInPath().path
         let dirs = Set(displayedDirectories.map { $0.resolvingSymlinksInPath().path })
-        return dirs.contains(real) || dirs.contains((real as NSString).deletingLastPathComponent)
+        return dirs.contains(real) || dirs.contains((real as NSString).deletingLastPathComponent) || dirs.contains(parent)
     }
 
     /// FSEvents saw changes; refresh if any touch what this pane shows.
@@ -271,16 +300,15 @@ final class BrowserViewController: NSViewController, NSMenuDelegate, NSMenuItemV
         scheduleRefresh()
     }
 
-    /// Old URL → new URL for items renamed since the last refresh, so the
-    /// selection follows them instead of being dropped.
-    private var pendingRenames: [URL: URL] = [:]
-
     @objc private func directoriesChanged(_ note: Notification) {
         guard let dirs = note.userInfo?["directories"] as? [URL],
               dirs.contains(where: { isDisplaying($0.standardizedFileURL.path) }) else { return }
-        if let from = note.userInfo?["renamedFrom"] as? URL, let to = note.userInfo?["renamedTo"] as? URL,
-           isDisplaying(from.deletingLastPathComponent().path) {
-            pendingRenames[from.standardizedFileURL] = to.standardizedFileURL
+        if let renames = note.userInfo?["renames"] as? [URL: URL] {
+            let new = Dictionary(renames.map { ($0.key.path, $0.value) }, uniquingKeysWith: { first, _ in first })
+            // An item renamed twice before the refresh goes on to its last name.
+            pendingRenames = pendingRenames.mapValues { new[$0.path] ?? $0 }.merging(new) { earlier, _ in earlier }
+            if let wanted = restoration?.selection { restoration?.selection = wanted.map { new[$0.path] ?? $0 } }
+            renamedSinceListing.formUnion(new.values.map(\.path))
         }
         scheduleRefresh()
     }
@@ -293,24 +321,26 @@ final class BrowserViewController: NSViewController, NSMenuDelegate, NSMenuItemV
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
-    /// A reload that keeps what the user has selected and where they scrolled —
-    /// for changes that happened *around* them, not ones they asked for.
+    /// Lists again after a change *around* the user, not one they asked for.
     func refreshPreservingSelection() {
         if !isSearching, !model.isSearchResults, let currentURL,
            Self.persistenceKey(for: currentURL) != viewPropertiesKey {
             load(currentURL)
             return
         }
-        let renames = pendingRenames
-        pendingRenames = [:]
-        let urls = fileView.selectedItems.map { renames[$0.url.standardizedFileURL] ?? $0.url }
-        let offset = fileView.scrollOffset
-        model.reload { [weak self] in
-            guard let self else { return }
-            self.fileView.select(urls: urls)
-            self.fileView.scrollOffset = offset
-            self.schedulePendingRename()
+        // Another listing now would replace the navigation's own, whose
+        // completion restores the view and selects what was asked for.
+        if !isSearching, !model.isSearchResults, currentURL != nil, !isShowingCurrentListing {
+            scheduleRefresh()
+            return
         }
+        relist()
+    }
+
+    /// Whether the rows on screen are the current location's. They are still
+    /// the previous folder's while a listing is in flight.
+    var isShowingCurrentListing: Bool {
+        currentURL != nil && model.listedURL?.standardizedFileURL == currentURL?.standardizedFileURL
     }
 
     /// Archive locations, browsed or still being prepared, never accept edits or drops.
@@ -620,7 +650,9 @@ final class BrowserViewController: NSViewController, NSMenuDelegate, NSMenuItemV
         let token = ArchiveWorkspace.shared.materialize(wanted.map(\.url)) { [weak self] result in
             guard let self, self.quickLookRequest?.locations == locations else { return }
             self.quickLookRequest = nil
-            guard case .success = result else { return }
+            // Nothing brought, nothing to redraw: the panel would only ask for
+            // the same entry again, without end.
+            guard case .success(let brought) = result, !brought.urls.isEmpty else { return }
             self.quickLookRefreshesForTesting += 1
             if QLPreviewPanel.sharedPreviewPanelExists(), let panel = QLPreviewPanel.shared(), panel.isVisible {
                 panel.reloadData()
@@ -658,8 +690,7 @@ final class BrowserViewController: NSViewController, NSMenuDelegate, NSMenuItemV
         watcher = nil
         lastError = nil
         errorLabel.isHidden = true
-        pendingSelection = nil
-        pendingReveal = nil
+        restoration = nil
         cancelPendingRename()
     }
 
@@ -678,7 +709,7 @@ final class BrowserViewController: NSViewController, NSMenuDelegate, NSMenuItemV
     func reveal(_ items: [URL], in directory: URL) {
         navigate(to: directory)
         guard !items.isEmpty else { return }
-        pendingReveal = (directory.standardizedFileURL, items)
+        selectWhenListed(items, in: directory)
     }
 
     /// `remounting` opens a ZIP whatever the ZIP-browsing preference: for a
@@ -699,8 +730,7 @@ final class BrowserViewController: NSViewController, NSMenuDelegate, NSMenuItemV
         workspaceNavigationURL = logical
         navigationGeneration += 1
         let generation = navigationGeneration
-        pendingSelection = nil
-        pendingReveal = nil
+        restoration = nil
         cancelPendingRename()
         isPreparingArchive = false
         syncReadOnly()
@@ -753,6 +783,8 @@ final class BrowserViewController: NSViewController, NSMenuDelegate, NSMenuItemV
     /// was recorded — and shown without adding to history.
     private func showHistoryLocation(_ url: URL, returningTo slot: Int) {
         pendingWorkspaceView = nil
+        // Left by a navigation whose listing never arrived.
+        restoration = nil
         let workspace = ArchiveWorkspace.shared
         guard workspace.session(for: url) == nil, let archive = workspace.archiveURL(containing: url) else {
             load(url)
@@ -946,10 +978,10 @@ final class BrowserViewController: NSViewController, NSMenuDelegate, NSMenuItemV
 
     func goUp() {
         guard let location = currentURL ?? failedArchive?.source ?? openingArchive?.source, canGoUp else { return }
-        let leftName = location.lastPathComponent
-        navigate(to: location.deletingLastPathComponent())
+        let parent = location.deletingLastPathComponent()
+        navigate(to: parent)
         // Coming up out of a folder, the folder we left is the natural selection.
-        pendingSelection = leftName
+        selectWhenListed([location], in: parent)
     }
 
     func goHome() { navigate(to: provider.homeURL) }
@@ -997,13 +1029,11 @@ final class BrowserViewController: NSViewController, NSMenuDelegate, NSMenuItemV
             showHistoryLocation(currentURL, returningTo: history.index)
             return
         }
-        if isSearching { restartSearch(); return }
-        if let currentURL, Self.persistenceKey(for: currentURL) != viewPropertiesKey {
+        if !isSearching, let currentURL, Self.persistenceKey(for: currentURL) != viewPropertiesKey {
             load(currentURL)
             return
         }
-        saveViewState()
-        model.reload { [weak self] in self?.restoreViewState() }
+        relist()
     }
 
     var showsHiddenFiles: Bool {
@@ -1031,15 +1061,9 @@ final class BrowserViewController: NSViewController, NSMenuDelegate, NSMenuItemV
     /// Reveals a newly created item and waits for listing refreshes before editing.
     func selectAndRenameCreatedFolder(_ url: URL) {
         if isFiltering { nameFilter = "" }
-        pendingSelection = url.lastPathComponent
-        armPendingRename(url)
-        model.reload { [weak self] in self?.restoreViewState() }
-    }
-
-    private func armPendingRename(_ url: URL) {
         pendingRenameURL = url.standardizedFileURL
         pendingRenameAttempts = 0
-        schedulePendingRename()
+        reloadSelectingURLs([url])
     }
 
     func cancelPendingRename() {
@@ -1051,10 +1075,15 @@ final class BrowserViewController: NSViewController, NSMenuDelegate, NSMenuItemV
     /// Visible to the smoke suite, which has to know whether to keep waiting.
     var hasPendingRename: Bool { pendingRenameURL != nil }
 
-    /// Push the attempt back past the listing that just arrived. A settling
-    /// reload costs no attempt — only a try that failed to open an editor does.
+    /// The name waits for a listing, however long that takes, and opens once
+    /// they stop arriving. One that does not show the item ends the wait. A
+    /// listing costs no attempt — only a try that failed to open an editor does.
+    func settlePendingRename() {
+        guard let url = pendingRenameURL else { return }
+        if model.node(for: url) == nil { cancelPendingRename() } else { schedulePendingRename() }
+    }
+
     private func schedulePendingRename() {
-        guard pendingRenameURL != nil else { return }
         pendingRenameWork?.cancel()
         let work = DispatchWorkItem { [weak self] in self?.startPendingRename() }
         pendingRenameWork = work
@@ -1064,8 +1093,10 @@ final class BrowserViewController: NSViewController, NSMenuDelegate, NSMenuItemV
     private func startPendingRename() {
         pendingRenameWork = nil
         guard let url = pendingRenameURL else { return }
+        // With something else selected, the user has moved on.
         guard canModifyCurrentLocation, view.window != nil,
-              url.deletingLastPathComponent().standardizedFileURL == currentURL?.standardizedFileURL,
+              url.deletingLastPathComponent().itemPath == currentURL?.itemPath,
+              fileView.selectedItems.map(\.url.itemPath) == [url.itemPath],
               let node = model.node(for: url) else { cancelPendingRename(); return }
         fileView.beginRename(item: node.item)
         if fileView.isRenaming { cancelPendingRename(); return }
@@ -1144,6 +1175,8 @@ final class BrowserViewController: NSViewController, NSMenuDelegate, NSMenuItemV
             return canModifySelectedItems && hasSelection && !isBrowsingTrash
         case #selector(deletePermanently(_:)):
             return canModifySelectedItems && hasSelection
+        case #selector(ctxDeletePermanently(_:)):
+            return canModifySelectedItems && !contextTargets(for: item).isEmpty
         case #selector(renameSelection(_:)):
             // Finder switches this row to "Rename N Items…" for a multi-selection.
             let count = fileView.selectedItems.count
@@ -1169,8 +1202,14 @@ final class BrowserViewController: NSViewController, NSMenuDelegate, NSMenuItemV
             item.state = (item.representedObject as? String) == groupKey.rawValue ? .on : .off; return true
         case #selector(zoomIn(_:)):  return zoomIndex < ZoomLevel.sizes(for: viewMode).count - 1
         case #selector(zoomOut(_:)): return zoomIndex > 0
-        case #selector(copyToOtherPane(_:)): return canPreviewSelection && host?.isSplit == true
-        case #selector(moveToOtherPane(_:)): return canModifySelectedItems && hasSelection && host?.isSplit == true
+        case #selector(copyToOtherPane(_:)): return canPreviewSelection && host?.canTransferToOtherPane == true
+        case #selector(moveToOtherPane(_:)):
+            return canModifySelectedItems && hasSelection && host?.canTransferToOtherPane == true
+        case #selector(ctxCopyToOtherPane(_:)):
+            return contextTargets(for: item).contains(where: \.canAccess) && host?.canTransferToOtherPane == true
+        case #selector(ctxMoveToOtherPane(_:)): return canModifySelectedItems && host?.canTransferToOtherPane == true
+        case #selector(getInfo(_:)), #selector(getSummaryInfo(_:)): return !infoTargets.isEmpty
+        case #selector(showInspector(_:)): return !isBrowsingArchive
         case #selector(paste(_:)):
             return canModifyCurrentLocation && NSPasteboard.general.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true])
         case #selector(putBackSelection(_:)):
@@ -1210,11 +1249,6 @@ final class BrowserViewController: NSViewController, NSMenuDelegate, NSMenuItemV
     }
 
     // MARK: - Context menu
-
-    private var pendingSelection: String?
-    /// Items to select once `directory` is listed: what another application
-    /// asked Tursora to show (D115). Cleared by any later navigation.
-    private var pendingReveal: (directory: URL, items: [URL])?
 
     /// A result batch can move rows while a menu tracks. Keep the exact items
     /// used to construct that menu, rather than resolving its clicked row again.
@@ -1448,7 +1482,14 @@ final class BrowserViewController: NSViewController, NSMenuDelegate, NSMenuItemV
         presentBatchRename(for: targets)
     }
     @objc private func ctxDuplicate(_ s: Any?) { selectContextTargets(contextTargets(for: s)); duplicate(nil) }
-    @objc private func ctxTrash(_ s: Any?) { trash(contextTargets(for: s).map(\.url)) }
+    @objc private func ctxTrash(_ s: Any?) {
+        let targets = contextTargets(for: s)
+        guard !targets.isEmpty else { return }
+        // `trash` then selects the item after these, not after the old selection.
+        selectContextTargets(targets)
+        trash(targets.map(\.url))
+    }
+    @objc private func ctxDeletePermanently(_ s: Any?) { deleteImmediately(contextTargets(for: s).map(\.url)) }
     @objc private func ctxCut(_ s: Any?) { putOnPasteboard(contextTargets(for: s).map(\.url), cut: true) }
     @objc private func ctxCopy(_ s: Any?) {
         if isBrowsingArchive { copyArchiveItems(contextTargets(for: s)); return }
@@ -1491,6 +1532,7 @@ final class BrowserViewController: NSViewController, NSMenuDelegate, NSMenuItemV
         let pb = NSPasteboard.general
         pb.clearContents()
         pb.setString(contextTargets(for: s).map(\.url.path).joined(separator: "\n"), forType: .string)
+        Self.cutState = nil // A cut has just left the clipboard.
     }
     @objc private func ctxToggleFavourite(_ s: Any?) {
         guard !isBrowsingArchive else { return }
@@ -1549,7 +1591,7 @@ final class BrowserViewController: NSViewController, NSMenuDelegate, NSMenuItemV
         row("Copy", #selector(ctxCopy(_:)), symbol: "document.on.document|doc.on.doc")
         row(items.count == 1 ? "Copy Path" : "Copy Paths", #selector(ctxCopyPath(_:)))
         menu.addItem(.separator())
-        row("Delete Immediately…", #selector(deletePermanently(_:)), symbol: "trash")
+        row("Delete Immediately…", #selector(ctxDeletePermanently(_:)), symbol: "trash")
         row(TrashLocation.emptyTrashMenuTitle, #selector(emptyTrash(_:)), enabled: canEmptyTrash, symbol: "trash.slash")
         return menu
     }
@@ -1582,10 +1624,12 @@ final class BrowserViewController: NSViewController, NSMenuDelegate, NSMenuItemV
         let changingDirectory = !sameLocation || retargeted
         if retargeted {
             history.recordViewState(selectedName: nil, scrollOffset: 0)
-            pendingSelection = nil
+            model.disownListing()
+            restoration = nil
             cancelPendingRename()
         }
         if changingDirectory { pendingRenames = [:] }
+        renamedSinceListing = []
         currentURL = url
         // Before the listing starts: a ZIP on screen is never let go (D103).
         ArchiveWorkspace.shared.setDisplayed(url, by: self)
@@ -1607,7 +1651,6 @@ final class BrowserViewController: NSViewController, NSMenuDelegate, NSMenuItemV
         prefetchRequest?.cancel()
         prefetchRequest = nil
         model.load(url) { [weak self] in
-            self?.restoreViewState()
             self?.startArchivePrefetch(for: url)
         }
         onLocationChanged?(url)
@@ -1641,26 +1684,12 @@ final class BrowserViewController: NSViewController, NSMenuDelegate, NSMenuItemV
     }
 
     private func saveViewState() {
-        guard !isSearching, !model.isSearchResults else { return }
+        guard !isSearching, !model.isSearchResults, isShowingCurrentListing else { return }
         history.recordViewState(selectedName: fileView.selectedItems.first?.name,
                                 scrollOffset: fileView.scrollOffset)
     }
 
-    private func restoreViewState() {
-        if restorePendingWorkspaceView() { return }
-        if let reveal = pendingReveal {
-            pendingReveal = nil
-            if currentURL?.standardizedFileURL == reveal.directory {
-                fileView.select(urls: reveal.items)
-                return
-            }
-        }
-        if let pendingSelection {
-            self.pendingSelection = nil
-            fileView.select(name: pendingSelection)
-            schedulePendingRename()
-            return
-        }
+    func restoreHistoryView() {
         guard let entry = history.current else { return }
         // Offset first, then the selection. The offset is restored whether or
         // not something was selected — with a selection it used to be skipped,

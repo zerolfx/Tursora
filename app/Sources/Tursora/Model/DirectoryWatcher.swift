@@ -50,7 +50,7 @@ final class DirectoryWatcher {
 extension Notification.Name {
     /// Posted after an in-app file operation with userInfo["directories"]: [URL]
     /// so every pane showing one of them refreshes at once, without waiting
-    /// for FSEvents.
+    /// for FSEvents. Renames add userInfo["renames"]: [URL: URL], old to new.
     static let tursoraDirectoriesChanged = Notification.Name("tursora.directoriesChanged")
 }
 
@@ -58,11 +58,17 @@ enum DirectoryChanges {
     /// `renamed` lets listeners follow an item to its new name (a pane keeps
     /// it selected, an Info window keeps showing it).
     static func post(_ urls: [URL], renamed: (from: URL, to: URL)? = nil) {
+        post(urls, renames: renamed.map { [$0] } ?? [])
+    }
+
+    /// The renames of one operation travel together. In a chain or a swap one
+    /// item's new name is another's old one, so applying them one by one would
+    /// carry an item past its own new name.
+    static func post(_ urls: [URL], renames: [(from: URL, to: URL)]) {
         let dirs = Set(urls.map { $0.standardizedFileURL })
         var info: [String: Any] = ["directories": Array(dirs)]
-        if let renamed {
-            info["renamedFrom"] = renamed.from
-            info["renamedTo"] = renamed.to
+        if !renames.isEmpty {
+            info["renames"] = Dictionary(renames.map { ($0.from, $0.to) }, uniquingKeysWith: { first, _ in first })
         }
         NotificationCenter.default.post(name: .tursoraDirectoriesChanged, object: nil, userInfo: info)
     }

@@ -106,6 +106,18 @@ enum MarkdownRendererSmokeTests: SmokeSuite {
         let multi = MarkdownRenderer.render("- para one\n\n  para two\n")
         check("a list item made of several blocks is marked once",
               multi.string.components(separatedBy: "•").count == 2, multi.string.debugDescription)
+
+        // The item goes on after a list nested in it, so the block before the
+        // continuation belongs to another item.
+        let resumed = MarkdownRenderer.render("1. Step one:\n   - detail\n\n   More text.\n2. Step two\n")
+        check("text after a nested list does not repeat the item's number",
+              resumed.string == "1.\tStep one:\n•\tdetail\nMore text.\n2.\tStep two", resumed.string.debugDescription)
+        let resumedRange = (resumed.string as NSString).range(of: "More text.")
+        let resumedStyle = resumed.attribute(.paragraphStyle, at: resumedRange.location, effectiveRange: nil) as? NSParagraphStyle
+        check("and lines up under the item's text", resumedStyle?.firstLineHeadIndent == resumedStyle?.headIndent
+              && (resumedStyle?.headIndent ?? 0) > 0, "\(resumedStyle?.firstLineHeadIndent ?? -1)")
+        let resumedBullet = MarkdownRenderer.render("- outer\n  - inner\n\n  more\n- last\n")
+        check("nor its bullet", resumedBullet.string.components(separatedBy: "•").count == 4, resumedBullet.string.debugDescription)
     }
 
     /// Block styling used to be applied over the whole block after the inline
@@ -142,6 +154,16 @@ enum MarkdownRendererSmokeTests: SmokeSuite {
         check("and the heading size still applies to it",
               font(emphasised, "Why")?.pointSize == theme.headingSizes[1],
               "\(font(emphasised, "Why")?.pointSize ?? -1)")
+
+        let header = MarkdownRenderer.render("| `--flag` | *Meaning* | Plain |\n|---|---|---|\n| a | b | c |\n")
+        let plain = font(header, "Plain")
+        check("a plain table header is semibold",
+              plain?.fontName == NSFont.systemFont(ofSize: theme.bodySize, weight: .semibold).fontName, plain?.fontName ?? "nil")
+        check("inline code in a table header keeps a monospaced face",
+              font(header, "--flag")?.isFixedPitch == true, font(header, "--flag")?.fontName ?? "nil")
+        check("emphasis in a table header survives",
+              font(header, "Meaning").map { NSFontManager.shared.traits(of: $0).contains(.italicFontMask) } ?? false,
+              font(header, "Meaning")?.fontName ?? "nil")
     }
 
     private static func codeAndQuote() {
@@ -191,6 +213,51 @@ enum MarkdownRendererSmokeTests: SmokeSuite {
             }
         }
         check("two adjacent tables stay two tables", tables.count == 2, "\(tables.count)")
+
+        // The parser emits nothing for a blank cell, and a text table does not
+        // keep the place of a missing one: the rest of the row slides left.
+        func positions(_ source: String) -> [[String]] {
+            let text = MarkdownRenderer.render(source)
+            var tables: [NSTextTable] = []
+            var found: [[String]] = []
+            text.enumerateAttribute(.paragraphStyle, in: NSRange(location: 0, length: text.length)) { value, _, _ in
+                for case let cell as NSTextTableBlock in (value as? NSParagraphStyle)?.textBlocks ?? [] {
+                    if tables.last !== cell.table { tables.append(cell.table); found.append([]) }
+                    found[found.count - 1].append("\(cell.startingRow),\(cell.startingColumn)")
+                }
+            }
+            return found
+        }
+        func full(_ rows: Int, _ columns: Int) -> [String] { (0..<rows).flatMap { row in (0..<columns).map { "\(row),\($0)" } } }
+        for (label, source, expected) in [
+            ("corner", "|  | Mac | Linux |\n|---|---|---|\n| a | 1 | 2 |\n", [full(2, 3)]),
+            ("middle cell", "| A | B | C |\n|---|---|---|\n| 1 |  | 3 |\n", [full(2, 3)]),
+            ("last cell", "| A | B | C |\n|---|---|---|\n| 1 | 2 |  |\n", [full(2, 3)]),
+            ("header", "|  |  |\n|---|---|\n| 1 | 2 |\n", [full(2, 2)]),
+            ("row", "| A | B |\n|---|---|\n|  |  |\n| 1 | 2 |\n", [full(3, 2)]),
+            ("end and start of adjacent tables", "| A | B |\n|---|---|\n| 1 |  |\n\n|  | D |\n|---|---|\n| 3 | 4 |\n\nafter\n", [full(2, 2), full(2, 2)]),
+        ] {
+            let found = positions(source)
+            check("a blank \(label) keeps its place in the table", found == expected, "\(found)")
+        }
+        let blank = MarkdownRenderer.render("| A | B | C |\n|---|---|---|\n| 1 |  | 3 |\n")
+        let view = MarkdownTextView()
+        view.frame = NSRect(x: 0, y: 0, width: 400, height: 200)
+        view.textStorage?.setAttributedString(blank)
+        func left(of needle: String) -> CGFloat {
+            guard let layout = view.layoutManager, let container = view.textContainer else { return -1 }
+            layout.ensureLayout(for: container)
+            let range = (blank.string as NSString).range(of: needle)
+            return layout.boundingRect(forGlyphRange: layout.glyphRange(forCharacterRange: range, actualCharacterRange: nil), in: container).minX
+        }
+        check("the cell after a blank one is drawn under its own heading",
+              abs(left(of: "3") - left(of: "C")) < 1 && left(of: "3") > left(of: "B"), "3 at \(left(of: "3")), C at \(left(of: "C"))")
+        // A row may leave out its trailing cells, so a short document can name
+        // a table with hundreds of thousands of blank ones.
+        let sparse = "|" + String(repeating: "a|", count: 400) + "\n|" + String(repeating: "-|", count: 400) + "\n"
+            + String(repeating: "x\n", count: 400)
+        let bounded = MarkdownRenderer.render(sparse).length
+        check("a table that is nearly all blank is not filled in without limit", bounded < 60_000, "\(bounded)")
 
         let cellA = (out.string as NSString).range(of: "A")
         let alignment = (out.attribute(.paragraphStyle, at: cellA.location, effectiveRange: nil) as? NSParagraphStyle)?.alignment

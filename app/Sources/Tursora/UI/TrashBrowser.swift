@@ -125,9 +125,10 @@ extension BrowserViewController {
     /// re-trashes through `FileOperations.trash`, which would send a fixture
     /// item to the real `~/.Trash` during a check.
     private func registerPutBackUndo(_ pairs: [(trashed: URL, origin: URL)],
-                                     returningToTrash: Bool, actionName: String) {
+                                     returningToTrash: Bool, actionName: String,
+                                     on manager: UndoManager? = nil) {
         guard !pairs.isEmpty else { return }
-        registerUndo(actionName: actionName) { me, _ in
+        registerUndo(on: manager, actionName: actionName) { me, undo in
             var done: [(trashed: URL, origin: URL)] = []
             for pair in pairs {
                 let source = returningToTrash ? pair.origin : pair.trashed
@@ -144,7 +145,7 @@ extension BrowserViewController {
                     me.report(error, context: "undo put back")
                 }
             }
-            me.registerPutBackUndo(done, returningToTrash: !returningToTrash, actionName: actionName)
+            me.registerPutBackUndo(done, returningToTrash: !returningToTrash, actionName: actionName, on: undo)
             me.reloadSelectingURLs(returningToTrash ? done.map(\.trashed) : [])
             DirectoryChanges.post(me.affectedDirectories(pairs))
         }
@@ -198,20 +199,21 @@ extension BrowserViewController {
         guard !items.isEmpty else { completion?(); return }
         statusBar.beginBusy()
         let window = view.window
-        DispatchQueue.global(qos: .userInitiated).async {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             var failures: [FileOperations.Failure] = []
             for item in items {
                 do { try FileManager.default.removeItem(at: item) }
                 catch { failures.append(.init(url: item, error: error)) }
             }
-            DispatchQueue.main.async { [weak self] in
-                TrashOrigins.shared.forgetAll(under: trash)
-                guard let self else { completion?(); return }
-                self.statusBar.endBusy()
+            DispatchQueue.main.async {
+                // What could not be erased, or was trashed meanwhile, is still
+                // there and keeps its origin.
+                TrashOrigins.shared.pruneMissing(under: trash)
                 if SmokeTest.isRequested {
                     print("   emptied trash: \(items.count - failures.count) of \(items.count) removed")
                 }
-                self.reload()
+                self?.statusBar.endBusy()
+                self?.reload()
                 DirectoryChanges.post([trash])
                 FileOperations.report(failures, in: window)
                 completion?()

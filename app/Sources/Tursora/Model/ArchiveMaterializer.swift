@@ -335,7 +335,7 @@ final class ArchiveMaterializer: @unchecked Sendable {
         let staging = storageURL.appendingPathComponent(".tursora-stage-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: false,
                                                 attributes: [.posixPermissions: 0o700])
-        defer { try? FileManager.default.removeItem(at: staging) }
+        defer { FileOperations.discardArchiveStorage(staging) }
 
         var outcome: [String: State] = [:]
         var confirmed = Set<String>()
@@ -401,9 +401,10 @@ final class ArchiveMaterializer: @unchecked Sendable {
         // *either* path, and staging sits under `$TMPDIR`, which is under
         // `/var` — itself a symbolic link.
         let stagingRealPath = Self.realPath(staging.path)
+        var openedFolders = Set<String>()
         for path in confirmed.sorted() {
             try cancellation?.checkCancellation()
-            outcome[path] = publish(path, fromStaging: stagingRealPath)
+            outcome[path] = publish(path, fromStaging: stagingRealPath, openedFolders: &openedFolders)
         }
         return outcome
     }
@@ -412,24 +413,48 @@ final class ArchiveMaterializer: @unchecked Sendable {
     /// `realpath` spellings. No-follow is what stops a staged file being
     /// published through a symbolic link into somewhere outside the root —
     /// extracting into empty staging bypassed bsdtar's own check (measured).
-    private func publish(_ path: String, fromStaging stagingRealPath: String) -> State {
+    private func publish(_ path: String, fromStaging stagingRealPath: String, openedFolders: inout Set<String>) -> State {
         guard tree.isReachable(path) else { return .failed("It sits under a link or inside a package.") }
+        Self.openFolders(above: path, in: stagingRealPath, opened: &openedFolders)
         let staged = URL(fileURLWithPath: stagingRealPath).appendingPathComponent(path)
         guard FileManager.default.fileExists(atPath: staged.path) else { return .absent }
-        if let quarantine, !Self.stamp(quarantine, on: staged) {
+        do { try FileOperations.settleExtractedItem(staged, quarantine: quarantine) }
+        catch where quarantine != nil {
             // An app from a downloaded archive that cannot carry the
             // quarantine is not published at all.
             return .failed("Its download quarantine could not be applied.")
-        }
+        } catch {}
         let destination = rootRealPath + "/" + path
+        let lockedMode = FileOperations.unlockStagedFolder(staged.path)
         let rc = staged.withUnsafeFileSystemRepresentation { from in
             destination.withCString { to in renamex_np(from!, to, UInt32(RENAME_EXCL | RENAME_NOFOLLOW_ANY)) }
         }
-        if rc == 0 { return .published }
+        if rc == 0 {
+            if let lockedMode { chmod(destination, lockedMode) }
+            return .published
+        }
         switch errno {
         case EEXIST: return .published      // another batch got there first
         case ELOOP: return .failed("It would be written through a symbolic link.")
         default: return .absent
+        }
+    }
+
+    /// A folder selection leaves staged folders with the modes and access
+    /// control lists the archive records, and nothing can be moved out of a
+    /// read-only one, or one that denies it. They are scaffolding here: the
+    /// folder shown is the skeleton's own. Stops at anything but a real folder,
+    /// so nothing is changed through a link.
+    private static func openFolders(above path: String, in staging: String, opened: inout Set<String>) {
+        var folder = staging
+        for component in path.split(separator: "/").dropLast() {
+            folder += "/" + component
+            guard !opened.contains(folder) else { continue }
+            try? FileOperations.clearAccessControlList(URL(fileURLWithPath: folder))
+            var value = stat()
+            guard lstat(folder, &value) == 0, value.st_mode & S_IFMT == S_IFDIR else { return }
+            if value.st_mode & S_IRWXU != S_IRWXU { chmod(folder, S_IRWXU) }
+            opened.insert(folder)
         }
     }
 
@@ -543,23 +568,5 @@ final class ArchiveMaterializer: @unchecked Sendable {
         var data = Data(count: length)
         let read = data.withUnsafeMutableBytes { getxattr(archive.path, attribute, $0.baseAddress, length, 0, 0) }
         return read == length ? data : nil
-    }
-
-    /// Stamp an item and, for a package, everything inside it. Never follows a
-    /// link: a link's own metadata is left alone.
-    private static func stamp(_ quarantine: Data, on item: URL) -> Bool {
-        func mark(_ url: URL) -> Bool {
-            guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path) else { return false }
-            if attributes[.type] as? FileAttributeType == .typeSymbolicLink { return true }
-            return quarantine.withUnsafeBytes {
-                setxattr(url.path, "com.apple.quarantine", $0.baseAddress, quarantine.count, 0, XATTR_NOFOLLOW)
-            } == 0
-        }
-        guard mark(item) else { return false }
-        var isDirectory: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: item.path, isDirectory: &isDirectory), isDirectory.boolValue,
-              let walker = FileManager.default.enumerator(at: item, includingPropertiesForKeys: nil) else { return true }
-        for case let url as URL in walker where !mark(url) { return false }
-        return true
     }
 }
