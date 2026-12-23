@@ -9,19 +9,27 @@ let package = Package(
         .package(url: "https://github.com/sparkle-project/Sparkle", exact: "2.9.6"),
     ],
     targets: [
-        .executableTarget(
-            name: "Tursora",
+        // The whole application. Its only public API is TursoraApp.run().
+        .target(
+            name: "TursoraKit",
             dependencies: [
                 .product(name: "SwiftTerm", package: "SwiftTerm"),
                 .product(name: "Sparkle", package: "Sparkle"),
             ],
-            path: "Sources/Tursora",
+            linkerSettings: [.linkedFramework("Quartz"), .linkedFramework("QuickLookThumbnailing")]
+        ),
+        // What ships.
+        .executableTarget(
+            name: "Tursora",
+            dependencies: ["TursoraKit"],
             linkerSettings: [
-                .linkedFramework("Quartz"), .linkedFramework("QuickLookThumbnailing"),
                 // The packaged executable loads Sparkle from Contents/Frameworks.
-                // SwiftPM also supplies its own build-directory rpath for smoke runs.
+                // SwiftPM also supplies its own build-directory rpath for bare runs.
                 .unsafeFlags(["-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks"]),
             ]
-        )
+        ),
+        // The in-app smoke test: the same application, driven by its suites.
+        // Debug only, since @testable needs a module built for testing.
+        .executableTarget(name: "TursoraSmokeTests", dependencies: ["TursoraKit"]),
     ]
 )

@@ -1,6 +1,6 @@
 # Development
 
-Tursora is a Swift Package with one executable target, built with the Command Line Tools only. There is no Xcode project or application nib/asset catalog: Tursora's views, menus and toolbars are built in code. Sparkle embeds its own updater UI and helper resources.
+Tursora is a Swift Package built with the Command Line Tools only. There is no Xcode project or application nib/asset catalog: Tursora's views, menus and toolbars are built in code. Sparkle embeds its own updater UI and helper resources.
 
 ## Requirements
 
@@ -52,13 +52,13 @@ For a distributable installer, run `tools/make-dmg.sh` after packaging. Set `TUR
 Automated verification uses an in-app self check ([DECISIONS.md](DECISIONS.md) D8). When screen access is available, also inspect the packaged app; visual checks supplement the smoke test. It drives the real window, model, tabs, address bar, file operations and Info windows, reports checks or grouped matrix results, and exits non-zero on the first failure.
 
 ```bash
-cd app && swift build && TURSORA_SMOKE_TEST=1 .build/debug/Tursora
+cd app && swift build && .build/debug/TursoraSmokeTests
 ```
 
 While iterating on one area, `TURSORA_SMOKE_ONLY` runs only the named suites (comma-separated names from the `steps` table, Preferences isolation always included) and ends with `SMOKE TEST FILTERED RUN PASSED`; a name that matches no suite fails. Only a full run prints `SMOKE TEST PASSED`, and only full runs count towards the three below:
 
 ```bash
-cd app && TURSORA_SMOKE_ONLY="Drag and drop,Merged folders" TURSORA_SMOKE_TEST=1 .build/debug/Tursora
+cd app && TURSORA_SMOKE_ONLY="Drag and drop,Merged folders" .build/debug/TursoraSmokeTests
 ```
 
 Run it **three times** before committing; a few checks depend on timing (FSEvents, deferred rebuilds). Clean up leftovers if a run was interrupted:
@@ -74,7 +74,7 @@ How it is written (`SmokeTest.swift`):
 - `SmokeCheckGroup` retains every matrix input but prints one success summary on explicit `finish()`. A failed input exits immediately with its action/parameters. `SmokeReport` counts individual assertions separately from emitted result lines; the final run rejects unfinished groups and prints `SMOKE SUMMARY assertions=… result_lines=… suites=…` plus the five slowest suites. Count assertions from that summary rather than counting `ok` lines. Keep timer-behavior windows, but use bounded readiness conditions for ordinary thumbnail and filesystem-event completion.
 - Sections that need files create them under `$TMPDIR/tursora-<suite>-…` and remove them at the end. Stop fixture measurements and detach callbacks that could persist more state, then close windows and flush their DirectoryViewPropertiesStore before removing the files. Closing a window does not immediately release its panes; a queued folder-size notification or coalesced save can otherwise recreate the fixture.
 - Cached async results and their coalesced notifications have separate readiness conditions. For example, FolderSizes updates its cache before enqueueing `onUpdate` on main; a test of callback delivery must await the callback itself, not assert it immediately after observing the cache.
-- Nothing may show a modal: every error path checks `SmokeTest.isRequested` and prints (`report(_:context:)` in `BrowserViewController`, `report(_:)` in `InfoWindowController`, `FileOperations.report`). A modal in a headless run hangs the process and hides the message.
+- Nothing may show a modal: every alert goes through `Alerts`, which prints the message instead when `RunMode.isHeadless` and answers a question with the answer its caller names. A modal in a headless run hangs the process and hides the message.
 - The app is not active in a headless run: there is **no key or main window**. Code that needs one (`editColumn`, the Inspector's "follow the main window") has fallbacks; tests activate the window where required.
 - Every feature adds a section or extends one. Test the model helpers as pure functions first (`FileOperations.uniqueURL`, `Grouping.bucket`, `FileInfo.mode`), then the UI path.
 
