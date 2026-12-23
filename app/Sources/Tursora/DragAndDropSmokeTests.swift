@@ -29,6 +29,7 @@ enum DragAndDropSmokeTests: SmokeSuite {
                 try FileManager.default.createDirectory(at: fixture, withIntermediateDirectories: true)
                 pureMasks()
                 try pureDropRule(in: fixture)
+                try pureTrashDrop(in: fixture)
                 try pureSpringLoading(in: fixture)
                 for mode: ViewMode in [.details, .icons] {
                     try await breadcrumbDrops(mode: mode, in: fixture)
@@ -89,6 +90,16 @@ enum DragAndDropSmokeTests: SmokeSuite {
               FileOperations.dropOperation(for: [note], into: sibling, sourceMask: [.copy, .move, .generic]) == .move)
         check("plain drag onto another volume copies",
               FileOperations.dropOperation(for: [note], into: otherVolume, sourceMask: [.copy, .move, .generic]) == .copy)
+        // Every Mac mounts Preboot as a volume of its own. Nothing is written there.
+        let linkedVolume = fixture.appendingPathComponent("LinkedVolume"), linkedSibling = fixture.appendingPathComponent("LinkedSibling")
+        try fm.createSymbolicLink(atPath: linkedVolume.path, withDestinationPath: "/System/Volumes/Preboot")
+        try fm.createSymbolicLink(at: linkedSibling, withDestinationURL: sibling)
+        check("plain drag onto a link to another volume copies",
+              FileOperations.dropOperation(for: [note], into: linkedVolume, sourceMask: [.copy, .move, .generic]) == .copy)
+        check("plain drag onto a link to the same volume moves",
+              FileOperations.dropOperation(for: [note], into: linkedSibling, sourceMask: [.copy, .move, .generic]) == .move)
+        check("a dragged link belongs to the volume it lies on, not the one it names",
+              FileOperations.dropOperation(for: [linkedVolume], into: sibling, sourceMask: [.copy, .move, .generic]) == .move)
         check("⌥ forces a copy on the same volume",
               FileOperations.dropOperation(for: [note], into: sibling, sourceMask: .copy) == .copy)
         check("⌘ moves on the same volume",
@@ -105,6 +116,22 @@ enum DragAndDropSmokeTests: SmokeSuite {
               DragAndDrop.validationOperation(for: [note], into: sibling, sourceMask: .generic) == .generic)
         check("an ordinary drag still reports move to AppKit",
               DragAndDrop.validationOperation(for: [note], into: sibling, sourceMask: [.copy, .move, .generic]) == .move)
+    }
+
+    /// Dropping on the Trash is Move to Trash, which has no copy across
+    /// volumes; only a drag that offers nothing but a copy stays one.
+    private static func pureTrashDrop(in fixture: URL) throws {
+        let note = fixture.appendingPathComponent("Rules/note.txt")
+        let otherVolume = fixture.appendingPathComponent("NotMounted/Trash")
+        TrashLocation.userTrashOverride = otherVolume
+        defer { TrashLocation.userTrashOverride = nil }
+        let plain: NSDragOperation = [.copy, .move, .generic]
+        check("a drag from another volume moves to the Trash",
+              FileOperations.dropOperation(for: [note], into: otherVolume, sourceMask: plain) == .move)
+        check("a copy-only drag onto the Trash stays a copy",
+              FileOperations.dropOperation(for: [note], into: otherVolume, sourceMask: .copy) == .copy)
+        check("a folder inside the Trash follows the ordinary rule",
+              FileOperations.dropOperation(for: [note], into: otherVolume.appendingPathComponent("inner"), sourceMask: plain) == .copy)
     }
 
     // MARK: - Pure: what may spring open
@@ -448,6 +475,8 @@ enum DragAndDropSmokeTests: SmokeSuite {
               && opened.map(\.standardizedFileURL) == [dragged.standardizedFileURL]
               && wc.browser.currentURL?.standardizedFileURL == before?.standardizedFileURL)
 
+        try await sidebarDrops(in: wc, places: places, alpha: alpha, dragged: dragged)
+
         wc.toggleFoldersPanel(nil)
         guard let panel = wc.sidebar.foldersPanel else {
             check("folder tree: the panel is created", false); return
@@ -476,6 +505,75 @@ enum DragAndDropSmokeTests: SmokeSuite {
               wc.browser.currentURL?.standardizedFileURL == root.standardizedFileURL,
               wc.browser.currentURL?.path ?? "nil")
         check("folder tree: spring loading moved no files", fm.fileExists(atPath: dragged.path))
+    }
+
+    /// Drops on the sidebar and the tab strip follow the shared rule, and their
+    /// badge stays inside the mask AppKit narrowed to.
+    @MainActor private static func sidebarDrops(in wc: MainWindowController, places: PlacesModel, alpha: URL, dragged: URL) async throws {
+        let fixture = dragged.deletingLastPathComponent()
+        let inside = alpha.appendingPathComponent("inside.txt")
+        try Data("inside".utf8).write(to: inside)
+        let board = NSPasteboard(name: .init("tursora-smoke-drop-" + UUID().uuidString))
+        defer { board.releaseGlobally() }
+        func drag(_ urls: [URL], _ mask: NSDragOperation) -> FakeDraggingInfo {
+            board.clearContents()
+            board.writeObjects(urls as [NSURL])
+            return FakeDraggingInfo(pasteboard: board, mask: mask)
+        }
+        let plain: NSDragOperation = [.copy, .move, .generic]
+        let sidebar = wc.sidebar, outline = wc.sidebar.outlineView
+        let onItem = NSOutlineViewDropOnItemIndex
+        var dropped: [(urls: [URL], destination: URL, operation: NSDragOperation)] = []
+        let previousDrop = sidebar.onDropFiles
+        sidebar.onDropFiles = { dropped.append(($0, $1, $2)) }
+        defer { sidebar.onDropFiles = previousDrop }
+        func validate(_ urls: [URL], _ mask: NSDragOperation) -> NSDragOperation {
+            sidebar.outlineView(outline, validateDrop: drag(urls, mask), proposedItem: outline.item(atRow: sidebar.row(for: alpha)),
+                                proposedChildIndex: onItem)
+        }
+        func accept(_ urls: [URL], _ mask: NSDragOperation) -> Bool {
+            sidebar.outlineView(outline, acceptDrop: drag(urls, mask), item: outline.item(atRow: sidebar.row(for: alpha)), childIndex: onItem)
+        }
+        check("sidebar: a plain drop on a place moves", validate([dragged], plain) == .move)
+        check("sidebar: ⌥ copies", validate([dragged], .copy) == .copy)
+        check("sidebar: ⌘ answers inside the narrowed mask", validate([dragged], .generic) == .generic, "\(validate([dragged], .generic).rawValue)")
+        check("sidebar: a ⌘-drop is carried out as a move", accept([dragged], .generic) && dropped.last?.operation == .move
+              && dropped.last?.destination.standardizedFileURL == alpha.standardizedFileURL)
+        dropped.removeAll()
+        check("sidebar: an item already in the place is refused", validate([inside], plain).isEmpty, "\(validate([inside], plain).rawValue)")
+        check("sidebar: a refused drop starts nothing", !accept([inside], plain) && dropped.isEmpty)
+
+        wc.tabs.newTab(at: alpha, activate: false)
+        await waitUntil("the second tab is listed") { wc.tabs.pages.last?.active.currentURL?.standardizedFileURL == alpha.standardizedFileURL }
+        wc.window?.contentView?.layoutSubtreeIfNeeded()
+        let bar = wc.tabs.tabBar, frame = bar.tabFrameForTesting(1)
+        func hover(_ mask: NSDragOperation) -> NSDragOperation {
+            let info = drag([dragged], mask)
+            info.draggingLocation = bar.convert(NSPoint(x: frame.midX, y: frame.midY), to: nil)
+            return bar.draggingUpdated(info)
+        }
+        check("tab strip: a plain drag over a tab moves", hover(plain) == .move)
+        check("tab strip: ⌘ answers inside the narrowed mask", hover(.generic) == .generic, "\(hover(.generic).rawValue)")
+        bar.draggingExited(nil)
+        let previousTabDrop = bar.onFilesDroppedOnTab
+        bar.onFilesDroppedOnTab = { _, urls, operation in dropped.append((urls, alpha, operation)) }
+        check("tab strip: a ⌘-drop is carried out as a move",
+              bar.performDrop(urls: [dragged], sourceMask: .generic, onTabAt: 1) && dropped.last?.operation == .move)
+        bar.onFilesDroppedOnTab = previousTabDrop
+        wc.tabs.closeTab(at: 1)
+
+        // Folders dropped between favourites land together, in order, even
+        // when one of them is already a favourite.
+        let folders = ["Fav A", "Fav B", "Fav C", "Fav X", "Fav Y"].map { fixture.appendingPathComponent($0, isDirectory: true) }
+        for url in folders { try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true) }
+        for url in folders.prefix(3) { places.addFavourite(url) }
+        defer { folders.forEach(places.removeFavourite) }
+        await waitUntil("the sidebar shows the folder favourites") { folders.prefix(3).allSatisfy { sidebar.row(for: $0) >= 0 } }
+        guard let index = places.favouriteIndex(of: folders[1]) else { check("sidebar: Fav B is a favourite", false); return }
+        check("sidebar: a mixed drop between favourites is accepted",
+              sidebar.outlineView(outline, acceptDrop: drag([folders[0], folders[3], folders[4]], plain), item: outline.item(atRow: 0), childIndex: index))
+        let order = places.sections[0].places.map(\.name).filter { $0.hasPrefix("Fav ") }
+        check("sidebar: the new favourites land where they were dropped", order == ["Fav A", "Fav X", "Fav Y", "Fav B", "Fav C"], "\(order)")
     }
 
     // MARK: - Helpers

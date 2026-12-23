@@ -154,7 +154,6 @@ final class ShortcutsSettingsViewController: NSViewController, NSTableViewDataSo
         selectionLabel.stringValue = action.map { $0.category + " → " + $0.title } ?? "No matching commands"
         recorder.isEnabled = action != nil; clearButton.isEnabled = action != nil; resetButton.isEnabled = action != nil
         recorder.shortcut = store.shortcut(for: selectedID) ?? .init(keyEquivalent: "", modifierFlags: [])
-        if recorder.shortcut.keyEquivalent.isEmpty && !recorder.isRecording { recorder.title = "Record Shortcut…" }
     }
 
     @discardableResult

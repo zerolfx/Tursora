@@ -70,6 +70,26 @@ enum ContentSearchSmokeTests: SmokeSuite {
         check("and its text is searchable",
               ContentScanner.scan(utf16, for: "hi", wasTruncated: false) == .match,
               "\(ContentScanner.scan(utf16, for: "hi", wasTruncated: false))")
+        // The strict decoder refuses a whole UTF-16 file for one control
+        // character or a stray last byte. Read as UTF-8 instead, every letter
+        // has a NUL beside it and no word in the file can match.
+        for littleEndian in [true, false] {
+            func encoded(_ text: String, extra: [UInt8] = []) -> Data {
+                Data(([0xfeff] + Array(text.utf16)).flatMap { unit -> [UInt8] in
+                    let low = UInt8(unit & 0xff), high = UInt8(unit >> 8)
+                    return littleEndian ? [low, high] : [high, low]
+                } + extra)
+            }
+            for (label, data) in [("a form feed", encoded("page\u{0C}hello")), ("a trailing NUL", encoded("hello\0")),
+                                  ("an odd last byte", encoded("hello\r\n", extra: [0x0a])),
+                                  ("an unpaired surrogate", encoded("hello", extra: littleEndian ? [0x00, 0xd8] : [0xd8, 0x00]))] {
+                let outcome = ContentScanner.scan(data, for: "hello", wasTruncated: false)
+                check("UTF-16 \(littleEndian ? "LE" : "BE") text with \(label) is still searched", outcome == .match, "\(outcome)")
+            }
+        }
+        check("a byte-order mark with half a character after it is only a miss",
+              ContentScanner.scan(Data([0xff, 0xfe, 0x41]), for: "hello", wasTruncated: false) == .noMatch
+                  && ContentScanner.scan(Data([0xfe, 0xff]), for: "hello", wasTruncated: false) == .noMatch)
         // A NUL far past the sample window does not condemn the file.
         var late = Data(repeating: 0x61, count: 9_000)
         late.append(0)

@@ -18,6 +18,8 @@ enum ShortcutDispatcher {
     static func protectInput(_ event: NSEvent, store: ShortcutStore = AppPreferences.shared.shortcuts) -> Bool {
         guard !event.modifierFlags.contains(.command), let responder = event.window?.firstResponder,
               responder is NSTextView || responder is NSTextField || responder is TerminalView else { return false }
+        // Read-only text, such as the preview, has no typing to protect.
+        if let text = responder as? NSTextView, !text.isEditable { return false }
         let bindings = store.bindings
         guard let action = ShortcutCatalog.actions.first(where: {
             bindings[$0.id].map { matches($0, event: event) } ?? false

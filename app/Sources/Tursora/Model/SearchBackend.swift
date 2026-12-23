@@ -57,7 +57,9 @@ final class LocalSearchBackend: SearchBackend {
             autoreleasepool {
                 let parent = url.deletingLastPathComponent().standardizedFileURL
                 guard parent.resolvingSymlinksInPath().path == parent.path else { return }
-                guard manager.fileExists(atPath: url.path), let item = FileItem(url: url) else { skipped += 1; return }
+                // A link whose target is gone is still an entry with a name.
+                guard let item = FileItem(url: url),
+                      item.isSymlink || manager.fileExists(atPath: url.path) else { skipped += 1; return }
                 // The URL enumerator never follows symlinks, and its options
                 // exclude package descendants. Do not call skipDescendants()
                 // on a link leaf: Darwin defers that skip to the next directory,
@@ -88,15 +90,17 @@ final class LocalSearchBackend: SearchBackend {
         }
         guard !cancellation.isCancelled else { return }
         if !batch.isEmpty { event(.batch(batch)) }
+        // The panel states the number of results it shows, which leaves out
+        // hidden files the pane does not show; a second total here would differ.
         var message: String
         if limited {
             message = "Showing the first \(maximumResults) results. Narrow the conditions to search further."
         } else if examinedLimit {
-            message = "Stopped after reading \(maximumScannedFiles) files with \(count) result\(count == 1 ? "" : "s"). Narrow the folder or add a name condition."
+            message = "Stopped after reading \(maximumScannedFiles) files. Narrow the folder or add a name condition."
         } else if scanning {
-            message = "Scanned \(examined) file\(examined == 1 ? "" : "s"): \(count) result\(count == 1 ? "" : "s")."
+            message = "Scanned \(examined) file\(examined == 1 ? "" : "s")."
         } else {
-            message = "Recursive search complete: \(count) result\(count == 1 ? "" : "s")."
+            message = "Recursive search complete."
         }
         if scanning, !tally.summary.isEmpty { message += " " + tally.summary }
         if skipped > 0 {
@@ -158,8 +162,7 @@ private final class SpotlightSearchTask: SearchCancellable {
     private var timeout: DispatchWorkItem?
     private var root: URL?
     private var didGather = false
-    // Only the processing queue touches these counters.
-    private var matchedCount = 0
+    // Only the processing queue touches these.
     private var skippedCount = 0
     private var allowedParents: [URL: Bool] = [:]
 
@@ -261,12 +264,11 @@ private final class SpotlightSearchTask: SearchCancellable {
                     }
                     guard request.matchesMetadata(item) else { return }
                     items.append(item)
-                    matchedCount += 1
                 }
             }
             if !items.isEmpty, !cancellation.isCancelled { event(.batch(items)) }
             if end == total, !cancellation.isCancelled {
-                var message = "Spotlight search complete: \(matchedCount) result\(matchedCount == 1 ? "" : "s"). "
+                var message = "Spotlight search complete. "
                 if limited { message += "Only the first \(LocalSearchBackend.maximumResults) indexed matches were checked; narrow the conditions. " }
                 if skippedCount > 0 { message += "\(skippedCount) unavailable indexed items skipped. " }
                 message += SearchRequest.contentLimitMessage

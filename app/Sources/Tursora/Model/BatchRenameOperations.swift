@@ -39,12 +39,12 @@ extension FileOperations {
     /// every completed move if one fails (a final name occupied by an item
     /// outside the batch, a permission error, …).
     @discardableResult
-    static func renameBatch(_ requests: [RenameRequest]) throws -> [(from: URL, to: URL)] {
+    static func renameBatch(_ requests: [RenameRequest], restoring: Bool = false) throws -> [(from: URL, to: URL)] {
         if let problem = BatchRename.overlappingProblem(requests.map { .init(url: $0.url) }) {
             throw NSError(domain: "Tursora.BatchRename", code: 1,
                           userInfo: [NSLocalizedDescriptionKey: problem.message])
         }
-        for request in requests where !BatchRename.isValidName(request.newName) {
+        for request in requests where !BatchRename.isValidName(request.newName, restoring: restoring) {
             throw CocoaError(.fileWriteInvalidFileName,
                              userInfo: [NSFilePathErrorKey: request.url.deletingLastPathComponent()
                                             .appendingPathComponent(request.newName, isDirectory: false).path])
@@ -90,16 +90,15 @@ extension FileOperations {
     /// Undo/redo replay: rename back, in reverse order, through the same
     /// two-pass scheme.
     static func reverseRenameBatch(_ pairs: [(from: URL, to: URL)]) throws -> [(from: URL, to: URL)] {
-        try renameBatch(pairs.reversed().map { RenameRequest(url: $0.to, newName: $0.from.lastPathComponent) })
+        try renameBatch(pairs.reversed().map { RenameRequest(url: $0.to, newName: $0.from.lastPathComponent) }, restoring: true)
     }
 }
 
 extension DirectoryChanges {
-    /// A batch carries one rename mapping per item, so every pane and Info
-    /// window can follow its own item to its new name.
+    /// A batch carries every item's rename in one broadcast, so each pane and
+    /// Info window can follow its own item to its new name.
     static func postRenames(_ pairs: [(from: URL, to: URL)]) {
         guard !pairs.isEmpty else { return }
-        let directories = affected(sources: pairs.map(\.from) + pairs.map(\.to))
-        for pair in pairs { post(directories, renamed: pair) }
+        post(affected(sources: pairs.map(\.from) + pairs.map(\.to)), renames: pairs)
     }
 }

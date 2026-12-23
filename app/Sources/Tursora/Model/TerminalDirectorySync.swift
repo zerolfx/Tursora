@@ -22,8 +22,11 @@ final class TerminalDirectorySync {
     private var watcher: DispatchSourceFileSystemObject?
     private var wakeFD: Int32 = -1
     private var sequence: UInt64 = 0
+    private var withdrawnSequence: UInt64 = 0
     private var reportedDirectory: URL?
     private var responseSequence: UInt64 = 0
+    private var enteredPath: String?
+    private var enteredFolder: FolderIdentity?
     private var closed = false // queue confined
     private var invalidated = false // main thread confined
 
@@ -56,7 +59,7 @@ final class TerminalDirectorySync {
         case .fish:
             environment = original
             shellArguments = ["--init-command",
-                              TerminalShellIntegration.fishInitCommand(directory: directory, token: token), "-i"]
+                              TerminalShellIntegration.fishInitCommand(directory: directory, token: token), "-il"]
         }
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
@@ -83,7 +86,8 @@ final class TerminalDirectorySync {
                 break
             }
         } catch {
-            if wakeFD >= 0 { Darwin.close(wakeFD) }
+            // deinit still runs, and must not close the number a second time.
+            if wakeFD >= 0 { Darwin.close(wakeFD); wakeFD = -1 }
             try? FileManager.default.removeItem(at: directory)
             throw error
         }
@@ -95,10 +99,22 @@ final class TerminalDirectorySync {
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
     }
 
-    func request(_ url: URL) {
+    /// `shell` is passed when that process last reported this same path. It is
+    /// then asked for nothing, unless another folder has taken the place of the
+    /// one it is in.
+    func request(_ url: URL, unlessEnteredBy shell: pid_t? = nil) {
         guard !invalidated, url.isFileURL, url.path.hasPrefix("/"), !url.path.contains("\0") else { return }
         queue.async { [weak self] in
             guard let self, !self.closed else { return }
+            if let shell {
+                if self.isEntered(url, by: shell) { return }
+                self.enteredPath = nil // The next report is of the new folder.
+            }
+            // Only zsh answers on this channel. For the others the panel owns
+            // the state, from what the shell reports over OSC 7. It learns only
+            // here that a folder was replaced, and before the shell can read
+            // the request: a later notice could overwrite a fresh answer.
+            if self.kind.appliesRequestsWhileIdle || shell != nil { self.publish(.waiting) }
             self.sequence &+= 1
             do {
                 try self.write(Data("\(self.sequence)\0\(url.path)\0".utf8), to: "request")
@@ -109,12 +125,62 @@ final class TerminalDirectorySync {
                     var byte: UInt8 = 1
                     _ = Darwin.write(self.wakeFD, &byte, 1)
                 }
-                // Only zsh answers on this channel. For the others the panel
-                // owns the state, from what the shell reports over OSC 7, and
-                // a late waiting notice here would overwrite a fresh answer.
-                if self.kind.appliesRequestsWhileIdle { self.publish(.waiting) }
             } catch { self.publish(.failed) }
         }
+    }
+
+    /// Takes back a request no shell has read yet. The hooks treat a missing
+    /// file as nothing to do; one that was already applied is not undone.
+    func withdrawRequest() {
+        guard !invalidated else { return }
+        queue.async { [weak self] in
+            guard let self, !self.closed else { return }
+            self.withdrawnSequence = self.sequence
+            try? FileManager.default.removeItem(at: self.directory.appendingPathComponent("request"))
+        }
+    }
+
+    /// Tells folders apart that have the same path one after the other.
+    private struct FolderIdentity: Equatable {
+        let device: dev_t
+        let inode: UInt64
+    }
+
+    private static func folder(at path: String) -> FolderIdentity? {
+        var value = stat()
+        return stat(path, &value) == 0 ? FolderIdentity(device: value.st_dev, inode: value.st_ino) : nil
+    }
+
+    /// The shell said where it is. The folder is looked up once, because a
+    /// shell goes on naming a path after another folder was made there.
+    func shellReported(_ url: URL) {
+        guard !invalidated else { return }
+        queue.async { [weak self] in self?.note(url) }
+    }
+
+    private func note(_ url: URL) {
+        guard url.path != enteredPath else { return }
+        enteredPath = url.path
+        enteredFolder = Self.folder(at: url.path)
+    }
+
+    /// Whether the last reported path still leads to the folder the shell
+    /// reported. A shell that has left it since, by a `cd` not reported yet, is
+    /// not sent back, so where the process is now only confirms, never denies.
+    private func isEntered(_ url: URL, by shell: pid_t) -> Bool {
+        // A shell with two `cd`s typed ahead can answer from the second while
+        // the browser is still following the first. What is known of the folder
+        // it is in then says nothing about `url`, which it has already left.
+        if let enteredPath, URL(fileURLWithPath: enteredPath).standardizedFileURL.path != url.standardizedFileURL.path { return true }
+        var info = proc_vnodepathinfo()
+        let size = Int32(MemoryLayout<proc_vnodepathinfo>.size)
+        let isKnown = proc_pidinfo(shell, PROC_PIDVNODEPATHINFO, 0, &info, size) == size
+        // Its volume is gone; one mounted there again has the same identities.
+        if !isKnown, errno == ENOENT { return false }
+        let folder = Self.folder(at: url.path)
+        let current = info.pvi_cdir.vip_vi.vi_stat
+        return folder == enteredFolder
+            || isKnown && folder == FolderIdentity(device: dev_t(bitPattern: current.vst_dev), inode: current.vst_ino)
     }
 
     func invalidate() {
@@ -147,6 +213,8 @@ final class TerminalDirectorySync {
               response.sequence >= responseSequence else { return }
         responseSequence = response.sequence
         reportedDirectory = response.directory
+        note(response.directory)
+        if sequence == withdrawnSequence { publish(.synchronized); return } // Nothing is asked for.
         let state: State = response.sequence == sequence ? (response.succeeded ? .synchronized : .failed) : .waiting
         publish(state)
     }
@@ -208,6 +276,19 @@ final class TerminalDirectorySync {
           builtin exec {responsefd}>&-
           builtin zf_mv -f -- ROOT/response.next ROOT/response
         }
+        # Goes to folder $1, and changes nothing if the shell is in it: a cd
+        # to the same path would overwrite OLDPWD.
+        function _ts_TOKEN_enter() {
+          builtin emulate -L zsh
+          [[ "$PWD" == "$1" ]] || { builtin cd -- "$1" 2>/dev/null; return }
+          [[ . -ef "$1" ]] && return 0
+          # Another folder has taken the place of the one the shell is in. Only
+          # cd itself sets where cd - goes, so it is set by going there.
+          builtin local previous="$OLDPWD"
+          builtin cd -- "$1" 2>/dev/null || return 1
+          builtin cd -q -- "$previous" 2>/dev/null || return 0
+          builtin cd -q -- "$1" 2>/dev/null
+        }
         function _ts_TOKEN_apply() {
           builtin emulate -L zsh
           builtin local number target
@@ -215,7 +296,7 @@ final class TerminalDirectorySync {
             { IFS= builtin read -r -d '' number && IFS= builtin read -r -d '' target } < ROOT/request || return 1
             [[ "$number" == <-> && "$target" == /* ]] || return 1
             if [[ "$number" != "$_ts_TOKEN_last" ]]; then
-              if builtin cd -- "$target" 2>/dev/null; then
+              if _ts_TOKEN_enter "$target"; then
                 _ts_TOKEN_last="$number"
                 _ts_TOKEN_report "$number" ok
                 return 0

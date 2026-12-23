@@ -7,7 +7,7 @@ struct TabPaneSnapshot {
     let search: SearchRequest?
 
     init(_ pane: BrowserViewController) {
-        url = ArchiveWorkspace.shared.logicalURL(for: pane.currentURL ?? pane.provider.homeURL)
+        url = ArchiveWorkspace.shared.logicalURL(for: pane.chromeLocationURL)
         search = pane.isSearching ? pane.searchSession.request : nil
     }
 

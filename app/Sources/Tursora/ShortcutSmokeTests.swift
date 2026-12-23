@@ -133,6 +133,22 @@ enum ShortcutSmokeTests: SmokeSuite {
         check("conflicting imported overrides cannot hijack Quit", store.shortcut(for: ShortcutCatalog.filterID) == .defaultFilter && store.shortcut(for: "menu.terminate")?.displayString == "⌘Q")
         store.resetAll()
 
+        // Window ▸ Move & Resize ships fn⌃F for Fill; a recorded shortcut has no fn.
+        let systemMenu = NSMenu()
+        let systemItem = SystemMenuItem(title: "Fill", action: Selector(("fixtureSystemCommand:")), keyEquivalent: "f")
+        systemItem.keyEquivalentModifierMask = [.function, .control]
+        systemMenu.addItem(systemItem)
+        let controlF = AppPreferences.Shortcut(keyEquivalent: "f", modifierFlags: .control)
+        check("a system menu item's Globe-key equivalent is not a conflict",
+              store.validationError(controlF, for: ShortcutCatalog.filterID, menu: systemMenu) == nil,
+              store.validationError(controlF, for: ShortcutCatalog.filterID, menu: systemMenu) ?? "")
+        systemItem.keyEquivalentModifierMask = .control
+        check("the same key without Globe still is", store.validationError(controlF, for: ShortcutCatalog.filterID, menu: systemMenu)?.contains("Fill") == true)
+        systemItem.keyEquivalent = "\u{f70b}"
+        systemItem.keyEquivalentModifierMask = [.function, .control]
+        check("a function key's own fn flag does not hide its conflict",
+              store.validationError(.init(keyEquivalent: "\u{f70b}", modifierFlags: .control), for: ShortcutCatalog.filterID, menu: systemMenu)?.contains("Fill") == true)
+
         let settings = SettingsWindowController(preferences: preferences, workspaceStore: WorkspaceSessionStore(fileURL: nil))
         defer { settings.close() }
         settings.settingsTabs.selectTabViewItem(withIdentifier: "shortcuts")
@@ -170,6 +186,14 @@ enum ShortcutSmokeTests: SmokeSuite {
         page.recorder.startRecording(nil)
         page.recorder.keyDown(with: event("\u{1b}", [], 53))
         check("Escape stops recording without changing the binding", !page.recorder.isRecording && store.shortcut(for: "menu.toggleTerminal")?.displayString == "F4")
+        page.selectAction("menu.compressSelection")
+        page.recorder.startRecording(nil)
+        page.recorder.keyDown(with: event("\u{1b}", [], 53))
+        check("Escape restores the recorder's prompt for an unbound command", page.recorder.title == "Record Shortcut…", page.recorder.title.debugDescription)
+        page.recorder.startRecording(nil)
+        _ = page.recorder.resignFirstResponder()
+        check("losing focus restores the recorder's prompt for an unbound command", page.recorder.title == "Record Shortcut…", page.recorder.title.debugDescription)
+        page.selectAction("menu.toggleTerminal")
         page.recorder.startRecording(nil)
         settings.settingsTabs.selectTabViewItem(withIdentifier: "terminal")
         check("switching Settings pages always stops recording", !page.recorder.isRecording)
@@ -345,6 +369,21 @@ enum ShortcutSmokeTests: SmokeSuite {
         check("Command shortcut dispatch from text fields still reaches the app", menu.performKeyEquivalent(with: event("j", [.command, .option], 38, controller.window)) && controller.window?.firstResponder !== text)
         text.removeFromSuperview()
         store.resetAll()
+
+        // Nobody types into the preview's text, so it does not hold the keys back.
+        let preview = MarkdownTextView()
+        preview.frame = NSRect(x: 0, y: 0, width: 200, height: 100)
+        controller.window?.contentView?.addSubview(preview)
+        controller.window?.makeFirstResponder(preview)
+        let controlTab = event("\t", .control, 48, controller.window)
+        check("read-only text does not keep application shortcuts", controller.window?.firstResponder === preview && !ShortcutDispatcher.protectInput(controlTab))
+        let tab = controller.tabs.currentIndex
+        check("Control-Tab changes tabs while read-only text has focus",
+              ShortcutDispatcher.handle(controlTab, in: controller) && controller.tabs.currentIndex != tab, "\(tab) → \(controller.tabs.currentIndex)")
+        preview.isEditable = true
+        controller.window?.makeFirstResponder(preview)
+        check("the same view keeps them once it can be typed into", ShortcutDispatcher.protectInput(controlTab))
+        preview.removeFromSuperview()
     }
 
 
@@ -542,6 +581,14 @@ enum ShortcutSmokeTests: SmokeSuite {
     }
     @MainActor private static func loaded(_ browser: BrowserViewController) async {
         await expectEventually("fixture loaded") { browser.model.generation > 0 }
+    }
+    /// AppKit drops the fn flag from an item that is not its own.
+    private final class SystemMenuItem: NSMenuItem {
+        private var mask: NSEvent.ModifierFlags = []
+        override var keyEquivalentModifierMask: NSEvent.ModifierFlags {
+            get { mask }
+            set { mask = newValue }
+        }
     }
     private final class KeySink: NSTextView {
         var received = 0

@@ -40,3 +40,5 @@ The bucket boundaries cannot be read out of the string table; from the format th
 - The label for "no default application" in the Application grouping (we use "No Application").
 - The ordering of the kind groups.
 - Date Last Opened uses the file access time as an approximation of Spotlight's last-used.
+- The title of a year from an earlier era, in a calendar that restarts its count (Japanese): we name the era, as in
+  `Heisei 7`, because the bare number can equal a year of the current one. How Finder titles that group was not observed.

@@ -32,6 +32,16 @@ enum TerminalPreferencesSmokeTests: SmokeSuite {
         check("literal shell metacharacters are valid filename characters", TerminalPreferences.shellValidationError("/tmp/quoted ' shell; $HOME", isExecutable: { _ in true }) == nil)
         check("hex colors normalize without accepting alpha or short forms", TerminalPreferences.Configuration.normalizedHex("aAbBcC") == "#AABBCC" && TerminalPreferences.Configuration.color("#123") == nil && TerminalPreferences.Configuration.color("#12345678") == nil && TerminalPreferences.Configuration.color("#GGGGGG") == nil)
 
+        // The size field shows its value the way the system locale writes it.
+        for (text, locale, size) in [("12,5", "de_DE", 12.5), ("12.5", "de_DE", 12.5), ("12.5", "en_US", 12.5), (" 16 ", "en_US", 16),
+                                     ("\u{661}\u{662}", "ar_EG", 12), ("\u{661}\u{662}\u{66B}\u{665}", "ar_EG", 12.5)] {
+            let parsed = TerminalPreferences.parseFontSize(text, locale: Locale(identifier: locale))
+            check("font size \(text.debugDescription) is read as \(size) in \(locale)", parsed == size, String(describing: parsed))
+        }
+        for text in ["", "x", "12 pt"] {
+            check("font size \(text.debugDescription) is not a number", TerminalPreferences.parseFontSize(text, locale: Locale(identifier: "de_DE")) == nil)
+        }
+
         var notifications = 0
         let observer = store.notificationCenter.addObserver(forName: .tursoraTerminalPreferencesChanged, object: store, queue: nil) { _ in notifications += 1 }
         defer { store.notificationCenter.removeObserver(observer) }
@@ -98,6 +108,9 @@ enum TerminalPreferencesSmokeTests: SmokeSuite {
         page.fontSize.stringValue = "16"
         dispatch(page.fontSize)
         check("font size action updates storage and preview", store.configuration.fontSize == 16 && page.preview.font?.pointSize == 16 && second.fontSize.doubleValue == 16)
+        page.fontSize.stringValue = " 15 "
+        dispatch(page.fontSize)
+        check("the size field reads its text the way it is written, not as Swift source", store.configuration.fontSize == 15 && page.message.stringValue.isEmpty, page.message.stringValue)
         page.sizeStepper.doubleValue = 17
         dispatch(page.sizeStepper)
         check("font size stepper updates both settings pages", page.fontSize.doubleValue == 17 && second.fontSize.doubleValue == 17)

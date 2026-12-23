@@ -312,7 +312,8 @@ final class TabBarView: NSView {
         let index = tabIndex(at: point)
         if index != hoverTabIndex { beginAutoActivation(index) }
         hoverTabIndex = index
-        return dropOperationForTab?(index, urls, sender.draggingSourceOperationMask) ?? []
+        let mask = sender.draggingSourceOperationMask
+        return DragAndDrop.validationOperation(dropOperationForTab?(index, urls, mask) ?? [], sourceMask: mask)
     }
 
     override func draggingExited(_ sender: NSDraggingInfo?) { endHover() }

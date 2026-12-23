@@ -59,7 +59,7 @@ enum CommandPaletteRunner {
         let browser = controller.browser
         switch id {
         case ShortcutCatalog.renameID:
-            return browser.canModifySelectedItems && browser.fileView.selectedItems.count == 1
+            return browser.canModifySelectedItems && !browser.isBrowsingTrash && browser.fileView.selectedItems.count == 1
         case ShortcutCatalog.openID: return browser.canOpenSelection
         case ShortcutCatalog.previewID: return browser.canPreviewSelection
         case ShortcutCatalog.cancelArchiveID: return browser.isPreparingArchive

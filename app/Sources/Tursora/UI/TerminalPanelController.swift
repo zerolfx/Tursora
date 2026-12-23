@@ -135,7 +135,8 @@ final class TerminalPanelController: NSViewController, LocalProcessTerminalViewD
     let titleLabel = NSTextField(labelWithString: "Terminal")
     let restartButton = NSButton(title: "", target: nil, action: nil)
     private var presentation = TerminalPanelPresentation()
-    private let localHostNames: Set<String>
+    private var localHostNames: Set<String>
+    private let kernelHostName: () -> String?
     private let preferences: TerminalPreferences.Store
     private var preferencesObserver: NSObjectProtocol?
     private var launchError: String?
@@ -148,10 +149,16 @@ final class TerminalPanelController: NSViewController, LocalProcessTerminalViewD
     private var directorySyncError: String?
     /// The last folder this panel asked the shell for. A report that matches it
     /// is this panel's own request coming back and must not navigate again.
-    private var requestedDirectory: URL?
-    /// The last folder OSC 7 carried. Tracked apart from the presentation,
-    /// which zsh's response file also writes, so a repeated report is still
-    /// recognised as a repeat.
+    private var requestedDirectory: URL? {
+        didSet { if requestedDirectory == nil { supersededDirectories = [] } }
+    }
+    /// Folders asked for before that one and not known to be answered. A shell
+    /// that read such a request just in time reports it only after the browser
+    /// has moved on, and that late answer must not take the browser back.
+    private var supersededDirectories: [URL] = []
+    /// The launch folder, then the last folder OSC 7 carried or zsh confirmed.
+    /// Tracked apart from the presentation, which every zsh response writes, so
+    /// a repeated report is still recognised as a repeat.
     private var reportedShellDirectory: URL?
     var onClose: (() -> Void)?
     /// A local folder the shell reported that neither the browser nor this
@@ -173,13 +180,16 @@ final class TerminalPanelController: NSViewController, LocalProcessTerminalViewD
     }
 
     init(initialDirectory: URL, localHostNames: Set<String> = TerminalPanelPresentation.localHostNames,
-         preferences: TerminalPreferences.Store = TerminalPreferences.shared) {
+         preferences: TerminalPreferences.Store = TerminalPreferences.shared,
+         kernelHostName: @escaping () -> String? = { TerminalPanelPresentation.kernelHostName }) {
         pendingDirectory = initialDirectory
         self.localHostNames = localHostNames
+        self.kernelHostName = kernelHostName
         self.preferences = preferences
         super.init(nibName: nil, bundle: nil)
         preferencesObserver = preferences.notificationCenter.addObserver(forName: .tursoraTerminalPreferencesChanged, object: preferences, queue: nil) { [weak self] _ in
             self?.applyAppearancePreferences()
+            self?.applyDirectorySyncPreferences()
         }
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -239,17 +249,42 @@ final class TerminalPanelController: NSViewController, LocalProcessTerminalViewD
         // The restart target always follows browsing; only the request to the
         // running shell is what the preference turns off.
         if preferences.configuration.terminalFollowsBrowser {
+            let previous = requestedDirectory
             requestedDirectory = url
             if let sync = directorySync {
-                // A shell that reports at its prompt is already there whenever
-                // the browser asks for the folder it last reported; only zsh's
-                // response file decides that for zsh.
-                let settled = !sync.kind.appliesRequestsWhileIdle
-                    && TerminalPanelPresentation.isSameDirectory(url, reportedShellDirectory)
-                directorySyncUpdate = TerminalDirectorySync.Update(state: settled ? .synchronized : .waiting,
+                // A shell that already is where the browser went is asked for
+                // nothing. Above all this covers the browser following a typed
+                // cd: a request left behind would undo the user's next cd.
+                let settled = directorySyncUpdate?.state == .synchronized
+                let isThere = TerminalPanelPresentation.isSameDirectory(url, presentation.reportedDirectory)
+                    // An idle zsh may be applying the outstanding request right
+                    // now, so only a newer one can override it. bash and fish
+                    // have not read theirs, so it can be taken back.
+                    && (settled || !sync.kind.appliesRequestsWhileIdle)
+                if isThere, !settled { sync.withdrawRequest() }
+                // Its path can name another folder by now, which the channel
+                // finds out, off the main thread.
+                sync.request(url, unlessEnteredBy: isThere ? terminalView?.process.shellPid : nil)
+                if isThere || settled { supersededDirectories = [] } else if let previous { supersededDirectories.append(previous) }
+                directorySyncUpdate = TerminalDirectorySync.Update(state: isThere ? .synchronized : .waiting,
                                                                    directory: presentation.reportedDirectory)
             }
-            directorySync?.request(url)
+        } else {
+            // With nothing asked for, no later report can be an answer.
+            requestedDirectory = nil
+        }
+        if isViewLoaded { updateLocation() }
+    }
+
+    /// Turning the forward direction off also takes back a request the shell
+    /// has not applied yet; the header explains both directions as they are now.
+    private func applyDirectorySyncPreferences() {
+        if !preferences.configuration.terminalFollowsBrowser, requestedDirectory != nil {
+            requestedDirectory = nil
+            if let sync = directorySync {
+                sync.withdrawRequest()
+                directorySyncUpdate = TerminalDirectorySync.Update(state: .synchronized, directory: presentation.reportedDirectory)
+            }
         }
         if isViewLoaded { updateLocation() }
     }
@@ -369,7 +404,12 @@ final class TerminalPanelController: NSViewController, LocalProcessTerminalViewD
         directorySyncUpdate = nil
         directorySyncError = nil
         requestedDirectory = nil
-        reportedShellDirectory = nil
+        // The first prompt there is no change of folder, even if the browser
+        // has moved on while the shell was starting.
+        reportedShellDirectory = directory
+        // The kernel name can follow the network, and the next shell reports
+        // the current one.
+        if let name = kernelHostName() { localHostNames.insert(name) }
         if let previous = terminalView, previous !== terminal {
             previous.processDelegate = nil
             TerminalProcessLifecycle.stop(previous.process, session: activitySession)
@@ -397,10 +437,21 @@ final class TerminalPanelController: NSViewController, LocalProcessTerminalViewD
                   !self.isShutDown, self.presentation.state == .running else { return }
             self.directorySyncUpdate = update
             if let reported = update.directory { self.presentation.reportedDirectory = reported }
+            // zsh confirms a request at an idle prompt without an OSC 7 report,
+            // so a cd back to the last reported folder would look like a repeat.
+            if update.state == .synchronized, TerminalPanelPresentation.isSameDirectory(update.directory, self.requestedDirectory) {
+                self.reportedShellDirectory = update.directory
+                self.supersededDirectories = []
+            }
             self.updateLocation()
         }
-        requestedDirectory = pendingDirectory
-        sync.request(pendingDirectory)
+        if preferences.configuration.terminalFollowsBrowser {
+            requestedDirectory = pendingDirectory
+            sync.request(pendingDirectory)
+        } else {
+            // Nothing is outstanding, so bash and fish do not start out waiting.
+            directorySyncUpdate = TerminalDirectorySync.Update(state: .synchronized, directory: nil)
+        }
         updateLocation()
     }
 
@@ -474,16 +525,23 @@ final class TerminalPanelController: NSViewController, LocalProcessTerminalViewD
         // Shells report at every prompt, and fish reports twice because it has
         // its own OSC 7 hook. Only an actual change is news for the browser.
         let changed = !TerminalPanelPresentation.isSameDirectory(url, reportedShellDirectory)
+        // Only the first report can still be a late answer: every prompt after
+        // it reads the newest request.
+        let isLateAnswer = supersededDirectories.contains { TerminalPanelPresentation.isSameDirectory($0, url) }
+        supersededDirectories = []
         reportedShellDirectory = url
         presentation.reportedDirectory = url
+        directorySync?.shellReported(url)
         // bash and fish acknowledge a request by reporting where they ended up
-        // rather than through the zsh response file.
+        // rather than through the zsh response file. An answered request stays
+        // answered: a later cd elsewhere is not waiting for anything.
         if let sync = directorySync, !sync.kind.appliesRequestsWhileIdle {
-            let arrived = TerminalPanelPresentation.isSameDirectory(url, pendingDirectory)
+            let arrived = directorySyncUpdate?.state == .synchronized
+                || TerminalPanelPresentation.isSameDirectory(url, requestedDirectory)
             directorySyncUpdate = TerminalDirectorySync.Update(state: arrived ? .synchronized : .waiting, directory: url)
         }
         updateLocation()
-        if changed { reportShellDirectory(url) }
+        if changed, !isLateAnswer { reportShellDirectory(url) }
     }
     func processTerminated(source: TerminalView, exitCode: Int32?) {
         guard !isShutDown, source === terminalView else { return }

@@ -189,6 +189,10 @@ struct TransferOptions {
     /// disk. Returns what could not be brought; throwing `TransferError.cancelled`
     /// cancels the transfer.
     var prepareSources: ((TransferTask) throws -> [FileOperations.Failure])?
+    /// Finds private storage on the volume of the given folder.
+    var replacementDirectory: (URL) throws -> URL = {
+        try FileManager.default.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: $0, create: true)
+    }
 }
 
 enum TransferError: LocalizedError {

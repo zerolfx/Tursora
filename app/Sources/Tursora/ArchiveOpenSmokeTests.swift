@@ -271,6 +271,7 @@ enum ArchiveOpenSmokeTests: SmokeSuite {
                 wc.browser.setViewMode(.details)
                 wc.browser.useCurrentViewAsDefault()
                 try await reloadChecks(root: root, window: wc, openedArchives: &openedArchives)
+                try await damagedQuickLookChecks(root: root, window: wc, openedArchives: &openedArchives)
                 try await previewChecks(root: root, window: wc, openedArchives: &openedArchives)
                 try await thumbnailChecks(root: root, window: wc, openedArchives: &openedArchives)
                 try await dragChecks(root: root, window: wc, openedArchives: &openedArchives)
@@ -315,6 +316,37 @@ enum ArchiveOpenSmokeTests: SmokeSuite {
         }
         pane.navigate(to: root)
         await waitUntil("leaving the damaged archive") { pane.currentURL?.standardizedFileURL == root.standardizedFileURL }
+    }
+
+    /// Quick Look on an entry that cannot be extracted. Refreshing the panel
+    /// when a request brought nothing asks for the same entry again, without
+    /// end, and starves the refresh that would mark its row unavailable.
+    @MainActor private static func damagedQuickLookChecks(root: URL, window wc: MainWindowController,
+                                                          openedArchives: inout [URL]) async throws {
+        let archive = root.appendingPathComponent("Damaged.zip")
+        try ArchiveSmokeTests.zip([.init("r/bad.txt", "corrupt", damaged: true)]).write(to: archive)
+        openedArchives.append(archive)
+        let bad = archive.appendingPathComponent("r/bad.txt")
+        let pane = wc.browser
+        pane.navigate(to: bad.deletingLastPathComponent())
+        await waitUntil("the archive for Quick Look lists") { pane.model.items.map(\.name) == ["bad.txt"] }
+        guard let session = ArchiveWorkspace.shared.session(for: archive) else { check("Quick Look: a session exists", false); return }
+        pane.fileView.select(urls: [bad])
+        let refreshes = pane.quickLookRefreshesForTesting
+        let shown = pane.previewPanel(nil, previewItemAt: 0)
+        check("Quick Look asks for the damaged entry behind a placeholder",
+              shown is ArchivePendingPreviewItem && pane.quickLookRequest != nil)
+        await waitUntil("Quick Look's request for the damaged entry ends") { pane.quickLookRequest == nil }
+        var failed = false
+        if case .failed = session.materializer.state(of: "r/bad.txt") { failed = true }
+        check("a request that brought nothing does not refresh Quick Look, which would ask again",
+              failed && pane.quickLookRefreshesForTesting == refreshes,
+              "failed=\(failed) refreshes=\(pane.quickLookRefreshesForTesting - refreshes)")
+        await expectEventually("and the damaged entry's row turns unavailable") {
+            pane.model.items.first { $0.name == "bad.txt" }?.canAccess == false
+        }
+        pane.navigate(to: root)
+        await waitUntil("leaving the archive for Quick Look") { pane.currentURL?.standardizedFileURL == root.standardizedFileURL }
     }
 
     /// Quick Look and the preview column on entries not yet extracted (D99).

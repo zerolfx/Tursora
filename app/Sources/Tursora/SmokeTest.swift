@@ -51,7 +51,7 @@ enum SmokeTest: SmokeSuite {
             ("Directory loading", DirectoryLoadingSmokeTests.run),
             ("Path completion", PathCompletionSmokeTests.run),
             ("File mutation safety", FileMutationSafetySmokeTests.run),
-            ("Sort, columns and sizes", SortColumnSizesSmokeTests.run),
+            ("Sort columns and sizes", SortColumnSizesSmokeTests.run),
             ("Markdown rendering", { done in MarkdownRendererSmokeTests.run(); done() }),
             ("Icon assets", { done in IconAssetsSmokeTests.run(); done() }),
             ("Server connections", { done in ServerConnectionSmokeTests.run(); done() }),
@@ -109,7 +109,8 @@ enum SmokeTest: SmokeSuite {
         ]
         // TURSORA_SMOKE_ONLY=<suite name>[,<suite name>…] runs only those
         // steps-table entries and exits, so a flaky suite can be looped without
-        // paying for a full run. A filtered run never prints the full run's
+        // paying for a full run. The list splits at commas, so a suite name
+        // holds none. A filtered run never prints the full run's
         // "SMOKE TEST PASSED" line, and a name that matches no suite fails
         // rather than reporting an empty run as green. Preferences isolation
         // always runs first: it snapshots the production domain that later
@@ -1650,6 +1651,12 @@ enum SmokeTest: SmokeSuite {
         check("kind of a text file", FileInfo.kind(of: file).lowercased().contains("text"), FileInfo.kind(of: file))
         check("bundle info has a version", FileInfo.bundleInfo(for: URL(fileURLWithPath: "/System/Applications/Calculator.app")).contains { $0.0 == "Version" })
         check("volume info for /", FileInfo.volumeInfo(for: URL(fileURLWithPath: "/")).contains { $0.0 == "Capacity" })
+        check("available space falls back when important-usage space is unknown",
+              FileInfo.availableCapacity(important: 0, available: 500) == 500
+                && FileInfo.availableCapacity(important: nil, available: 500) == 500)
+        check("available space prefers the important-usage figure, which counts purgeable files",
+              FileInfo.availableCapacity(important: 700, available: 500) == 700)
+        check("a full volume has no available space", FileInfo.availableCapacity(important: 0, available: 0) == 0)
         FileInfo.computeSize(of: [dir], countingChildren: true) { size in
             guard size.finished else { return }
             check("folder size counts 2 items and 3 bytes", size.items == 2 && size.bytes == 3, "\(size)")

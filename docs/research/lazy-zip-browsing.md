@@ -119,6 +119,8 @@ when this record was written:
 - **"There is no literal-match option, so per-entry extraction is impossible."** There is.
   `tar -x -f t.zip -C out 'star*.txt'` takes three files; `tar -x -f t.zip -C out 'star\*.txt'` takes
   exactly one. Escaping `*`, `?`, `[`, `]` and `\` is mandatory, and over-escaping is harmless.
+  So are `^` and `$`, which anchor a pattern's two ends: asking for `^_^.txt` took `_^.txt`, and the
+  folder include `US$` was "Not found in archive" (measured).
 
 A third claim, that `--mac-metadata` costs resource forks, is also false — measured, single-member
 extraction **with** the flag restores `com.apple.ResourceFork` and `com.apple.metadata:*`, and without it
@@ -149,6 +151,8 @@ silently truncates a subtree.
 `etc/evil.txt`, `C:/win.txt` to `win.txt`, `./dotslash.txt` to `dotslash.txt`. The tree performs the
 same rewrites so a listed row resolves to the path extraction will actually write. A row that cannot be
 addressed at all — a `..` component, or a name the listing had to escape — is listed and inert.
+Only an ASCII letter before the colon is a drive prefix: `上:下册.txt` and `é:B.txt` keep their whole
+names (measured).
 
 One behaviour change falls out of that and is worth stating plainly: an archive containing a `..` entry
 **used to refuse to open at all**, because the whole-archive extraction exited non-zero. Now it opens and
@@ -216,7 +220,9 @@ central-directory record, not just the first local header, and never asks for an
 (D94). The check was run against the unfixed code first and failed there with the six zero bytes.
 
 A package containing an encrypted member is extracted whole with that member passed as `--exclude`,
-which works on either side of `-T` and leaves nothing behind (measured).
+which works on either side of `-T` and leaves nothing behind (measured). Every `--exclude` starts with
+`^`: without it a pattern also matches after any `/`, so leaving out an encrypted `Demo.app/x` published
+`y/Demo.app` without its own `x`, and reported nothing (measured).
 
 Separately, package status is decided per path by extension, so the skeleton used to create
 `Demo.app/Contents` — and with it the package's empty shell — before the package was extracted. A
@@ -258,6 +264,14 @@ One thing only running the suite revealed: `RENAME_NOFOLLOW_ANY` applies to **bo
 lives under `$TMPDIR`, which is under `/var`, itself a symbolic link, so publication failed with ELOOP
 on every member until the staging side was put through `realpath(3)` as the destination already was.
 
+Moving a folder to another parent needs write permission on the folder itself, and moving a file needs
+it on the folder it leaves, so a package stored at mode 0555, or a file under a folder stored that way,
+was refused with `EACCES`. The package is made writable for the rename and gets its mode back; staged
+folders are scaffolding and are simply opened. Setting the quarantine attribute needs write permission
+on the item, and is handled the same way. An access control list the archive carries can deny both moves
+and is removed, from the item, from everything inside a package and from the scaffolding; see
+[finder-archives.md](finder-archives.md).
+
 For a Finder-made archive, `-v` names only real entries (no `__MACOSX` lines) and a custom extended
 attribute survives both a selection and a leaf extraction. A selection also announces the selected
 folder's own record (`x F/`), which attribution counts as a known name.
@@ -269,7 +283,8 @@ a device — an ordinary Mac, measured — and the clone carries `com.apple.quar
 is the only file a session ever reads. Renaming the original after opening is checked to change
 nothing. With cloning forced to fail, replacing the original is checked to be refused as
 `sourceChanged`, to leave no member failed for good, and to make the holding workspace mount the new
-archive and read its new contents.
+archive and read its new contents. A symbolic link to a ZIP is resolved before it is cloned, since
+`CLONE_NOFOLLOW` would clone the link; the location keeps the link's name.
 
 Closing and quitting are checked with a runner that holds a batch in flight: a session closed mid-run
 keeps its storage until the child stops, then removes it and completes once, and a quit does not
@@ -296,6 +311,10 @@ spelling it was created with. The tree does the same, keyed by the folded path.
 
 So the tree folds with `folding(options: .caseInsensitive, locale: nil)`, with a `lowercased()` fast
 path for ASCII, and only when the storage volume reports `volumeSupportsCaseSensitiveNames == false`.
+
+**Sizes.** A ZIP64 record can claim a size up to `Int64.max`, and `tar -tvf` repeats it with exit 0.
+Each size is held to `Int64.max / 500,000`, about 18 TB, so the sizes of every entry a listing may hold
+still add up.
 
 **Unicode normalization needs no code.** An archive holding `café.txt` in NFC then in NFD lists
 *both* as NFD (`63 61 66 65 cc 81`): libarchive converts every name to NFD on macOS. An NFC pattern in

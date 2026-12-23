@@ -17,6 +17,7 @@ enum SearchEntrySmokeTests: SmokeSuite {
                 try "other match".write(to: root.appendingPathComponent("other.txt"), atomically: true, encoding: .utf8)
                 try "nested match".write(to: child.appendingPathComponent("needle-child.txt"), atomically: true, encoding: .utf8)
                 await savedQueries(root: root)
+                await customDates(root: root, fixture: fixture)
                 for mode: ViewMode in [.details, .icons] {
                     await entry(mode: mode, root: root, child: child, fixture: fixture)
                 }
@@ -240,6 +241,48 @@ enum SearchEntrySmokeTests: SmokeSuite {
         panel.refreshSavedSearches(selecting: typed.id)
         panel.openSavedButton.performClick(nil)
         check("opening saved type-only conditions still starts a valid query", requests == [typed.request] && clears == 1)
+    }
+
+    /// Custom Dates… is the user's choice even before a bound is set: the
+    /// searches it starts must not put its rows away again.
+    @MainActor private static func customDates(root: URL, fixture: URL) async {
+        let store = DirectoryViewPropertiesStore(fileURL: fixture.appendingPathComponent("custom-dates-views.json"))
+        let wc = MainWindowController(provider: LocalFileProvider(), places: PlacesModel(), initialURL: root, viewPropertiesStore: store)
+        defer { wc.close() }
+        wc.window?.makeKeyAndOrderFront(nil)
+        let browser = wc.browser, panel = wc.browser.searchPanel
+        await listed(browser, at: root)
+        type("needle", in: wc)
+        panel.optionsButton.performClick(nil)
+        await searched(browser, name: "needle")
+
+        func submitted(_ label: String, bounded: Bool, _ change: () -> Void) async {
+            let before = browser.searchSession.generation
+            change()
+            await waitUntil("custom dates: \(label) starts a query") {
+                browser.searchSession.generation > before && !browser.searchSession.status.isSearching
+            }
+            check("custom dates: \(label) keeps the choice and its rows",
+                  panel.datePopup.titleOfSelectedItem == "Custom Dates…" && !panel.afterCheckbox.isHiddenOrHasHiddenAncestor
+                      && (browser.searchSession.request?.modifiedAfter != nil) == bounded,
+                  "\(panel.datePopup.titleOfSelectedItem ?? "nil"), hidden=\(panel.afterCheckbox.isHiddenOrHasHiddenAncestor)")
+        }
+        await submitted("choosing them", bounded: false) {
+            panel.datePopup.selectItem(withTitle: "Custom Dates…")
+            dispatch(panel.datePopup)
+        }
+        await submitted("setting Since", bounded: true) { panel.afterCheckbox.performClick(nil) }
+        await submitted("clearing Since again", bounded: false) { panel.afterCheckbox.performClick(nil) }
+        panel.clear(nil)
+        check("custom dates: Clear puts them away", panel.datePopup.titleOfSelectedItem == "Modified Anytime"
+              && panel.afterCheckbox.isHiddenOrHasHiddenAncestor, panel.datePopup.titleOfSelectedItem ?? "nil")
+        panel.datePopup.selectItem(withTitle: "Custom Dates…")
+        dispatch(panel.datePopup)
+        browser.closeSearch()
+        await listed(browser, at: root)
+        browser.showSearch()
+        check("custom dates: a new search does not start with an abandoned choice",
+              panel.datePopup.titleOfSelectedItem == "Modified Anytime", panel.datePopup.titleOfSelectedItem ?? "nil")
     }
 
     @MainActor private static func type(_ value: String, in wc: MainWindowController) {

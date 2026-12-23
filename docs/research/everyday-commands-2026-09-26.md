@@ -59,7 +59,8 @@ than adopting Dolphin's Linux shortcut.
   URLs without a preceding Cut. It uses ordinary transfer conflict handling,
   progress and undo. It refuses archive-owned sources and cannot write to a ZIP,
   search destination or Trash. Clipboard clearing is conditional on its generation
-  still matching the command's captured clipboard.
+  still matching the command's captured clipboard, and on something having been
+  moved: a cancelled or failed move leaves it.
 - Deselect All (`Option-Command-A`) and Invert Selection operate only when a file
   view has focus. The list uses all displayed file rows (including expanded
   descendants); Icons uses its displayed entries; Columns uses the selected

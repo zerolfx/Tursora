@@ -130,7 +130,23 @@ enum FileInfo {
         ((try? FileManager.default.attributesOfItem(atPath: url.path))?[.immutable] as? Bool) ?? false
     }
 
+    // `setAttributes` follows a symbolic link, while the reads describe the
+    // link itself. For a link, use the calls that act on the link.
+
+    private static func isSymbolicLink(_ url: URL) -> Bool {
+        var info = stat()
+        return lstat(url.path, &info) == 0 && info.st_mode & S_IFMT == S_IFLNK
+    }
+
+    private static func setLinkValues(_ url: URL, _ change: (inout URLResourceValues) -> Void) throws {
+        var values = URLResourceValues()
+        change(&values)
+        var link = url
+        try link.setResourceValues(values)
+    }
+
     static func setLocked(_ locked: Bool, _ url: URL) throws {
+        if isSymbolicLink(url) { try setLinkValues(url) { $0.isUserImmutable = locked }; return }
         try FileManager.default.setAttributes([.immutable: locked], ofItemAtPath: url.path)
     }
 
@@ -139,6 +155,7 @@ enum FileInfo {
     }
 
     static func setHiddenExtension(_ hidden: Bool, _ url: URL) throws {
+        if isSymbolicLink(url) { try setLinkValues(url) { $0.hasHiddenExtension = hidden }; return }
         try FileManager.default.setAttributes([.extensionHidden: hidden], ofItemAtPath: url.path)
     }
 
@@ -226,6 +243,13 @@ enum FileInfo {
         return rows
     }
 
+    /// The important-usage figure counts space macOS can purge, as Finder's
+    /// does, but reads 0 on volumes that do not support it.
+    static func availableCapacity(important: Int64?, available: Int?) -> Int64 {
+        if let important, important > 0 { return important }
+        return Int64(available ?? 0)
+    }
+
     /// Capacity / Available / Used / Format when the item is a mount point.
     static func volumeInfo(for url: URL) -> [(String, String)] {
         guard let v = try? url.resourceValues(forKeys: [.isVolumeKey, .volumeTotalCapacityKey, .volumeAvailableCapacityForImportantUsageKey,
@@ -233,7 +257,7 @@ enum FileInfo {
               v.isVolume == true else { return [] }
         var rows: [(String, String)] = []
         let total = Int64(v.volumeTotalCapacity ?? 0)
-        let available = v.volumeAvailableCapacityForImportantUsage ?? Int64(v.volumeAvailableCapacity ?? 0)
+        let available = availableCapacity(important: v.volumeAvailableCapacityForImportantUsage, available: v.volumeAvailableCapacity)
         rows.append(("Capacity", "\(shortBytes(total)) (\(longBytes(total)))"))
         rows.append(("Available", "\(shortBytes(available)) (\(longBytes(available)))"))
         rows.append(("Used", "\(shortBytes(total - available)) (\(longBytes(total - available)))"))
@@ -322,6 +346,10 @@ enum FileInfo {
     }
 
     static func setMode(_ mode: Int, of url: URL) throws {
+        if isSymbolicLink(url) {
+            guard lchmod(url.path, mode_t(mode)) == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+            return
+        }
         try FileManager.default.setAttributes([.posixPermissions: mode], ofItemAtPath: url.path)
     }
 

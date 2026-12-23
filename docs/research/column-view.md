@@ -79,6 +79,12 @@ The first version of the check used the fixture's existing `top.txt`, which fits
 
 Confirmed in a packaged build before release: with the column dragged to its 100 pt minimum, folder and file rows keep both their icons and their names, long names included.
 
+### An unchanged rename ends without a word, 2026-12-22
+
+`NSBrowser` sends `browser(_:setObjectValue:forItem:)` only when an edit changed the text. Return, or a click elsewhere, on an untouched name ends the edit with no delegate call at all, so a controller that clears its renaming state there stays in it. The end is read from the field editor instead (`NSText.didEndEditingNotification`), which is sent either way. Measured with the control in a headless window; the *Column view* suite holds both endings.
+
+In the same session, `doubleAction` was seen to be sent for a double-click in the space below a column's rows too, with `clickedRow` −1 and, past the first column, the folder that column shows still selected.
+
 ### Dragging out of the column view does not start, 2026-12-16
 
 Computer-use evidence from a packaged build of `main` plus the [fork adoption](fork-adoption-2026-12-16.md) changes, none of which touch the column view. The app ran with an isolated defaults domain, session file and view-properties file; every fixture and destination was a scratch folder, never the real Desktop. Input was synthetic: a mouse down, a 0.3 s hold, six moves 0.1–0.3 s apart, a 0.5–0.8 s hover over the target, a mouse up. The same input was used on the list view as the control.

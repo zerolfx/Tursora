@@ -78,8 +78,12 @@ enum BSDTarListingParser {
         // `s` there is setuid over an execute bit (`S` is setuid without one).
         let modeCharacters = Array(parts[0])
         let executable = kind == .file && modeCharacters.count > 3 && "xs".contains(modeCharacters[3])
-        return ArchiveEntrySummary(name: name, uncompressedSize: max(0, size), kind: kind, isExecutable: executable)
+        return ArchiveEntrySummary(name: name, uncompressedSize: min(max(0, size), maximumEntryBytes), kind: kind, isExecutable: executable)
     }
+
+    /// A ZIP64 record can claim any size up to `Int64.max`. Held to about
+    /// 18 TB each, the sizes of every entry a listing may hold still add up.
+    static let maximumEntryBytes = Int64.max / Int64(BSDTarArchiveListing.maximumEntries)
 
     static func entries(from listing: String) -> [ArchiveEntrySummary] {
         listing.split(separator: "\n", omittingEmptySubsequences: true).compactMap { entry(from: String($0)) }

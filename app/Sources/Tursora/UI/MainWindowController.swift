@@ -321,7 +321,13 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         window.title = provider.displayName(for: representedURL)
         window.representedURL = representedURL
         sidebar.syncSelection(to: browser.archiveSourceURL?.deletingLastPathComponent() ?? url)
-        terminalPanel?.followDirectory(terminalWorkingDirectory)
+        // A search or the folder already shown announces the same location
+        // again. That is not a request, and must not undo a cd in the shell.
+        // Nor is a new pane, announced before it has a folder to show.
+        if let folder = terminalWorkingDirectory,
+           !TerminalPanelPresentation.isSameDirectory(folder, terminalPanel?.pendingDirectory) {
+            terminalPanel?.followDirectory(folder)
+        }
         validateNavigation()
         syncFilterUI()
         refreshPreview()
@@ -330,7 +336,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
     @objc func toggleTerminal(_ sender: Any?) {
         guard AppPreferences.experimentalTerminalEnabled else { return }
         if isTerminalVisible { hideTerminal(); return }
-        let panel = terminalPanel ?? TerminalPanelController(initialDirectory: terminalWorkingDirectory)
+        let panel = terminalPanel ?? TerminalPanelController(initialDirectory: terminalWorkingDirectory ?? provider.homeURL)
         panel.onClose = { [weak self] in self?.hideTerminal() }
         panel.onShellDirectoryChanged = { [weak self] url in self?.followShellDirectory(url) }
         terminalPanel = panel
@@ -356,8 +362,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
     }
 
     /// A terminal may work beside a ZIP, never inside its temporary snapshot.
-    private var terminalWorkingDirectory: URL {
-        browser.archiveSourceURL?.deletingLastPathComponent() ?? browser.currentURL ?? provider.homeURL
+    /// Nil while the pane has not shown its first location yet.
+    private var terminalWorkingDirectory: URL? {
+        browser.archiveSourceURL?.deletingLastPathComponent() ?? browser.currentURL
     }
 
     @objc func togglePreviewPane(_ sender: Any?) {
@@ -734,6 +741,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
     }
 
     var isSplit: Bool { tabs.isSplit }
+    var canTransferToOtherPane: Bool { tabs.currentPage.inactive?.canModifyCurrentLocation == true }
     func openInNewTab(_ url: URL, activate: Bool) { tabs.newTab(at: url, activate: activate) }
     func openInNewWindow(_ url: URL) { (NSApp.delegate as? AppDelegate)?.newWindow(at: url) }
     func openInOtherPane(_ url: URL) { tabs.openInOtherPane(url) }
@@ -832,8 +840,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         case #selector(goUp(_:)):       return browser.canGoUp
         case #selector(openSelection(_:)): return browser.canOpenSelection
         case #selector(newFolder(_:)): return browser.canModifyCurrentLocation
-        case #selector(getInfo(_:)), #selector(getSummaryInfo(_:)), #selector(showInspector(_:)):
-            return !browser.isBrowsingArchive && browser.currentURL != nil
+        case #selector(getInfo(_:)), #selector(getSummaryInfo(_:)): return !browser.infoTargets.isEmpty
+        case #selector(showInspector(_:)): return !browser.isBrowsingArchive && browser.currentURL != nil
         case #selector(performFileAction(_:)): return validateFileAction(item)
         case #selector(compressSelection(_:)), #selector(extractSelection(_:)):
             return browser.canModifyCurrentLocation && browser.validateMenuItem(item)
@@ -905,21 +913,21 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         let count = browser.fileView.selectedItems.count
         switch action {
         case .newFolder: return browser.canModifyCurrentLocation
-        case .getInfo: return !browser.isBrowsingArchive && browser.currentURL != nil
+        case .getInfo: return !browser.infoTargets.isEmpty
         case .open: return browser.canOpenSelection
         case .quickLook: return browser.canPreviewSelection
         case .copy: return browser.hasAccessibleSelection
         case .rename:
             // Finder's plural wording for a multi-selection batch rename.
             item.title = BrowserViewController.batchRenameTitle(count: count)
-            return browser.canModifySelectedItems && count >= 1
+            return browser.canModifySelectedItems && !browser.isBrowsingTrash && count >= 1
         case .compress:
             item.title = browser.compressionTitle
             return browser.canModifyCurrentLocation && count > 0
         case .extract: return browser.canModifyCurrentLocation && browser.canExtractSelection
         case .paste:
             return browser.canModifyCurrentLocation && browser.validateMenuItem(NSMenuItem(title: "", action: #selector(BrowserViewController.paste(_:)), keyEquivalent: ""))
-        case .duplicate, .trash: return browser.canModifySelectedItems && count > 0
+        case .duplicate, .trash: return browser.canModifySelectedItems && !browser.isBrowsingTrash && count > 0
         }
     }
 
@@ -1155,6 +1163,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSToolba
         shutdownTerminal()
         shutdownPreview()
         sidebar.setFoldersActive(false)
+        // Undo entries keep their panes alive, and a closed window has no Undo.
+        window?.undoManager?.removeAllActions()
         if let shortcutsObserver { NotificationCenter.default.removeObserver(shortcutsObserver) }
         shortcutsObserver = nil
         if let preferencesObserver { NotificationCenter.default.removeObserver(preferencesObserver) }

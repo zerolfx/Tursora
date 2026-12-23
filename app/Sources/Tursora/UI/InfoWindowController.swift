@@ -110,6 +110,9 @@ final class InfoWindowController: NSWindowController, NSWindowDelegate, NSTextFi
     private var nameFieldURL: URL?
     private var commentsView: NSTextView?
     private var commentsURL: URL?
+    /// The comment as the text view last took it from the file or wrote it
+    /// back: only text that differs from it was edited here.
+    private var loadedComment = ""
     /// Each section acts on the item it was built for, never on whatever
     /// `urls[0]` is by the time a sheet or a deferred click lands.
     private var generalURL: URL?
@@ -242,7 +245,7 @@ final class InfoWindowController: NSWindowController, NSWindowDelegate, NSTextFi
                 row.trailingAnchor.constraint(equalTo: stack.trailingAnchor),
             ])
         }
-        fileIDs = Dictionary(uniqueKeysWithValues: urls.compactMap { u in FileInfo.fileID(of: u).map { (u, $0) } })
+        fileIDs = Dictionary(urls.compactMap { u in FileInfo.fileID(of: u).map { (u, $0) } }, uniquingKeysWith: { first, _ in first })
         startSizeCalculation()
         watchParents()
         updateWrappingWidths()
@@ -479,14 +482,14 @@ final class InfoWindowController: NSWindowController, NSWindowDelegate, NSTextFi
     /// Renames `target`, follows it if it is one of ours, and registers the
     /// reverse rename with the Info window's undo manager.
     @discardableResult
-    private func rename(_ target: URL, to newName: String) -> Bool {
+    private func rename(_ target: URL, to newName: String, restoring: Bool = false) -> Bool {
         let oldName = target.lastPathComponent
         do {
-            let newURL = try FileOperations.rename(target, to: newName)
-            follow(target, to: newURL)
+            let newURL = try FileOperations.rename(target, to: newName, restoring: restoring)
+            follow([target: newURL])
             if SmokeTest.isRequested { print("   [info] renamed \(oldName) → \(newURL.lastPathComponent)") }
             if let undo = window?.undoManager {
-                undo.registerUndo(withTarget: self) { me in me.rename(newURL, to: oldName) }
+                undo.registerUndo(withTarget: self) { me in me.rename(newURL, to: oldName, restoring: true) }
                 undo.setActionName("Rename")
             }
             DirectoryChanges.post([target.deletingLastPathComponent()], renamed: (from: target, to: newURL))
@@ -538,6 +541,7 @@ final class InfoWindowController: NSWindowController, NSWindowDelegate, NSTextFi
         tv.autoresizingMask = [.width]
         tv.textContainer?.widthTracksTextView = true
         tv.string = FileInfo.comment(for: url)
+        loadedComment = tv.string
         tv.delegate = self
         scroll.documentView = tv
         commentsView = tv
@@ -551,12 +555,16 @@ final class InfoWindowController: NSWindowController, NSWindowDelegate, NSTextFi
         resumeDeferredRebuild()
     }
 
-    /// Writes the comment to the item the text view was built for, if it changed.
+    /// Writes the comment to the item the text view was built for, if it was
+    /// edited here. Unedited text may be older than the file's comment, which
+    /// Finder or another window can have changed meanwhile.
     func saveComment() {
-        guard let tv = commentsView, let target = commentsURL else { return }
+        guard let tv = commentsView, let target = commentsURL, tv.string != loadedComment else { return }
         let text = tv.string
-        guard text != FileInfo.comment(for: target) else { return }
-        do { try FileInfo.setComment(text, for: target) } catch { report(error) }
+        do {
+            if text != FileInfo.comment(for: target) { try FileInfo.setComment(text, for: target) }
+            loadedComment = text
+        } catch { report(error) }
     }
 
     // Open with: the default app, the others, "Other…", and Change All.
@@ -802,30 +810,37 @@ final class InfoWindowController: NSWindowController, NSWindowDelegate, NSTextFi
 
     @objc private func directoriesChanged(_ note: Notification) {
         guard let dirs = note.userInfo?["directories"] as? [URL] else { return }
-        if let from = note.userInfo?["renamedFrom"] as? URL, let to = note.userInfo?["renamedTo"] as? URL { follow(from, to: to) }
+        if let renames = note.userInfo?["renames"] as? [URL: URL] { follow(renames) }
         let parents = Set(urls.map { $0.deletingLastPathComponent().standardizedFileURL.path })
         guard dirs.contains(where: { parents.contains($0.standardizedFileURL.path) }) else { return }
         parentsChanged()
     }
 
-    /// An item was renamed (here or elsewhere): keep showing it under its new name.
-    private func follow(_ from: URL, to: URL) {
-        guard let i = urls.firstIndex(of: from) else { return }
-        urls[i] = to
-        if nameFieldURL == from { nameFieldURL = to }
-        if commentsURL == from { commentsURL = to }
-        if generalURL == from { generalURL = to }
-        if openWithURL == from { openWithURL = to }
-        if permissionsURL == from { permissionsURL = to }
-        if let id = fileIDs.removeValue(forKey: from) { fileIDs[to] = id }
+    /// Items were renamed (here or elsewhere): keep showing them under their
+    /// new names. Each URL moves once, from the name it had before the renames.
+    /// By path: a listed folder's URL ends in a slash and one a rename built
+    /// does not, and those two are not equal.
+    private func follow(_ renames: [URL: URL]) {
+        let new = Dictionary(renames.map { ($0.key.path, $0.value) }, uniquingKeysWith: { first, _ in first })
+        guard urls.contains(where: { new[$0.path] != nil }) else { return }
+        func moved(_ url: URL) -> URL { new[url.path] ?? url }
+        urls = urls.map(moved)
+        nameFieldURL = nameFieldURL.map(moved)
+        commentsURL = commentsURL.map(moved)
+        generalURL = generalURL.map(moved)
+        openWithURL = openWithURL.map(moved)
+        permissionsURL = permissionsURL.map(moved)
+        fileIDs = Dictionary(fileIDs.map { (moved($0.key), $0.value) }, uniquingKeysWith: { first, _ in first })
     }
 
     private func parentsChanged() {
-        // A missing item may just have been renamed outside the app: look for its inode.
-        for u in urls where !FileManager.default.fileExists(atPath: u.path) {
-            if let id = fileIDs[u], let moved = FileInfo.sibling(of: u, withFileID: id) { follow(u, to: moved) }
+        // A missing item may just have been renamed outside the app: look for
+        // its inode. One already shown is another item here — a file that took
+        // this one's place, or a second hard link — so this one is gone.
+        for u in urls where !FileOperations.itemExists(u) {
+            if let id = fileIDs[u], let moved = FileInfo.sibling(of: u, withFileID: id), !urls.contains(moved) { follow([u: moved]) }
         }
-        if urls.contains(where: { !FileManager.default.fileExists(atPath: $0.path) }) {
+        if urls.contains(where: { !FileOperations.itemExists($0) }) {
             // Finder closes the Info window of an item that is gone; the Inspector moves on.
             if mode == .inspector { syncWithMainWindow(force: true) } else { close() }
             return
@@ -919,6 +934,7 @@ final class InfoWindowController: NSWindowController, NSWindowDelegate, NSTextFi
     func beginEditingName() { if let nameField { window?.makeFirstResponder(nameField) } }
     func typeName(_ text: String) { nameField?.stringValue = text }
     func typeComment(_ text: String) { commentsView?.string = text }
+    var shownComment: String? { commentsView?.string }
     var isSizeFinished: Bool { lastSize?.finished ?? false }
     func section(_ key: String) -> InfoSection? { sections.first { $0.key == key } }
 }

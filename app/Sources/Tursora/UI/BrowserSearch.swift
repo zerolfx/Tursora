@@ -15,8 +15,7 @@ extension BrowserViewController {
             guard let self else { return }
             self.pendingWorkspaceView = nil
             self.nameFilter = ""
-            self.searchReloadCompletions = []
-            self.searchSelection = []
+            self.restoration = nil
             self.searchSession.clear()
             if let currentURL = self.currentURL { self.onLocationChanged?(currentURL) }
         }
@@ -27,9 +26,11 @@ extension BrowserViewController {
         searchPanel.onClose = { [weak self] in self?.closeSearch() }
         searchSession.onChange = { [weak self] in
             guard let self, self.isSearching else { return }
-            let selected = self.fileView.selectedItems.map(\.url)
+            let view = self.viewToKeep()
+            self.isReplacingRows = true
             self.model.replaceSearchResults(self.searchSession.results)
-            self.fileView.select(urls: self.searchSelection.isEmpty ? selected : self.searchSelection)
+            self.isReplacingRows = false
+            self.show(view)
             let status = self.searchSession.status
             let failed: Bool
             if case .failed = status { failed = true } else { failed = false }
@@ -38,19 +39,14 @@ extension BrowserViewController {
             self.searchPanel.update(status: message, resultCount: self.model.items.count,
                                     isRunning: status.isSearching, isError: failed)
             if !status.isSearching {
-                self.searchSelection = []
+                self.restoration = nil
                 if case .finished = status {
                     self.restorePendingWorkspaceView()
                     self.host?.contentsDidChange(in: self)
                 }
-                let completions = self.searchReloadCompletions
-                self.searchReloadCompletions = []
-                completions.forEach { $0() }
             }
         }
-        model.onReloadResults = { [weak self] completion in
-            self?.restartSearch(completion: completion)
-        }
+        model.onReloadResults = { [weak self] in self?.restartSearch() }
     }
 
     @objc func showSearchAction(_ sender: Any?) { showSearch() }
@@ -121,8 +117,6 @@ extension BrowserViewController {
         }
         prepareSearchDisplay()
         nameFilter = ""
-        searchReloadCompletions = []
-        searchSelection = []
         isSearching = true
         model.beginSearchResults()
         searchPanel.present(request: request)
@@ -130,10 +124,9 @@ extension BrowserViewController {
         if let currentURL { onLocationChanged?(currentURL) }
     }
 
-    func restartSearch(completion: (() -> Void)? = nil) {
-        guard isSearching, let request = searchSession.request else { completion?(); return }
-        if searchSelection.isEmpty { searchSelection = fileView.selectedItems.map(\.url) }
-        if let completion { searchReloadCompletions.append(completion) }
+    func restartSearch() {
+        guard isSearching, let request = searchSession.request else { return }
+        keepViewForRerun()
         searchSession.start(request)
     }
 
@@ -144,8 +137,7 @@ extension BrowserViewController {
         searchPanel.cancelPendingSearch()
         searchPanel.setShowsOptions(false)
         searchPanel.update(status: "", resultCount: 0, isRunning: false)
-        searchReloadCompletions = []
-        searchSelection = []
+        restoration = nil
         searchPanel.view.isHidden = true
         searchPanelHeight?.isActive = true
     }
@@ -158,22 +150,8 @@ extension BrowserViewController {
         view.window?.makeFirstResponder(focusView)
     }
 
-    func reloadSelectingURLs(_ urls: [URL]) {
-        if isSearching {
-            searchSelection = urls
-            restartSearch()
-        } else {
-            model.reload { [weak self] in self?.fileView.select(urls: urls) }
-        }
-    }
-
     func revealSearchResult(_ url: URL) {
         guard isSearching else { return }
-        navigate(to: url.deletingLastPathComponent())
-        // A reload completion is tied to the directory model's load generation.
-        model.reload { [weak self] in
-            guard let self, self.currentURL?.standardizedFileURL == url.deletingLastPathComponent().standardizedFileURL else { return }
-            self.fileView.select(urls: [url])
-        }
+        reveal([url], in: url.deletingLastPathComponent())
     }
 }

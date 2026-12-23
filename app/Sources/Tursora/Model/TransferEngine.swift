@@ -9,14 +9,18 @@ private struct TransferIdentity: Equatable {
     let flags: UInt32
     let modified: timespec
     let changed: timespec
+    let hardLinked: Bool
     init(_ s: stat) {
         device = s.st_dev; inode = s.st_ino; mode = s.st_mode; size = s.st_size; flags = s.st_flags
         modified = s.st_mtimespec; changed = s.st_ctimespec
+        hardLinked = s.st_mode & S_IFMT == S_IFREG && s.st_nlink > 1
     }
     static func == (a: Self, b: Self) -> Bool {
         a.device == b.device && a.inode == b.inode && a.mode == b.mode && a.size == b.size && a.flags == b.flags &&
         a.modified.tv_sec == b.modified.tv_sec && a.modified.tv_nsec == b.modified.tv_nsec &&
-        a.changed.tv_sec == b.changed.tv_sec && a.changed.tv_nsec == b.changed.tv_nsec
+        // Moving one hard link stamps the change time that every other name of
+        // the file shares, so such a file is compared without it.
+        ((a.hardLinked && b.hardLinked) || (a.changed.tv_sec == b.changed.tv_sec && a.changed.tv_nsec == b.changed.tv_nsec))
     }
     func sameItem(as other: Self) -> Bool { device == other.device && inode == other.inode }
     var type: mode_t { mode & S_IFMT }
@@ -36,12 +40,93 @@ private func posixError(_ url: URL) -> Error {
     NSError(domain: NSPOSIXErrorDomain, code: Int(errno), userInfo: [NSFilePathErrorKey: url.path])
 }
 
+/// Publishes without ever overwriting: a concurrent task or external process
+/// may create the target after its absence was checked.
+enum ExclusiveRename {
+    /// Replaceable so checks can stand in for a volume without RENAME_EXCL.
+    static var native: (String, String) -> Int32 = { renamex_np($0, $1, UInt32(RENAME_EXCL)) }
+
+    static func perform(_ source: URL, to target: URL) throws {
+        if native(source.path, target.path) == 0 { return }
+        // FAT, exFAT and some network volumes refuse the flag itself. A check
+        // followed by a plain rename is all they offer, so only there a target
+        // created between the two calls could still be replaced.
+        guard errno == ENOTSUP else { throw posixError(target) }
+        var from = stat(), to = stat()
+        guard lstat(source.path, &from) == 0 else { throw posixError(source) }
+        if lstat(target.path, &to) == 0 {
+            // Only a case-only change may find the item itself at the target;
+            // another hard link to it is an occupied name like any other.
+            guard from.st_dev == to.st_dev, from.st_ino == to.st_ino,
+                  source.path.caseInsensitiveCompare(target.path) == .orderedSame else { errno = EEXIST; throw posixError(target) }
+        } else if errno != ENOENT { throw posixError(target) }
+        guard Darwin.rename(source.path, target.path) == 0 else { throw posixError(target) }
+    }
+}
+
+extension FileOperations {
+    /// An inherited or copied entry such as "everyone deny delete" would stop
+    /// the app moving or deleting its own private item.
+    static func clearAccessControlList(_ url: URL) throws {
+        guard let current = acl_get_link_np(url.path, ACL_TYPE_EXTENDED) else { return }
+        acl_free(UnsafeMutableRawPointer(current))
+        guard let empty = acl_init(1) else { throw posixError(url) }
+        defer { acl_free(UnsafeMutableRawPointer(empty)) }
+        try setAccessControlList(empty, on: url)
+    }
+
+    /// Never follows a link. acl_set_link_np refuses one with ENOTSUP, so the
+    /// link's own list is set through a descriptor of the link itself.
+    static func setAccessControlList(_ list: acl_t, on url: URL) throws {
+        if acl_set_link_np(url.path, ACL_TYPE_EXTENDED, list) == 0 { return }
+        guard errno == ENOTSUP, (try? TransferIdentity.read(url))?.type == S_IFLNK else { throw posixError(url) }
+        let link = open(url.path, O_RDONLY | O_SYMLINK)
+        guard link >= 0 else { throw posixError(url) }
+        defer { close(link) }
+        guard acl_set_fd_np(link, list, ACL_TYPE_EXTENDED) == 0 else { throw posixError(url) }
+    }
+}
+
+/// Lifts, only around the app's own rename, what would refuse it on an item the
+/// app published itself: the Locked and append flags, an ACL that denies delete,
+/// and the missing write bit without which a folder cannot change its parent.
+private final class OwnedItemAccess {
+    private static let locked = UInt32(UF_IMMUTABLE | UF_APPEND)
+    private let flags: UInt32?
+    private let mode: mode_t?
+    private let acl: acl_t?
+    init(_ url: URL, _ item: TransferIdentity) throws {
+        flags = item.flags & Self.locked != 0 ? item.flags : nil
+        mode = item.type == S_IFDIR && item.mode & 0o200 == 0 ? item.mode & 0o7777 : nil
+        acl = acl_get_link_np(url.path, ACL_TYPE_EXTENDED)
+        do { try lift(url) }
+        catch { guard restore(url) else { throw TransferError.recovery([url]) }; throw error }
+    }
+    deinit { if let acl { acl_free(UnsafeMutableRawPointer(acl)) } }
+    /// Flags go first and come back last: while set they refuse the others.
+    func lift(_ url: URL) throws {
+        if let flags, lchflags(url.path, flags & ~Self.locked) != 0 { throw posixError(url) }
+        if acl != nil { try FileOperations.clearAccessControlList(url) }
+        if let mode, chmod(url.path, mode | 0o700) != 0 { throw posixError(url) }
+    }
+    func restore(_ url: URL) -> Bool {
+        if let mode, chmod(url.path, mode) != 0 { return false }
+        if let acl, (try? FileOperations.setAccessControlList(acl, on: url)) == nil { return false }
+        if let flags, lchflags(url.path, flags) != 0 { return false }
+        return true
+    }
+}
+
 /// Owns only private replacement directories this transfer created. Backups live
 /// on their original volumes so undo/redo always use same-volume renames.
 private final class TransferStorage {
     private(set) var roots: [URL] = []
     private var rootIdentities: [String: TransferIdentity] = [:]
     var preserveForRecovery = false
+    private let replacementDirectory: (URL) throws -> URL
+    init(replacementDirectory: @escaping (URL) throws -> URL = TransferOptions().replacementDirectory) {
+        self.replacementDirectory = replacementDirectory
+    }
     func location(beside url: URL) throws -> URL {
         let parent = url.deletingLastPathComponent()
         let volume = try TransferIdentity.directory(parent).device
@@ -51,8 +136,9 @@ private final class TransferStorage {
             // Foundation provides a private directory on the appropriate volume.
             // Keeping staging outside the displayed source/destination also avoids
             // polluting Show Hidden and survives a renamed parent during copying.
-            root = try FileManager.default.url(for: .itemReplacementDirectory, in: .userDomainMask,
-                                               appropriateFor: parent, create: true).resolvingSymlinksInPath()
+            // It takes the volume of the URL itself, so a destination opened
+            // through a link must name the linked folder.
+            root = try replacementDirectory(parent.resolvingSymlinksInPath()).resolvingSymlinksInPath()
             let identity = try TransferIdentity.read(root)
             guard identity.device == volume else {
                 try? FileManager.default.removeItem(at: root)
@@ -105,6 +191,7 @@ private final class TransferStorage {
             if identity.flags & UInt32(UF_IMMUTABLE | UF_APPEND) != 0 {
                 guard lchflags(item.path, identity.flags & ~UInt32(UF_IMMUTABLE | UF_APPEND)) == 0 else { throw posixError(item) }
             }
+            try FileOperations.clearAccessControlList(item)
             if identity.type == S_IFDIR {
                 guard chmod(item.path, identity.mode | 0o700) == 0 else { throw posixError(item) }
                 for child in try FileManager.default.contentsOfDirectory(at: item, includingPropertiesForKeys: nil) { try prepare(child) }
@@ -112,6 +199,34 @@ private final class TransferStorage {
         }
         try prepare(url)
         try FileManager.default.removeItem(at: url)
+    }
+}
+
+/// What a published copy, or an original that Undo put back, held: every path
+/// below it, with each file's size and modification time. The item's own name,
+/// tags and other metadata are not contents, and neither is the .DS_Store
+/// Finder adds to a folder it shows.
+private struct TransferContents: Equatable {
+    private struct Item: Equatable { let type: mode_t, size: off_t, seconds: Int, nanoseconds: Int }
+    private let items: [String: Item]
+    init(_ root: URL) {
+        var found: [String: Item] = [:]
+        // A folder nobody may list moves like any other, so it does not stop
+        // the record: it counts by its own modification time instead.
+        func visit(_ url: URL, _ path: String) {
+            guard let item = try? TransferIdentity.read(url) else {
+                found[path] = Item(type: 0, size: 0, seconds: 0, nanoseconds: 0)
+                return
+            }
+            guard item.type == S_IFDIR, let children = try? FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: nil) else {
+                found[path] = Item(type: item.type, size: item.size, seconds: item.modified.tv_sec, nanoseconds: item.modified.tv_nsec)
+                return
+            }
+            found[path] = Item(type: item.type, size: 0, seconds: 0, nanoseconds: 0)
+            for child in children where child.lastPathComponent != ".DS_Store" { visit(child, path + "/" + child.lastPathComponent) }
+        }
+        visit(root, "")
+        items = found
     }
 }
 
@@ -123,46 +238,59 @@ private struct TransferRename {
     let toParent: TransferIdentity?
     let adjustsOwnedFlags: Bool
     let requiresEmptyDirectory: Bool
-    init(from: URL, to: URL, identity: TransferIdentity, adjustsOwnedFlags: Bool = false, requiresEmptyDirectory: Bool = false) {
+    /// What the item must still hold for this step to take it away.
+    let contents: TransferContents?
+    /// Set for an original a Replace displaces: where it belongs. Its contents
+    /// are recorded each time it goes back there, and only until it is taken again.
+    let displacedFrom: URL?
+    init(from: URL, to: URL, identity: TransferIdentity, adjustsOwnedFlags: Bool = false, requiresEmptyDirectory: Bool = false, contents: TransferContents? = nil, displacedFrom: URL? = nil) {
         self.from = from; self.to = to; self.identity = identity; self.adjustsOwnedFlags = adjustsOwnedFlags; self.requiresEmptyDirectory = requiresEmptyDirectory
+        self.contents = contents; self.displacedFrom = displacedFrom
         fromParent = try? TransferIdentity.directory(from.deletingLastPathComponent())
         toParent = try? TransferIdentity.directory(to.deletingLastPathComponent())
     }
-    private init(from: URL, to: URL, identity: TransferIdentity, fromParent: TransferIdentity?, toParent: TransferIdentity?, adjustsOwnedFlags: Bool, requiresEmptyDirectory: Bool) {
+    private init(from: URL, to: URL, identity: TransferIdentity, fromParent: TransferIdentity?, toParent: TransferIdentity?, adjustsOwnedFlags: Bool, requiresEmptyDirectory: Bool, contents: TransferContents?, displacedFrom: URL?) {
         self.from = from; self.to = to; self.identity = identity; self.fromParent = fromParent; self.toParent = toParent; self.adjustsOwnedFlags = adjustsOwnedFlags; self.requiresEmptyDirectory = requiresEmptyDirectory
+        self.contents = contents; self.displacedFrom = displacedFrom
     }
-    var reversed: Self { Self(from: to, to: from, identity: identity, fromParent: toParent, toParent: fromParent, adjustsOwnedFlags: adjustsOwnedFlags, requiresEmptyDirectory: requiresEmptyDirectory) }
+    var reversed: Self { Self(from: to, to: from, identity: identity, fromParent: toParent, toParent: fromParent, adjustsOwnedFlags: adjustsOwnedFlags, requiresEmptyDirectory: requiresEmptyDirectory, contents: contents, displacedFrom: displacedFrom) }
     func relocated(_ url: URL) -> URL {
         if url.path == from.path { return to }
         if url.path.hasPrefix(from.path + "/") { return to.appendingPathComponent(String(url.path.dropFirst(from.path.count + 1))) }
         return url
     }
-    func perform() throws {
+    /// Returns the step as performed. A volume without RENAME_EXCL may number an
+    /// empty file by its place in the folder, so its inverse needs the new one.
+    @discardableResult
+    func perform() throws -> Self {
         guard let fromParent, let toParent,
               try TransferIdentity.directory(from.deletingLastPathComponent()).sameItem(as: fromParent),
               try TransferIdentity.directory(to.deletingLastPathComponent()).sameItem(as: toParent) else { throw TransferError.destinationChanged(to) }
         let actual = try TransferIdentity.read(from)
         guard actual.sameItem(as: identity) else { throw TransferError.sourceChanged(from) }
+        // An edited copy, or an original edited since Undo put it back, holds the
+        // only instance of those edits. This step would move them to private
+        // storage, which is erased later.
+        if let contents, TransferContents(from) != contents { throw TransferError.sourceChanged(from) }
+        // Read while the item is still private, so no edit can slip in before it.
+        let held = displacedFrom == nil ? contents : displacedFrom?.path == to.path ? TransferContents(from) : nil
         if requiresEmptyDirectory {
             guard actual.type == S_IFDIR, try FileManager.default.contentsOfDirectory(atPath: from.path).isEmpty else { throw TransferError.sourceChanged(from) }
         }
-        let adjusted = adjustsOwnedFlags && actual.flags & UInt32(UF_IMMUTABLE | UF_APPEND) != 0
-        if adjusted {
-            guard lchflags(from.path, actual.flags & ~UInt32(UF_IMMUTABLE | UF_APPEND)) == 0 else { throw posixError(from) }
-        }
-        // RENAME_EXCL is essential: a concurrent task or external process may
-        // create the target after the conflict decision. Never overwrite it.
-        guard renamex_np(from.path, to.path, UInt32(RENAME_EXCL)) == 0 else {
-            let error = posixError(to)
-            if adjusted && lchflags(from.path, actual.flags) != 0 { throw TransferError.recovery([from]) }
+        let access = adjustsOwnedFlags ? try OwnedItemAccess(from, actual) : nil
+        do { try ExclusiveRename.perform(from, to: to) }
+        catch {
+            if let access, !access.restore(from) { throw TransferError.recovery([from]) }
             throw error
         }
-        if adjusted && lchflags(to.path, actual.flags) != 0 {
+        if let access, !access.restore(to) {
             let error = posixError(to)
-            guard renamex_np(to.path, from.path, UInt32(RENAME_EXCL)) == 0,
-                  lchflags(from.path, actual.flags) == 0 else { throw TransferError.recovery([from, to]) }
+            guard (try? access.lift(to)) != nil, (try? ExclusiveRename.perform(to, to: from)) != nil,
+                  access.restore(from) else { throw TransferError.recovery([from, to]) }
             throw error
         }
+        return Self(from: from, to: to, identity: (try? TransferIdentity.read(to)) ?? identity, fromParent: fromParent, toParent: toParent,
+                    adjustsOwnedFlags: adjustsOwnedFlags, requiresEmptyDirectory: requiresEmptyDirectory, contents: held, displacedFrom: displacedFrom)
     }
 }
 
@@ -186,8 +314,8 @@ struct TransferReplayError: LocalizedError {
     let underlyingError: Error
     let recoveryDirectories: [URL]
     var errorDescription: String? {
-        "The transfer could not be undone or redone: \(underlyingError.localizedDescription) " +
-        "Recovery data is retained at: " + recoveryDirectories.map(\.path).joined(separator: ", ")
+        "The transfer could not be undone or redone: \(underlyingError.localizedDescription)" +
+        (recoveryDirectories.isEmpty ? "" : " Recovery data is retained at: " + recoveryDirectories.map(\.path).joined(separator: ", "))
     }
 }
 
@@ -209,16 +337,18 @@ final class TransferJournal {
             for (root, expected) in zip(strictRoots, fingerprints) {
                 guard let expected, try TransferTreeFingerprint(root) == expected else { throw TransferError.sourceChanged(root) }
             }
-            try TransferEngine.performTransaction(steps, storage: storage)
+            let performed = try TransferEngine.performTransaction(steps, storage: storage)
             var relocatedRoots = strictRoots
             for step in steps { relocatedRoots = relocatedRoots.map(step.relocated) }
-            return TransferJournal(storage: storage, steps: steps.reversed().map(\.reversed), strictRoots: relocatedRoots)
+            return TransferJournal(storage: storage, steps: performed.reversed().map(\.reversed), strictRoots: relocatedRoots)
         } catch {
             // NSUndoManager consumes a failed action too. Preserve its backups
             // independently of the journal's lifetime and expose their locations
             // before the last reference can disappear from the undo stack.
-            storage.preserveForRecovery = true
-            throw TransferReplayError(underlyingError: error, recoveryDirectories: storage.roots)
+            // A plain copy displaced nothing, so its storage may be empty.
+            let holding = storage.roots.filter { (try? FileManager.default.contentsOfDirectory(atPath: $0.path))?.isEmpty != true }
+            if !holding.isEmpty { storage.preserveForRecovery = true }
+            throw TransferReplayError(underlyingError: error, recoveryDirectories: holding)
         }
     }
 }
@@ -245,7 +375,7 @@ final class TransferEngine {
     let options: TransferOptions
     private let handler: FileOperations.ConflictHandler
     private let asyncHandler: FileOperations.AsyncConflictHandler?
-    private let storage = TransferStorage()
+    private let storage: TransferStorage
     private var undoSteps: [TransferRename] = []
     private var strictUndoRoots: [URL] = []
     private var strictUndoFingerprints: [TransferTreeFingerprint?] = []
@@ -259,6 +389,7 @@ final class TransferEngine {
     init(task: TransferTask, options: TransferOptions, conflict: @escaping FileOperations.ConflictHandler,
          asyncConflict: FileOperations.AsyncConflictHandler?) {
         self.task = task; self.options = options; handler = conflict; asyncHandler = asyncConflict
+        storage = TransferStorage(replacementDirectory: options.replacementDirectory)
     }
     func run() -> FileOperations.TransferResult {
         var total: Int64 = 0
@@ -283,12 +414,14 @@ final class TransferEngine {
         }
         do {
             if !options.duplicateInPlace { try pinDirectory(task.destination) }
-            for source in task.sources { try pinDirectory(source.deletingLastPathComponent()) }
         } catch {
             result.failures.append(.init(url: task.destination, error: error))
             task.finished(result)
             return result
         }
+        // A source folder that is gone fails only its own items, like a missing
+        // item: the scan below reports each one and the others still transfer.
+        for source in task.sources { try? pinDirectory(source.deletingLastPathComponent()) }
         for source in task.sources where !scanFailed.contains(source.path) {
             do {
                 try boundary(.preparing, source)
@@ -478,9 +611,10 @@ final class TransferEngine {
         var retiredSource: URL?
         if let existing {
             let backup = try storage.location(beside: destination)
-            changes.append(TransferRename(from: destination, to: backup, identity: existing))
+            changes.append(TransferRename(from: destination, to: backup, identity: existing, displacedFrom: destination))
         }
-        changes.append(TransferRename(from: atomicMove ? source : staged, to: destination, identity: stagedIdentity, adjustsOwnedFlags: !atomicMove))
+        changes.append(TransferRename(from: atomicMove ? source : staged, to: destination, identity: stagedIdentity, adjustsOwnedFlags: !atomicMove,
+                                      contents: task.kind == .copy ? TransferContents(staged) : nil))
         if task.kind == .move && !atomicMove {
             let retirementRoot = task.sources.first { source.path == $0.path || source.path.hasPrefix($0.path + "/") } ?? source
             let retired = try storage.location(beside: retirementRoot)
@@ -500,9 +634,9 @@ final class TransferEngine {
             try validateSource(source, recursively: !atomicMove, controllable: false)
             if task.isCancellationRequested { throw TransferError.cancelled }
             prepareStrictRelocation(changes)
-            try Self.performTransaction(changes, storage: storage)
+            let performed = try Self.performTransaction(changes, storage: storage)
             // Append inverses in forward commit order; the completed batch reverses them.
-            undoSteps.append(contentsOf: changes.map(\.reversed))
+            undoSteps.append(contentsOf: performed.map(\.reversed))
             relocateStrictRoots(changes)
             if let retiredSource {
                 let roots = [destination, retiredSource]
@@ -542,10 +676,11 @@ final class TransferEngine {
         }
     }
 
-    fileprivate static func performTransaction(_ changes: [TransferRename], storage: TransferStorage) throws {
+    fileprivate static func performTransaction(_ changes: [TransferRename], storage: TransferStorage) throws -> [TransferRename] {
         var completed: [TransferRename] = []
         do {
-            for change in changes { try change.perform(); completed.append(change) }
+            for change in changes { completed.append(try change.perform()) }
+            return completed
         } catch {
             if case TransferError.recovery = error { storage.preserveForRecovery = true }
             for change in completed.reversed() {
@@ -585,9 +720,9 @@ final class TransferEngine {
             let change = TransferRename(from: source, to: retired, identity: try TransferIdentity.read(source), requiresEmptyDirectory: true)
             Self.commitLock.lock(); defer { Self.commitLock.unlock() }
             prepareStrictRelocation([change])
-            try Self.performTransaction([change], storage: storage)
+            let performed = try Self.performTransaction([change], storage: storage)
             // Restore the empty source directory before restoring its children.
-            undoSteps.append(change.reversed)
+            undoSteps.append(contentsOf: performed.map(\.reversed))
             relocateStrictRoots([change])
         }
     }
@@ -682,23 +817,34 @@ final class TransferEngine {
         var bytes = [UInt8](repeating: 0, count: max(1, size))
         let count = bytes.withUnsafeMutableBytes { readAttribute($0.baseAddress, size) }
         guard count == size else { throw TransferError.sourceChanged(source) }
-        let flags: UInt32
+        let flags: UInt32, mode: mode_t
         if let output {
             var info = stat()
             guard fstat(output, &info) == 0 else { throw posixError(destination) }
-            flags = info.st_flags
-        } else { flags = try TransferIdentity.read(destination).flags }
+            flags = info.st_flags; mode = info.st_mode & 0o7777
+        } else {
+            let item = try TransferIdentity.read(destination)
+            flags = item.flags; mode = item.mode & 0o7777
+        }
         func setFlags(_ value: UInt32) -> Int32 {
             if let output { return fchflags(output, value) }
             return lchflags(destination.path, value)
         }
+        func setMode(_ value: mode_t) -> Int32 {
+            if let output { return fchmod(output, value) }
+            return lchmod(destination.path, value)
+        }
         let adjusted = flags & UInt32(UF_IMMUTABLE | UF_APPEND) != 0
         if adjusted && setFlags(flags & ~UInt32(UF_IMMUTABLE | UF_APPEND)) != 0 { throw posixError(destination) }
+        // A read-only item refuses the attribute just as a locked one does.
+        let readOnly = mode & 0o200 == 0
+        if readOnly && setMode(mode | 0o200) != 0 { throw posixError(destination) }
         let status = bytes.withUnsafeBytes { raw -> Int32 in
             if let output { return fsetxattr(output, name, raw.baseAddress, size, 0, 0) }
             return setxattr(destination.path, name, raw.baseAddress, size, 0, XATTR_NOFOLLOW)
         }
         let error = status == 0 ? nil : posixError(destination)
+        if readOnly && setMode(mode) != 0 { throw posixError(destination) }
         if adjusted && setFlags(flags) != 0 { throw posixError(destination) }
         if let error { throw error }
     }

@@ -94,11 +94,11 @@ The decision order in `FileOperations.dropOperation` (only step 4 is new):
 3. `sourceMask == .copy` (⌥) → copy, **always**.
 4. Dropping into the folder the items are already in → reject.
 5. **`sourceMask == .generic` (⌘) → move, across volumes as well.** (new)
-6. Same-volume move / cross-volume copy.
+6. Same-volume move / cross-volume copy, except that the Trash is always a move ([Trash record](trash.md)).
 
 The drag source masks are centralised in `DragAndDrop.sourceMask(readOnly:local:)`: a writable local source gets `[.copy, .move, .generic]` and an external one `[.copy, .move, .link, .generic]`; a read-only source (a ZIP entry) still gets only `.copy`, so on a read-only source ⌘ and ⌃ narrow to an empty mask and the drop is rejected — archive contents can be copied out but not moved, which is unchanged.
 
-`DragAndDrop.validationOperation(_:sourceMask:)`: AppKit narrows the mask of a ⌘ drag to `.generic`, and the validation method has to answer within that mask or the destination stops accepting; so when the rule decides `.move`, the answer given to AppKit is `.generic`. Execution is unaffected — `BrowserViewController.dropFiles` treats every operation that is not `.copy` as a move. `validateDrop` in all three file views and in the folder tree now goes through this layer; `acceptDrop` still uses the shared rule directly, and what is passed to `onDropFiles` is still `.move`.
+`DragAndDrop.validationOperation(_:sourceMask:)`: AppKit narrows the mask of a ⌘ drag to `.generic`, and the validation method has to answer within that mask or the destination stops accepting; so when the rule decides `.move`, the answer given to AppKit is `.generic`. Execution is unaffected — `BrowserViewController.dropFiles` treats every operation that is not `.copy` as a move. `validateDrop` in all three file views, the folder tree, the sidebar places and the tab bar goes through this layer (the last two since 2026-12-22; until then the sidebar had a rule of its own, and no ⌘ drag onto either has been observed on screen); `acceptDrop` still uses the shared rule directly, and what is passed to `onDropFiles` is still `.move`.
 
 ### 2.2 Spring-loaded folders
 

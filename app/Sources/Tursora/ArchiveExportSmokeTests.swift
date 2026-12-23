@@ -22,6 +22,7 @@ enum ArchiveExportSmokeTests: SmokeSuite {
                 print("== complete archive exports and Unicode listing boundaries ==")
                 try completenessChecks(root: fixture)
                 try listingChecks(root: fixture)
+                try await readOnlyPackageChecks(root: fixture)
                 try await unconfirmedMemberChecks(root: fixture)
                 try await promiseChecks(root: fixture, mounted: &mounted)
                 try await sharingChecks(root: fixture, mounted: &mounted)
@@ -94,6 +95,51 @@ enum ArchiveExportSmokeTests: SmokeSuite {
                             entries.count == count + 2 && entries[count].name == name
                             && entries.last?.name == "last.txt", "\(entries.suffix(2).map(\.name))")
             }
+        }
+    }
+
+    /// A package its archive stores read-only is exported with that mode, and
+    /// neither a finished nor a refused export leaves its staging folder in
+    /// the folder the user dropped on.
+    @MainActor private static func readOnlyPackageChecks(root: URL) async throws {
+        let fm = FileManager.default
+        let area = root.appendingPathComponent("read-only", isDirectory: true)
+        try fm.createDirectory(at: area, withIntermediateDirectories: false)
+        defer { ArchiveSmokeTests.unlock(area) }
+        let archive = area.appendingPathComponent("locked.zip")
+        try ArchiveSmokeTests.zip([.init("Ro.app/", "", mode: 0o40555), .init("Ro.app/c/", "", mode: 0o40555),
+                                   .init("Ro.app/c/x", "whole")]).write(to: archive)
+        let workspace = ArchiveWorkspace(materializationPolicy: .never)
+        defer { workspace.shutdownAll() }
+        let _: ArchiveBrowsingSession = try await withCheckedThrowingContinuation { continuation in
+            workspace.prepare(archive: archive) { continuation.resume(with: $0) }
+        }
+        // On disk already, so this covers the copy alone.
+        let source = area.appendingPathComponent("Source.app", isDirectory: true)
+        try fm.createDirectory(at: source.appendingPathComponent("c"), withIntermediateDirectories: true)
+        try Data("whole".utf8).write(to: source.appendingPathComponent("c/x"))
+        for folder in ["c", ""] { try fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: source.appendingPathComponent(folder).path) }
+        let copy = area.appendingPathComponent("Copy.app"), promised = area.appendingPathComponent("Promised.app")
+        func leftovers() -> [String] { ((try? fm.contentsOfDirectory(atPath: area.path)) ?? ["?"]).filter { $0.hasPrefix(".tursora-export-") || $0 == "?" } }
+        func attempt(_ work: @escaping () throws -> Void) async -> Error? {
+            await withCheckedContinuation { continuation in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    do { try work(); continuation.resume(returning: nil) } catch { continuation.resume(returning: error) }
+                }
+            }
+        }
+        for (label, destination, work) in [
+            ("a read-only folder", copy, { try FileOperations.copyArchiveExport(source, to: copy) }),
+            ("a promised read-only package", promised,
+             { try ArchiveExport.writePromise(from: archive.appendingPathComponent("Ro.app"), to: promised, workspace: workspace) }),
+        ] as [(String, URL, () throws -> Void)] {
+            let failure = await attempt(work)
+            try require("\(label) is exported whole, with its mode",
+                        (try? String(contentsOf: destination.appendingPathComponent("c/x"), encoding: .utf8)) == "whole"
+                        && ArchiveSmokeTests.mode(destination) == 0o555, "\(String(describing: failure))")
+            let refused = await attempt(work)
+            try require("\(label) never replaces an existing item, and leaves no staging folder",
+                        refused != nil && leftovers().isEmpty, "\(leftovers()) \(String(describing: refused))")
         }
     }
 

@@ -236,6 +236,7 @@ enum ArchiveWorkspaceSmokeTests: SmokeSuite {
                       (try? retry.get())?.urls.first.flatMap { try? String(contentsOf: $0, encoding: .utf8) } == "first",
                       "\(retry)")
 
+                try await linkedArchiveChecks(in: fixture)
                 try await rowChecks(in: fixture)
                 try await systemAliasRecoveryChecks(archiveData: archiveData, folder: folder.lastPathComponent,
                                                     nested: nested.lastPathComponent, note: note.lastPathComponent)
@@ -246,6 +247,36 @@ enum ArchiveWorkspaceSmokeTests: SmokeSuite {
             } catch {
                 check("archive workspace setup and operations", false, error.localizedDescription)
             }
+        }
+    }
+
+    /// A symbolic link to a ZIP opens the ZIP it leads to, from a private
+    /// clone like any other (D96), and the location keeps the link's name.
+    @MainActor private static func linkedArchiveChecks(in fixture: URL) async throws {
+        let fm = FileManager.default
+        let area = fixture.appendingPathComponent("linked", isDirectory: true)
+        try fm.createDirectory(at: area, withIntermediateDirectories: false)
+        let real = area.appendingPathComponent("real.zip")
+        try SmokeFixtures.zip([("d/a.txt", "through a link")]).write(to: real)
+        try fm.copyItem(at: real, to: area.appendingPathComponent("payload.data"))
+        let workspace = ArchiveWorkspace()
+        defer { workspace.shutdownAll() }
+        for (name, target) in [("relative.zip", "real.zip"), ("absolute.zip", real.path), ("renamed.zip", "payload.data")] {
+            let link = area.appendingPathComponent(name)
+            try fm.createSymbolicLink(atPath: link.path, withDestinationPath: target)
+            var session: ArchiveBrowsingSession?, failure = "", text: String?
+            do {
+                let prepared = try await prepare(link, workspace: workspace)
+                session = prepared
+                try await SmokeFixtures.materialize(prepared, ["d/a.txt"])
+                text = workspace.publishedURL(for: link.appendingPathComponent("d/a.txt")).flatMap { try? String(contentsOf: $0, encoding: .utf8) }
+            } catch { failure = error.localizedDescription }
+            let clone = session?.storageURL.appendingPathComponent("source.zip")
+            let type = clone.flatMap { (try? fm.attributesOfItem(atPath: $0.path))?[.type] as? FileAttributeType }
+            check("a ZIP opened through \(name) is read from a clone of the file the link leads to",
+                  type == .typeRegular && text == "through a link", "\(failure) source.zip=\(type?.rawValue ?? "missing")")
+            check("and its location keeps the link's name, \(name)",
+                  session?.archiveURL.standardizedFileURL == link.standardizedFileURL, session?.archiveURL.path ?? "not opened")
         }
     }
 

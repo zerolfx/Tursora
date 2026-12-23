@@ -70,8 +70,8 @@ the Trash directory; the format is undocumented and there is no stable API. Ther
   `TURSORA_UI_TEST_TRASH_ORIGINS_FILE` can point at a path).
 - Writes go through a serial queue plus `Data.write(options: .atomic)`; when a read fails, the format does not match, or the version is not 1,
   **the existing file is left untouched**, the same policy as `DirectoryViewPropertiesStore`.
-- Entries are removed at these moments: a successful Put Back, emptying the Trash, and listing the Trash finding that the corresponding file
-  no longer exists (`pruneMissing`). The limit is `entryLimit = 5000`; beyond it the oldest entries are dropped.
+- Entries are removed at these moments: a successful Put Back, and after emptying the Trash, for the items that are no longer
+  there (`pruneMissing`); an item that could not be erased, or was trashed meanwhile, keeps its entry. The limit is `entryLimit = 5000`; beyond it the oldest entries are dropped.
 - Items moved to the Trash by Finder, a shell or another application have **no** log entry; their Put Back
   is disabled with a reason given, and the origin is never guessed.
 
@@ -92,6 +92,9 @@ Canonicalization therefore calls `realpath` on the deepest ancestor that exists 
 `/tmp/a/b` → `/private/tmp/a/b`, `/tmp` → `/private/tmp`, and an item that was just moved away still carries the name it
 was recorded under.
 
+That is for locations. An item's own last component is never resolved (`TrashLocation.itemPath`): a symbolic link in the
+Trash is itself what was trashed, and following it recorded two links to one target as a single entry.
+
 ## 5. Implementation boundaries
 
 - **Only the user's Trash is handled**. `FileManager.url(for: .trashDirectory, in: .userDomainMask,
@@ -109,6 +112,9 @@ was recorded under.
   `~/.Trash`. Redo restores it once more.
 - **Dragging out of the Trash** follows the existing same-volume move rules. Rather than marking the Trash `isReadOnly` (which would
   force drags to degrade into copies), `FileViewing` gained a separate `allowsRenaming`.
+- **Dropping onto the Trash** is Move to Trash: `dropOperation` answers a move from any volume, and `dropFiles` uses
+  `FileOperations.trash`, which records the origin and never asks about a taken name. A copy-only drag (`⌥`, or a source
+  that offers nothing else) stays a copy, because its original is not ours to move. Not yet tried on the real `~/.Trash`.
 - **A denied directory listing** (on this machine `ls ~/.Trash` is denied without Full Disk Access, see
   `docs/gaps/GAP-vs-FINDER.md`) shows a `LocationNotice` banner inside the pane, offering
   "Open Privacy Settings" (`x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles`)
@@ -125,7 +131,7 @@ was recorded under.
 | Rename / Duplicate / Cut / Move to Trash | Disabled | `!isBrowsingTrash` guards in `validateMenuItem` and at each command entry point |
 | Click-to-rename inside a view | Disabled | `FileViewing.allowsRenaming` (both views implement it) |
 | Copy / Copy Path / Quick Look / Get Info | Available | They do not modify content |
-| Delete Immediately… | Available | Still goes through the existing confirmation path |
+| Delete Immediately… | Available | Still goes through the existing confirmation path; the context menu row acts on the clicked item, not on a selection elsewhere |
 | Put Back | Available when a log entry exists, the original parent directory is there and the original name is free | See §3 |
 | Empty Trash… | Available when the Trash is not empty | `canEmptyTrash` |
 
@@ -142,7 +148,7 @@ Smoke test: **130** new `trash: ` checks, all passing (
 - Pure functions: path canonicalization (trailing slash, symlink prefix, dot components), root and descendant checks, sibling
   directories with a shared prefix not being mistaken for one another, the injection override, the permission-error check,
   the Finder string constants, and the four Put Back verdicts.
-- The log file: recording / lookup / forgetting / clearing by root / pruning stale entries, atomic writes and re-reading, and the entry limit.
+- The log file: recording / lookup / forgetting / pruning stale entries, atomic writes and re-reading, and the entry limit.
 - Both views (details and icons), one full UI pass each: moving items to the Trash through the browser → the log records
   two origins; a second tab writes into the same log; entering the Trash → the entries are listed plus the status-bar context
   `Trash — …`; the second pane of a split recognizes it too; filtering `*.txt` plus grouping by kind still work; disabled and available commands

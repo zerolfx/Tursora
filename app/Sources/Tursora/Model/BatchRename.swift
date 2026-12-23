@@ -134,11 +134,11 @@ enum BatchRename {
         return formatter.string(from: date)
     }
 
-    /// Left-pads a counter to `width` digits without ever truncating it.
+    /// Left-pads a counter to `width` digits without ever truncating it. The
+    /// sign of a negative number comes first and is not a digit.
     static func padded(_ value: Int, width: Int) -> String {
-        let digits = String(value)
-        guard digits.count < width else { return digits }
-        return String(repeating: "0", count: width - digits.count) + digits
+        let digits = String(value.magnitude)
+        return (value < 0 ? "-" : "") + String(repeating: "0", count: max(0, width - digits.count)) + digits
     }
 
     /// The new name for every entry, in order. Extensions survive every mode
@@ -267,11 +267,15 @@ enum BatchRename {
 
     /// A file name may contain neither "/" (the path separator) nor ":" (the
     /// legacy separator Finder still refuses).
-    static let invalidCharacters = CharacterSet(charactersIn: "/:")
-
-    static func isValidName(_ name: String) -> Bool {
+    ///
+    /// `restoring` is Undo giving an item back a name it already had: a file
+    /// made elsewhere can carry a ":".
+    ///
+    /// Compared by scalar: a combining mark after a separator joins it into one
+    /// Character that equals neither, but the path is still split there.
+    static func isValidName(_ name: String, restoring: Bool = false) -> Bool {
         !name.isEmpty && name != "." && name != ".."
-            && name.rangeOfCharacter(from: invalidCharacters) == nil
+            && !name.unicodeScalars.contains("/") && (restoring || !name.unicodeScalars.contains(":"))
     }
 
     /// The first reason the plan cannot be applied, or nil.

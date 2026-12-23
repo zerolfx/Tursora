@@ -14,6 +14,13 @@ final class FileNode {
     var url: URL { item.url }
 }
 
+extension URL {
+    /// What identifies an item when a URL built by the app meets a listed one.
+    /// A listing ends a folder's URL in a slash and `appendingPathComponent`
+    /// may not, and two URLs differing only in that are not equal.
+    var itemPath: String { standardizedFileURL.path }
+}
+
 /// Loads and sorts one directory, plus any subfolders the user expands in
 /// place. The root listing happens off the main thread; subfolder listings
 /// are synchronous (they happen on expand, and local folders list fast).
@@ -40,10 +47,19 @@ final class DirectoryModel {
     /// New counts or sizes arrived. Only a Size sort has to reorder; every
     /// other arrangement just redraws the column.
     private func folderMetricsDidChange() {
+        isApplyingFolderMetrics = true
+        defer { isApplyingFolderMetrics = false }
         if sortKey == .size { resort() } else { onChange?() }
     }
 
+    /// True while `onChange` reports folder counts or sizes only: the rows are
+    /// the same, so the pane keeps its scroll position.
+    private(set) var isApplyingFolderMetrics = false
+
     private(set) var url: URL?
+    /// The folder the rows on screen belong to. It stays behind `url` while a
+    /// listing is in flight, and a failed listing counts as an empty one.
+    private(set) var listedURL: URL?
     /// Root entries, unfiltered and unsorted, as last listed.
     private(set) var allNodes: [FileNode] = []
     /// Root entries as shown: hidden-filtered and sorted.
@@ -67,13 +83,14 @@ final class DirectoryModel {
 
     /// Search results have no directory destination and never expand into unfiltered children.
     private(set) var isSearchResults = false
-    var onReloadResults: (((() -> Void)?) -> Void)?
+    var onReloadResults: (() -> Void)?
 
     func beginSearchResults() {
         loadToken += 1
         folderSizes.cancel()
         isSearchResults = true
         url = nil
+        listedURL = nil
         replaceSearchResults([])
     }
 
@@ -90,6 +107,14 @@ final class DirectoryModel {
     var onError: ((Error) -> Void)?
     /// A successful filesystem listing, distinct from re-sorting existing rows.
     var onLoadSuccess: (() -> Void)?
+    /// Just before a listing, or its failure, replaces the rows, and just after.
+    /// A listing that a newer one has superseded calls neither.
+    var onListingWillArrive: (() -> Void)?
+    var onListingDidArrive: (() -> Void)?
+
+    /// The rows on screen turned out to belong to another folder, reached by the
+    /// same path before.
+    func disownListing() { listedURL = nil }
 
     func load(_ target: URL, completion: (() -> Void)? = nil) {
         isSearchResults = false
@@ -108,6 +133,8 @@ final class DirectoryModel {
             }
             DispatchQueue.main.async {
                 guard token == self.loadToken else { return }   // a newer load won
+                self.onListingWillArrive?()
+                self.listedURL = target
                 switch result {
                 case .success(let items):
                     // Reuse nodes by URL so the outline view keeps expansion state
@@ -129,6 +156,7 @@ final class DirectoryModel {
                     self.onError?(error)
                     self.onChange?()
                 }
+                self.onListingDidArrive?()
                 completion?()
             }
         }
@@ -143,10 +171,10 @@ final class DirectoryModel {
         }
     }
 
-    func reload(completion: (() -> Void)? = nil) {
-        if isSearchResults { onReloadResults?(completion); return }
+    func reload() {
+        if isSearchResults { onReloadResults?(); return }
         guard let url else { return }
-        load(url, completion: completion)
+        load(url)
     }
 
     // MARK: - Tree
@@ -164,17 +192,46 @@ final class DirectoryModel {
         return node.children
     }
 
+    /// For tests: how many nodes have been compared to find some by URL.
+    private(set) var lookupSteps = 0
+
     /// Finds a node anywhere in the loaded tree.
     func node(for url: URL) -> FileNode? {
-        let target = url.standardizedFileURL
+        let target = url.itemPath
         func search(_ list: [FileNode]) -> FileNode? {
             for n in list {
-                if n.url.standardizedFileURL == target { return n }
+                lookupSteps += 1
+                if n.url.itemPath == target { return n }
                 if let hit = search(n.children) { return hit }
             }
             return nil
         }
         return search(nodes)
+    }
+
+    /// The nodes at these paths (`itemPath`), each parent before its children,
+    /// found in one walk of the loaded tree.
+    func nodes(atPaths paths: Set<String>) -> [FileNode] {
+        var found: [FileNode] = []
+        func walk(_ list: [FileNode]) {
+            for n in list {
+                lookupSteps += 1
+                if paths.contains(n.url.itemPath) { found.append(n) }
+                walk(n.children)
+            }
+        }
+        if !paths.isEmpty { walk(nodes) }
+        return found
+    }
+
+    /// Whether any of `urls` is on screen here, at the root or in a folder
+    /// opened in place. Names are compared first: a pane lists thousands.
+    func lists(anyOf urls: Set<URL>) -> Bool {
+        let names = Set(urls.map(\.lastPathComponent)), paths = Set(urls.map(\.itemPath))
+        func search(_ list: [FileNode]) -> Bool {
+            list.contains { (names.contains($0.item.name) && paths.contains($0.url.itemPath)) || search($0.children) }
+        }
+        return !urls.isEmpty && search(nodes)
     }
 
     // MARK: - Private
@@ -198,9 +255,15 @@ final class DirectoryModel {
     private func resort() {
         nodes = arrange(allNodes)
         groups = Grouping.split(nodes, by: groupKey)
+        requestFolderMetrics()
+        onChange?()
+    }
+
+    /// Measures the folders on screen. A resort does this by itself; a view
+    /// that has just listed an expanded folder's children asks again.
+    func requestFolderMetrics() {
         // Recursive results have no directory to walk cheaply; they get counts only.
         folderSizes.request(visibleFolders(nodes), allowsRecursiveSizes: !isSearchResults)
-        onChange?()
     }
 
     /// Every folder row on screen, including the ones inside expanded folders.

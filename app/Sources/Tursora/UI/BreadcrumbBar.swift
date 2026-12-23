@@ -76,10 +76,11 @@ final class BreadcrumbBar: NSView, NSTextFieldDelegate {
         overflow.isHidden = true
         addSubview(overflow)
         overflowButton = overflow
-        completion.onChoose = { [weak self] name in
-            self?.accept(candidate: name)
-            self?.window?.makeFirstResponder(self?.textField)
-        }
+        NotificationCenter.default.addObserver(self, selector: #selector(selectionDidChange(_:)),
+                                               name: NSTextView.didChangeSelectionNotification, object: nil)
+        // The popup never takes focus. Asking for it here would end the edit:
+        // the window's shared field editor reports the old session's end first.
+        completion.onChoose = { [weak self] name in self?.accept(candidate: name) }
         dropHighlight.wantsLayer = true
         dropHighlight.layer?.cornerRadius = 5
         dropHighlight.isHidden = true
@@ -302,7 +303,7 @@ final class BreadcrumbBar: NSView, NSTextFieldDelegate {
     func subfolderMenu(of folder: URL, current: URL?) -> NSMenu {
         let folder = ArchiveWorkspace.shared.logicalURL(for: folder)
         let menu = NSMenu()
-        let names = PathCompleter.completions(for: folder.path + "/", cwd: folder, home: homeURL)
+        let names = PathCompleter.completions(for: folder.path + "/", cwd: folder, home: homeURL, includeLinks: false)
         if names.isEmpty {
             let none = NSMenuItem(title: "No Subfolders", action: nil, keyEquivalent: "")
             none.isEnabled = false; menu.addItem(none)
@@ -352,7 +353,8 @@ final class BreadcrumbBar: NSView, NSTextFieldDelegate {
             let logical = url.map { ArchiveWorkspace.shared.logicalURL(for: $0) }
             textField.stringValue = (logical?.path as NSString?)?.abbreviatingWithTildeInPath ?? ""
             textField.isHidden = false
-            lastTypedCount = 0        // select-all + first keystroke must count as typing, not deleting
+            lastText = textField.stringValue
+            offeredFill = nil
             needsLayout = true
             layoutSubtreeIfNeeded()
         }
@@ -387,7 +389,12 @@ final class BreadcrumbBar: NSView, NSTextFieldDelegate {
 
     // MARK: - Completion
 
-    private var lastTypedCount = 0
+    /// The text as the last edit left it, before any inline fill the user has
+    /// not kept.
+    private var lastText = ""
+    /// The whole text after an inline fill and the tail left selected, until
+    /// the user edits or keeps it.
+    private var offeredFill: (text: String, tail: NSRange)?
     private var isFilling = false
     private var editor: NSTextView? { textField.currentEditor() as? NSTextView }
 
@@ -414,14 +421,38 @@ final class BreadcrumbBar: NSView, NSTextFieldDelegate {
     }
 
     /// Recompute candidates for what has been typed; fill inline when typing
-    /// forward (never while deleting), and keep the list in step.
+    /// forward (never while deleting), and keep the list in step. A fill
+    /// replaces everything after the component, so an edit inside the path
+    /// only gets the list.
     func textChanged() {
         cancelCompletion()
-        guard isEditing, editor?.hasMarkedText() != true else { return }
-        let typed = typedText
-        let growing = typed.count > lastTypedCount
-        lastTypedCount = typed.count
-        requestCandidates(for: typed, fillInline: growing)
+        guard isEditing, let editor, !editor.hasMarkedText() else { return }
+        // Deleting at the end leaves the beginning of what was there.
+        let growing = !lastText.hasPrefix(editor.string)
+        lastText = editor.string
+        offeredFill = nil
+        let atEnd = editor.selectedRange.location == (editor.string as NSString).length
+        requestCandidates(for: typedText, fillInline: growing && atEnd)
+    }
+
+    /// Any key or click that moves the selection off a filled tail keeps the
+    /// fill, so a deletion that follows is measured from there. The selection
+    /// also changes while typing; the text differs then, except when an input
+    /// method composes the very same one.
+    @objc private func selectionDidChange(_ note: Notification) {
+        guard isEditing, !isFilling, let fill = offeredFill, let editor, note.object as? NSTextView === editor,
+              !editor.hasMarkedText(), editor.string == fill.text, editor.selectedRange != fill.tail else { return }
+        lastText = fill.text
+        if editor.selectedRange.location == (fill.text as NSString).length { keepText(in: editor) }
+    }
+
+    /// Take the text as it stands, the caret after it, and list what is inside.
+    private func keepText(in editor: NSTextView) {
+        cancelCompletion()
+        offeredFill = nil
+        lastText = editor.string
+        editor.setSelectedRange(NSRange(location: (editor.string as NSString).length, length: 0))
+        requestCandidates(for: editor.string, fillInline: false)
     }
 
     private func cancelCompletion() {
@@ -496,8 +527,12 @@ final class BreadcrumbBar: NSView, NSTextFieldDelegate {
             editor.replaceCharacters(in: range, with: candidate)
             editor.didChangeText()
         }
-        let tail = (candidate as NSString).length - (partial as NSString).length
-        editor.setSelectedRange(NSRange(location: start + (partial as NSString).length, length: max(tail, 0)))
+        // A name from disk may spell the typed letters with more code units
+        // (é as e and an accent), so the head is measured in the candidate.
+        let head = (String(candidate.prefix(partial.count)) as NSString).length
+        let tail = NSRange(location: start + head, length: (candidate as NSString).length - head)
+        editor.setSelectedRange(tail)
+        offeredFill = (editor.string, tail)
     }
 
     private func showCandidates(_ candidates: [String]) {
@@ -512,13 +547,10 @@ final class BreadcrumbBar: NSView, NSTextFieldDelegate {
         guard let editor else { return }
         let typed = typedText
         let (dir, _) = PathCompleter.splitLastComponent(typed)
-        cancelCompletion()
         isFilling = true
         editor.string = dir + candidate
         isFilling = false
-        editor.setSelectedRange(NSRange(location: (editor.string as NSString).length, length: 0))
-        lastTypedCount = editor.string.count
-        requestCandidates(for: editor.string, fillInline: false)
+        keepText(in: editor)
     }
 
     /// Accept whatever completion is on offer: the list's selection, else the inline tail.
@@ -533,10 +565,7 @@ final class BreadcrumbBar: NSView, NSTextFieldDelegate {
             accept(candidate: chosen); return true
         }
         if inlineCompletion != nil, let editor {
-            cancelCompletion()
-            editor.setSelectedRange(NSRange(location: (editor.string as NSString).length, length: 0))
-            lastTypedCount = editor.string.count
-            requestCandidates(for: editor.string, fillInline: false)
+            keepText(in: editor)
             return true
         }
         return false

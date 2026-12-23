@@ -153,6 +153,13 @@ enum ArchiveBrowserSmokeTests: SmokeSuite {
                         item.representedObject = action.rawValue
                         check("\(mode): More disables \(action.rawValue) in ZIP", !wc.validateMenuItem(item))
                     }
+                    // The File menu reaches the pane first, then the window.
+                    for action in [#selector(BrowserViewController.getInfo(_:)), #selector(BrowserViewController.getSummaryInfo(_:)),
+                                   #selector(BrowserViewController.showInspector(_:))] {
+                        let item = NSMenuItem(title: "", action: action, keyEquivalent: "")
+                        check("\(mode): \(action) is unavailable in ZIP", !browser.validateMenuItem(item) && !wc.validateMenuItem(item),
+                              "pane=\(browser.validateMenuItem(item)) window=\(wc.validateMenuItem(item))")
+                    }
                     browser.fileView.select(name: "outside-link")
                     let beforeBlocked = opened.count
                     browser.openSelection()

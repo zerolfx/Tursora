@@ -213,12 +213,19 @@ final class ShortcutStore {
            let other = ShortcutCatalog.action(conflict.key) {
             return "\(shortcut.displayString) is already used for \(other.category) → \(other.title). Clear or change that shortcut first."
         }
+        // The system's own items, such as Window ▸ Fill on fn⌃F, can need the
+        // Globe key, which a recorded shortcut never has. Arrows and function
+        // keys carry the same flag by nature.
+        func needsGlobe(_ item: NSMenuItem) -> Bool {
+            item.keyEquivalentModifierMask.contains(.function)
+                && item.keyEquivalent.unicodeScalars.allSatisfy { !(0xf700...0xf8ff).contains($0.value) }
+        }
         func externalConflict(_ menu: NSMenu) -> String? {
             for item in menu.items {
                 if let submenu = item.submenu, let error = externalConflict(submenu) { return error }
                 guard item.action != nil, item.identifier.flatMap({ ShortcutCatalog.action($0.rawValue) }) == nil,
                       NSStringFromSelector(item.action!) != ShortcutCatalog.action(id)?.selector,
-                      !item.keyEquivalent.isEmpty else { continue }
+                      !item.keyEquivalent.isEmpty, !needsGlobe(item) else { continue }
                 if AppPreferences.Shortcut(keyEquivalent: item.keyEquivalent, modifierFlags: item.keyEquivalentModifierMask).isEquivalent(to: shortcut) {
                     return "\(shortcut.displayString) is already used for \(item.title). Choose another shortcut."
                 }

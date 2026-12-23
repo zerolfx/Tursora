@@ -46,7 +46,9 @@ enum ArchiveTool {
                       // A passphrase disables the interactive prompt, so an
                       // encrypted member fails instead of opening /dev/tty.
                       "--passphrase", passphrase]
-        for exclude in excludes { arguments += ["--exclude", exclude] }
+        // Anchored: without `^` a pattern matches after any `/` too, so
+        // leaving out `p/A.txt` also lost `p/old/p/A.txt` (measured).
+        for exclude in excludes { arguments += ["--exclude", "^" + exclude] }
         if let memberList { arguments += ["-T", memberList.path] }
         if !includes.isEmpty { arguments += ["--"] + includes }
         return arguments
@@ -177,8 +179,7 @@ struct ArchiveToolVerdict: Equatable {
     /// bsdtar removes a leading `/` and a drive letter before it reports.
     private static func strippedPrefix(_ raw: String) -> String {
         var text = raw
-        let characters = Array(text)
-        if characters.count >= 2, characters[1] == ":", characters[0].isLetter { text = String(characters.dropFirst(2)) }
+        if ArchiveTree.hasDrivePrefix(text) { text = String(text.dropFirst(2)) }
         while text.hasPrefix("/") { text.removeFirst() }
         return text
     }

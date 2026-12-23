@@ -185,6 +185,15 @@ extension SmokeSuite {
         try require(name, true)
     }
 
+    /// Returns after every main-queue timer of `delay` or less that is already
+    /// running has fired. For a timer that leaves no trace when it does nothing.
+    @MainActor
+    static func timersFired(within delay: TimeInterval) async {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { continuation.resume() }
+        }
+    }
+
     /// Lets queued main-queue work run before the next check.
     @MainActor
     static func drainMainQueue() async {
@@ -207,6 +216,29 @@ enum SmokeFixtures {
         func listDirectory(_ url: URL) throws -> [FileItem] {
             if listingDelay > 0 { Thread.sleep(forTimeInterval: listingDelay) }
             return []
+        }
+    }
+
+    /// Real listings, each of which can be held until the suite releases it.
+    final class HeldProvider: FileProvider {
+        private let base = LocalFileProvider()
+        private let lock = NSLock()
+        private var gates: [String: (gate: WorkerGate, listsFirst: Bool)] = [:]
+        let homeURL: URL
+        init(root: URL) { homeURL = root }
+        /// With `listsFirst` the folder is read before the wait, so the
+        /// listing misses what changes meanwhile.
+        func hold(_ url: URL, listsFirst: Bool = false) -> WorkerGate {
+            let gate = WorkerGate()
+            lock.lock(); gates[url.standardizedFileURL.path] = (gate, listsFirst); lock.unlock()
+            return gate
+        }
+        func displayName(for url: URL) -> String { base.displayName(for: url) }
+        func listDirectory(_ url: URL) throws -> [FileItem] {
+            lock.lock(); let held = gates[url.standardizedFileURL.path]; lock.unlock()
+            let early = held?.listsFirst == true ? try base.listDirectory(url) : nil
+            held?.gate.arriveAndWait()
+            return try early ?? base.listDirectory(url)
         }
     }
 
@@ -328,12 +360,14 @@ enum SmokeFixtures {
 /// giving up after ten seconds so a failed check cannot hang the run.
 final class WorkerGate: @unchecked Sendable {
     private let condition = NSCondition()
-    private var reached = false
+    private var count = 0
     private var released = false
-    var arrived: Bool { condition.lock(); defer { condition.unlock() }; return reached }
+    /// How many workers have come this far, those let go included.
+    var arrivals: Int { condition.lock(); defer { condition.unlock() }; return count }
+    var arrived: Bool { arrivals > 0 }
     func arriveAndWait() {
         condition.lock()
-        reached = true
+        count += 1
         while !released {
             if !condition.wait(until: Date().addingTimeInterval(10)) { break }
         }
@@ -352,7 +386,8 @@ final class FakeDraggingInfo: NSObject, NSDraggingInfo {
         draggingSourceOperationMask = mask
     }
     var draggingDestinationWindow: NSWindow? { nil }
-    var draggingLocation: NSPoint { .zero }
+    /// In window coordinates, for a destination that hit-tests the pointer.
+    var draggingLocation: NSPoint = .zero
     var draggedImageLocation: NSPoint { .zero }
     var draggedImage: NSImage? { nil }
     var draggingSource: Any? { nil }

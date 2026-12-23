@@ -19,7 +19,7 @@ setPendingNodesToSelect:startEditing:runNewFolderAnimation:renameOp:
 ```
 
 One selector, and it is the decisive one. Finder's "select this once the listing arrives" machinery —
-the same idea as Tursora's `pendingSelection` — takes a `startEditing:` flag, and that flag travels
+the same idea as Tursora's `ViewRestoration` — takes a `startEditing:` flag, and that flag travels
 bolted to `runNewFolderAnimation:`. The two parameters belong to the same call because the new-folder
 path is the caller that sets them.
 
@@ -106,8 +106,10 @@ built here.
 
 - That the new-folder path passes `YES` for `startEditing:`. The symbol table shows the parameter
   exists and shows which call carries it; it cannot show the argument's value.
-- The length of `afterDelay:`. Tursora uses 0.3 s, pushed back by each arriving listing and capped at
-  five attempts; that number is ours, not Finder's.
+- The length of `afterDelay:`. Tursora uses 0.3 s, counted from the listing that shows the folder,
+  pushed back by each later one and capped at five attempts; that number is ours, not Finder's. Until
+  2026-12-23 it was counted from the creation, so in a folder that took longer than that to list the
+  name never opened.
 - That Finder's list view also starts the edit. Only methods containing C++ lambdas produce mangled,
   class-qualified names in this binary, so the absence of a list-view symbol is an artefact of how the
   names were emitted rather than evidence that the list view behaves differently.

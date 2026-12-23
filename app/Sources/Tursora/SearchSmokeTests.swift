@@ -6,6 +6,7 @@ enum SearchSmokeTests: SmokeSuite {
     static func run(completion: @escaping () -> Void) {
         Task { @MainActor in
             await runChecks()
+            await reportedCounts()
             completion()
         }
     }
@@ -252,7 +253,43 @@ enum SearchSmokeTests: SmokeSuite {
 
             await paneIsolation(wc, root: root, firstDirectory: firstDirectory, fileRequest: fileRequest)
             try await archiveBoundary(wc.browser, root: root, folder: firstDirectory)
+            try await streamingResults(in: fixture.appendingPathComponent("Streaming"))
         } catch { check("search fixture and operations", false, error.localizedDescription) }
+    }
+
+    /// What the status line says about a walk matches the rows it left.
+    @MainActor private static func reportedCounts() async {
+        let fm = FileManager.default
+        guard let root = try? SmokeFixtures.temporaryDirectory("search-counts").resolvingSymlinksInPath() else {
+            fail("the search count fixture is available")
+        }
+        defer { try? fm.removeItem(at: root) }
+        for name in ["needle.txt", ".needle"] { try? Data("text".utf8).write(to: root.appendingPathComponent(name)) }
+        for name in ["needle-broken", "other-broken"] {
+            try? fm.createSymbolicLink(at: root.appendingPathComponent(name), withDestinationURL: root.appendingPathComponent("missing"))
+        }
+        let session = SearchSession()
+        session.start(SearchRequest(rootURL: root, name: "needle"))
+        await finished(session, label: "search over dangling links")
+        check("a name search finds a symbolic link whose target is gone",
+              Set(session.results.map(\.name)) == ["needle.txt", ".needle", "needle-broken"], "\(session.results.map(\.name))")
+        check("and does not call dangling links unreadable", !session.status.message.contains("unreadable"), session.status.message)
+
+        let wc = MainWindowController(provider: LocalFileProvider(), places: PlacesModel(), initialURL: root,
+                                      viewPropertiesStore: DirectoryViewPropertiesStore(fileURL: root.appendingPathComponent(".views.json")))
+        defer { wc.close() }
+        let browser = wc.browser
+        await listed(browser, at: root)
+        browser.showsHiddenFiles = false
+        for source in [ContentSource.index, .disk] {
+            // The content condition is only there to take the scanning path.
+            browser.startSearch(SearchRequest(rootURL: root, name: "needle", content: source == .disk ? "text" : "", contentSource: source))
+            await searched(browser, label: "search with a hidden match (\(source))")
+            let status = browser.searchPanel.statusLabel.stringValue, shown = browser.model.items.count
+            check("the \(source == .disk ? "scan" : "name search") status states only the number of rows shown",
+                  shown == (source == .disk ? 1 : 2) && status.hasPrefix("\(shown) result\(shown == 1 ? "" : "s") ·")
+                      && status.components(separatedBy: " result").count == 2, "\(shown) rows: \(status)")
+        }
     }
 
     @MainActor private static func lifecycle(root: URL, first: FileItem, second: FileItem) async {
@@ -512,6 +549,197 @@ enum SearchSmokeTests: SmokeSuite {
         await listed(browser, at: root)
         browser.startSearch(SearchRequest(rootURL: archive.appendingPathComponent(folder.lastPathComponent), content: "marker"))
         check("a saved archive-member scope cannot bypass the ZIP search boundary", !browser.isSearching && !browser.isBrowsingArchive && sameLocation(browser.currentURL, root) && (try? Data(contentsOf: archive)) == before)
+    }
+
+    /// Result batches the suite delivers one by one, into a real pane: a refill
+    /// restores the old selection but never overrides a new one, and a batch
+    /// does not move the rows being read.
+    @MainActor private static func streamingResults(in folder: URL) async throws {
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let files = (0..<500).map { folder.appendingPathComponent(String(format: "f%03d.txt", $0)) }
+        for file in files { try Data().write(to: file) }
+        let items = files.compactMap(FileItem.init(url:))
+        let backend = ControlledBackend()
+        let store = DirectoryViewPropertiesStore(fileURL: folder.appendingPathComponent("views.json"))
+        let browser = BrowserViewController(provider: LocalFileProvider(), initialURL: folder, viewPropertiesStore: store,
+                                            searchBackend: backend)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 600), styleMask: [.titled, .resizable],
+                              backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentViewController = browser
+        window.setContentSize(NSSize(width: 900, height: 600))
+        window.makeKeyAndOrderFront(nil)
+        defer { browser.searchSession.clear(); browser.model.onChange = nil; window.close(); try? store.flush() }
+        await listed(browser, at: folder)
+        let request = SearchRequest(rootURL: folder, name: "f")
+        /// Delivers to the newest search and waits for the pane to show it.
+        func deliver(_ events: SearchEvent...) async {
+            for event in events { backend.emit(event, at: backend.callbacks.count - 1) }
+            await drainMainQueue()
+            browser.view.layoutSubtreeIfNeeded()
+        }
+        func selected() -> [String] { browser.fileView.selectedItems.map(\.name).sorted() }
+        let (a, b, c) = (items[0], items[1], items[2])
+        for (modeIndex, mode) in ViewMode.allCases.enumerated() {
+            browser.startSearch(request)
+            browser.setViewMode(mode)
+            await deliver(.batch([a, b, c]), .finished("done"))
+            for refresh in [false, true] {
+                let name = "\(mode)\(refresh ? " refresh" : " Reload")"
+                func rerun() {
+                    if refresh { browser.refreshPreservingSelection() } else { browser.reload() }
+                }
+                browser.fileView.select(urls: [a.url])
+                rerun()
+                await deliver(.batch([b]))
+                await deliver(.batch([a, c]), .finished("done"))
+                check("\(name) restores the selected result when it is found again", selected() == [a.name], "\(selected())")
+
+                rerun()
+                await deliver(.batch([a, b]))
+                browser.fileView.select(urls: [b.url])
+                await deliver(.batch([c]))
+                check("\(name) keeps a result selected while others arrive", selected() == [b.name], "\(selected())")
+                await deliver(.finished("done"))
+                check("\(name) keeps the new selection at the end", selected() == [b.name], "\(selected())")
+
+                browser.fileView.select(urls: [a.url])
+                rerun()
+                await deliver(.batch([b]))
+                browser.fileView.select(urls: [b.url])
+                await deliver(.batch([a, c]))
+                check("\(name) does not return to a result found after the new selection", selected() == [b.name], "\(selected())")
+                await deliver(.finished("done"))
+                check("\(name) ends on the new selection", selected() == [b.name], "\(selected())")
+            }
+
+            func offset() -> CGFloat {
+                mode == .columns ? CGFloat(browser.columnView.workspaceColumnOffsets["/"] ?? -1) : browser.fileView.scrollOffset
+            }
+            for selection in [[], [items[0].url]] {
+                let name = "\(mode)\(selection.isEmpty ? "" : " with a selection")"
+                browser.startSearch(request)
+                await deliver(.batch(Array(items[0..<450])))
+                browser.fileView.select(urls: selection)
+                if mode == .columns { browser.columnView.restoreWorkspaceColumnOffsets(["/": 2000]) }
+                else { browser.fileView.scrollOffset = 2000 }
+                let before = offset()
+                check("\(name): search results scroll", before > 1000, "\(before)")
+                await deliver(.batch(Array(items[450..<480])))
+                check("\(name): a new batch leaves the scroll position alone", abs(offset() - before) < 1, "\(offset()) instead of \(before)")
+                await deliver(.batch(Array(items[480...])), .finished("done"))
+                check("\(name): the end of the search leaves it alone", abs(offset() - before) < 1, "\(offset()) instead of \(before)")
+            }
+            // A search that runs again empties the rows. It ends where the
+            // results were, unless the user scrolls while it refills them.
+            func scroll(to y: CGFloat) {
+                if mode == .columns { browser.columnView.restoreWorkspaceColumnOffsets(["/": Double(y)]) }
+                else { browser.fileView.scrollOffset = y }
+            }
+            let reruns: [(String, () -> Void)] = [("a refresh", browser.refreshPreservingSelection), ("Reload", browser.reload)]
+            for (command, rerun) in reruns {
+                for selection in [[], [items[0].url]] {
+                    let name = "\(mode): \(command)\(selection.isEmpty ? "" : " with a selection")"
+                    browser.startSearch(request)
+                    await deliver(.batch(items), .finished("done"))
+                    browser.fileView.select(urls: selection)
+                    scroll(to: 2000)
+                    let before = offset()
+                    rerun()
+                    await deliver(.batch(Array(items[0..<100])))
+                    await deliver(.batch(Array(items[100...])), .finished("done"))
+                    check("\(name) returns to the scroll position", before > 1000 && abs(offset() - before) < 1, "\(offset()) instead of \(before)")
+
+                    rerun()
+                    await deliver(.batch(Array(items[0..<450])))
+                    scroll(to: 700)
+                    let chosen = offset()
+                    await deliver(.batch(Array(items[450...])), .finished("done"))
+                    check("\(name) leaves a scroll made meanwhile alone", chosen > 100 && abs(offset() - chosen) < 1, "\(offset()) instead of \(chosen)")
+                    check("\(name) keeps the selection throughout", selected() == items.prefix(selection.count).map(\.name), "\(selected())")
+
+                    // The rows of a refill that is cut short are not a place to return to.
+                    rerun()
+                    await deliver(.batch(Array(items[0..<450])))
+                    scroll(to: 900)
+                    rerun()
+                    await deliver(.batch(items), .finished("done"))
+                    check("\(name) during a refill does not return to an offset among its rows", offset() < 1, "\(offset())")
+                }
+            }
+
+            // A first search has only added rows, so its scroll position is one
+            // to return to, although it had not finished.
+            for (command, rerun) in reruns {
+                for selection in [[], [items[0].url]] {
+                    browser.startSearch(request)
+                    await deliver(.batch(Array(items[0..<450])))
+                    browser.fileView.select(urls: selection)
+                    scroll(to: 2000)
+                    let before = offset()
+                    rerun()
+                    await deliver(.batch(Array(items[0..<100])))
+                    await deliver(.batch(Array(items[100...])), .finished("done"))
+                    check("\(mode): \(command) during a first search\(selection.isEmpty ? "" : " with a selection") returns to its scroll position",
+                          before > 1000 && abs(offset() - before) < 1, "\(offset()) instead of \(before)")
+                }
+                // Cut short, a refill leaves no position, but a result selected
+                // among its rows is a place.
+                rerun()
+                await deliver(.batch(Array(items[0..<450])))
+                browser.fileView.select(urls: [items[400].url])
+                rerun()
+                await deliver(.batch(Array(items[0..<450])))
+                await deliver(.batch(Array(items[450...])), .finished("done"))
+                check("\(mode): \(command) during a refill shows the result selected in it again",
+                      selected() == [items[400].name] && offset() > 1000, "\(selected()) at \(offset())")
+            }
+
+            // The renamed result is shown at the end, although the refresh that
+            // follows a rename searches again before the results are back.
+            browser.startSearch(request)
+            await deliver(.batch(items), .finished("done"))
+            let index = 401 + modeIndex
+            browser.fileView.select(urls: [items[index].url])
+            browser.view.layoutSubtreeIfNeeded()
+            let place = offset()
+            let searches = backend.callbacks.count
+            browser.rename(items[index], to: "renamed-\(mode).txt")
+            await deliver(.batch(Array(items[0..<100])))
+            await waitUntil("\(mode): the refresh after a rename searches again", timeout: 5) { backend.callbacks.count >= searches + 2 }
+            // By now the name is the last one, whatever the row was.
+            let renamed = try requireItem(folder.appendingPathComponent("renamed-\(mode).txt"))
+            let left = items.filter { $0.url != items[index].url }
+            await deliver(.batch(Array(left[0..<200])))
+            await deliver(.batch(Array(left[200...]) + [renamed]))
+            check("\(mode): a renamed result is selected when it is found", selected() == [renamed.name], "\(selected())")
+            let shown = offset()
+            check("\(mode): and brought into view", place > 1000 && shown > place, "\(shown), it was at \(place)")
+            await deliver(.finished("done"))
+            check("\(mode): the end of the search keeps it there", selected() == [renamed.name] && abs(offset() - shown) < 1,
+                  "\(selected()) at \(offset()) instead of \(shown)")
+            browser.reloadSelectingURLs([items[350].url])
+            await deliver(.batch(Array(items[0..<450])))
+            check("\(mode): a result asked for is brought into view", selected() == [items[350].name] && offset() > 1000,
+                  "\(selected()) at \(offset())")
+            scroll(to: 700)
+            let away = offset()
+            await deliver(.batch(Array(items[450...])), .finished("done"))
+            check("\(mode): but not again once the user has scrolled away",
+                  selected() == [items[350].name] && abs(offset() - away) < 1, "\(selected()) at \(offset()) instead of \(away)")
+
+            // A result being restored is still brought into view.
+            browser.fileView.select(urls: [items[400].url])
+            browser.reload()
+            await deliver(.batch(items), .finished("done"))
+            check("\(mode): Reload restores and shows a selected result far down",
+                  selected() == [items[400].name] && offset() > 1000, "\(selected()) at \(offset())")
+        }
+    }
+
+    private static func requireItem(_ url: URL) throws -> FileItem {
+        guard let item = FileItem(url: url) else { throw SmokeFailure("\(checkPrefix)\(url.lastPathComponent) is on disk") }
+        return item
     }
 
     private final class Cancellation: SearchCancellable {

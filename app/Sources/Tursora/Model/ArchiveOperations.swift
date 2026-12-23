@@ -151,7 +151,10 @@ extension FileOperations {
             guard Set(names).count == urls.count else { throw ArchiveError.duplicateNames }
             let destination = directory.resolvingSymlinksInPath().standardizedFileURL
             for source in urls {
-                let sourceComponents = source.resolvingSymlinksInPath().standardizedFileURL.pathComponents
+                // A selected link is stored as itself, so only its folder is
+                // resolved: where it leads is never compressed.
+                let sourceComponents = source.deletingLastPathComponent().resolvingSymlinksInPath()
+                    .appendingPathComponent(source.lastPathComponent).standardizedFileURL.pathComponents
                 guard !destination.pathComponents.starts(with: sourceComponents) else {
                     throw ArchiveError.destinationInsideSelection
                 }
@@ -230,7 +233,7 @@ extension FileOperations {
                 try runArchiveTool("/usr/bin/tar", arguments: extractionArguments(archive: archive, output: output, verbose: true),
                                    workspace: workspace, progress: progress)
                 if isCancelled() { throw ArchiveError.cancelled }
-                try propagateArchiveQuarantine(from: archive, to: output)
+                try settleExtractedItems(from: archive, in: output)
                 let items = try FileManager.default.contentsOfDirectory(at: output, includingPropertiesForKeys: nil)
                 guard !items.isEmpty else { throw ArchiveError.emptyArchive }
                 if isCancelled() { throw ArchiveError.cancelled }
@@ -257,7 +260,7 @@ extension FileOperations {
                 try runArchiveTool("/usr/bin/tar", arguments: extractionArguments(archive: archive, output: output, verbose: false),
                                    workspace: workspace, cancellation: cancellation)
                 try cancellation?.checkCancellation()
-                try propagateArchiveQuarantine(from: archive, to: output, cancellation: cancellation)
+                try settleExtractedItems(from: archive, in: output, cancellation: cancellation)
                 let items = try FileManager.default.contentsOfDirectory(at: output, includingPropertiesForKeys: nil)
                 try cancellation?.checkpoint(.beforePublication)
                 guard !items.isEmpty else { throw ArchiveError.emptyArchive }
@@ -370,34 +373,103 @@ extension FileOperations {
         }
     }
 
-    /// An extracted application must retain the downloaded archive's quarantine.
-    /// Never follow extracted symlinks while setting metadata on the new tree.
-    static func propagateArchiveQuarantine(from archive: URL, to root: URL,
-                                                    cancellation: ArchivePreparationCancellation? = nil) throws {
+    /// Finishes what the tool left under `root` while it is still private: every
+    /// item gets the downloaded archive's quarantine, so an application keeps
+    /// it, and the access control list a new item gets there.
+    static func settleExtractedItems(from archive: URL, in root: URL,
+                                     cancellation: ArchivePreparationCancellation? = nil) throws {
         try cancellation?.checkCancellation()
-        let attribute = "com.apple.quarantine"
-        let length = getxattr(archive.path, attribute, nil, 0, 0, 0)
-        if length < 0 {
-            if errno == ENOATTR || errno == ENOTSUP { return }
-            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        var quarantine: Data?
+        let length = getxattr(archive.path, "com.apple.quarantine", nil, 0, 0, 0)
+        if length < 0, errno != ENOATTR, errno != ENOTSUP { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        if length > 0 {
+            var data = Data(count: length)
+            let read = data.withUnsafeMutableBytes { getxattr(archive.path, "com.apple.quarantine", $0.baseAddress, length, 0, 0) }
+            guard read == length else { throw POSIXError(.EIO) }
+            quarantine = data
         }
-        guard length > 0 else { return }
-        var data = Data(count: length)
-        let read = data.withUnsafeMutableBytes { getxattr(archive.path, attribute, $0.baseAddress, length, 0, 0) }
-        guard read == length else { throw POSIXError(.EIO) }
-        var enumerationError: Error?
-        guard let enumerator = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil,
-            errorHandler: { _, error in enumerationError = error; return false }) else { throw POSIXError(.EIO) }
-        func mark(_ url: URL) throws {
-            try cancellation?.checkCancellation()
-            let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
-            if attributes[.type] as? FileAttributeType == .typeSymbolicLink { return }
-            let outcome = data.withUnsafeBytes { setxattr(url.path, attribute, $0.baseAddress, data.count, 0, XATTR_NOFOLLOW) }
-            if outcome != 0 { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        do {
+            try settleExtractedItem(root, quarantine: quarantine, access: InheritedAccess(in: root.deletingLastPathComponent()),
+                                    cancellation: cancellation)
+        } catch where quarantine == nil && cancellation?.isCancelled != true {
+            // Without a quarantine nothing here is a promise. A list that could
+            // not be taken off the item itself still shows as a failed publication.
         }
-        try mark(root)
-        for case let url as URL in enumerator { try mark(url) }
-        if let enumerationError { throw enumerationError }
+    }
+
+    /// One extracted item with everything below it, never following a link. The
+    /// archive may have stored any of it without the owner's write permission,
+    /// which stamping needs, or a folder without read or search permission.
+    /// Those are given for the visit; each recorded mode is put back on the way
+    /// out, so children first, whether or not the visit succeeded. The tool
+    /// restores archived access control lists even with `--no-acls`, because
+    /// `--mac-metadata` keeps them, and "everyone deny delete" would stop the
+    /// item leaving staging. They are replaced by `access`, or by nothing.
+    static func settleExtractedItem(_ url: URL, quarantine: Data?, access: InheritedAccess? = nil,
+                                    cancellation: ArchivePreparationCancellation? = nil) throws {
+        func failure() -> Error { POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        try cancellation?.checkCancellation()
+        try? clearAccessControlList(url)
+        var value = stat()
+        guard lstat(url.path, &value) == 0 else { throw failure() }
+        guard value.st_mode & S_IFMT != S_IFLNK else { return }     // a new link gets no list either
+        let isFolder = value.st_mode & S_IFMT == S_IFDIR
+        defer { access?.apply(to: url, isFolder: isFolder) }
+        let recorded = value.st_mode & 0o7777
+        let opened = recorded | (isFolder ? S_IRWXU : quarantine == nil ? 0 : S_IWUSR)
+        if opened != recorded, lchmod(url.path, opened) != 0 { throw failure() }
+        let visit = Result {
+            if let quarantine, quarantine.withUnsafeBytes({
+                setxattr(url.path, "com.apple.quarantine", $0.baseAddress, quarantine.count, 0, XATTR_NOFOLLOW)
+            }) != 0 { throw failure() }
+            guard isFolder else { return }
+            for name in try FileManager.default.contentsOfDirectory(atPath: url.path) {
+                try settleExtractedItem(url.appendingPathComponent(name), quarantine: quarantine, access: access, cancellation: cancellation)
+            }
+        }
+        if opened != recorded, lchmod(url.path, recorded) != 0, case .success = visit { throw failure() }
+        try visit.get()
+    }
+
+    /// The access control lists a folder hands down to new items. The kernel
+    /// decides which entries those are, so they are read from a new folder and
+    /// a new file, made only where there is something to hand down.
+    final class InheritedAccess {
+        private var folder: acl_t?, file: acl_t?
+
+        init(in parent: URL) {
+            guard let list = acl_get_link_np(parent.path, ACL_TYPE_EXTENDED) else { return }
+            acl_free(UnsafeMutableRawPointer(list))
+            let probe = parent.appendingPathComponent(".tursora-access-" + UUID().uuidString, isDirectory: true)
+            guard mkdir(probe.path, 0o700) == 0 else { return }
+            defer { discardArchiveStorage(probe) }
+            let leaf = probe.appendingPathComponent("file")
+            FileManager.default.createFile(atPath: leaf.path, contents: nil)
+            folder = acl_get_link_np(probe.path, ACL_TYPE_EXTENDED)
+            file = acl_get_link_np(leaf.path, ACL_TYPE_EXTENDED)
+        }
+        deinit { for list in [folder, file].compactMap({ $0 }) { acl_free(UnsafeMutableRawPointer(list)) } }
+
+        func apply(to url: URL, isFolder: Bool) {
+            if let list = isFolder ? folder : file { try? setAccessControlList(list, on: url) }
+        }
+    }
+
+    /// Moving a folder to another parent needs write permission on the folder
+    /// itself, which one an archive stores read-only does not give. Grants it
+    /// and returns the mode to restore once moved, or nil if nothing changed.
+    /// Only for private staging, which is thrown away if the move fails.
+    static func unlockStagedFolder(_ path: String) -> mode_t? {
+        var value = stat()
+        guard lstat(path, &value) == 0, value.st_mode & S_IFMT == S_IFDIR, value.st_mode & S_IWUSR == 0,
+              chmod(path, value.st_mode & 0o7777 | S_IWUSR) == 0 else { return nil }
+        return value.st_mode & 0o7777
+    }
+
+    /// Removes a private folder of extracted contents. One call does it,
+    /// except where the archive stored a folder read-only.
+    static func discardArchiveStorage(_ url: URL) {
+        do { try FileManager.default.removeItem(at: url) } catch { try? removeArchiveWorkspace(url) }
     }
 
     private static func withArchiveWorkspace(in directory: URL, work: (URL) throws -> URL) throws -> URL {
@@ -410,7 +482,7 @@ extension FileOperations {
     }
 
     /// The input staging copy can contain locked or read-only originals.
-    /// Only this disposable private tree has its flags/permissions relaxed;
+    /// Only this disposable private tree has its flags, ACLs and permissions relaxed;
     /// links are removed themselves and never traversed.
     private static func removeArchiveWorkspace(_ root: URL) throws {
         var value = stat()
@@ -421,6 +493,7 @@ extension FileOperations {
         if value.st_flags & UInt32(UF_IMMUTABLE | UF_APPEND) != 0 {
             guard lchflags(root.path, value.st_flags & ~UInt32(UF_IMMUTABLE | UF_APPEND)) == 0 else { throw POSIXError(.EACCES) }
         }
+        try clearAccessControlList(root)
         if value.st_mode & S_IFMT == S_IFDIR {
             guard chmod(root.path, value.st_mode | 0o700) == 0 else { throw POSIXError(.EACCES) }
             for child in try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) {
@@ -450,13 +523,14 @@ extension FileOperations {
         else { try process.run() }
         defer { cancellation?.finishProcess(process) }
         var cancelledByReporter = false
+        var complaints = ""
         if let progress {
             // The tool's `-v` output goes to stderr, which is already a regular
             // file here — deliberately, so a full pipe can never deadlock
             // waitUntilExit(). Polling that file adds no pipe and keeps that
             // property. The loop always falls through to waitUntilExit() below,
             // so the child is reaped whichever way it ends.
-            cancelledByReporter = followProgress(progress, log: log, process: process)
+            cancelledByReporter = followProgress(progress, log: log, process: process, complaints: &complaints)
         }
         if let cancellation {
             var cancelledAt: Date?
@@ -472,24 +546,36 @@ extension FileOperations {
         if cancelledByReporter { throw ArchiveError.cancelled }
         try cancellation?.checkCancellation()
         guard process.terminationReason == .exit && process.terminationStatus == 0 else {
-            let reader = try FileHandle(forReadingFrom: log)
-            defer { try? reader.close() }
-            let raw = String(data: (try? reader.read(upToCount: 64 * 1024)) ?? Data(), encoding: .utf8) ?? ""
-            // With `-v` the log also carries one line per extracted entry. Only
-            // whole known names are dropped: a traversal refusal is reported as
+            // With `-v` the log also carries one line per extracted entry, so
+            // its head can be nothing else: the complaints were collected as
+            // the stream was read. Only whole known names are dropped from
+            // them: a traversal refusal is reported as
             // "x ../../outside.txt: Path contains '..'", which also starts "x ".
-            let detail = progress.map { ArchiveExtractionProgress.errorDetail(from: raw, knownEntries: Set($0.listing.map(\.name))) }
-                ?? raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            let detail: String?
+            if let progress {
+                detail = ArchiveExtractionProgress.errorDetail(from: complaints, knownEntries: Set(progress.listing.map(\.name)))
+            } else {
+                let reader = try FileHandle(forReadingFrom: log)
+                defer { try? reader.close() }
+                // The limit can fall inside a character, so not a strict decode.
+                detail = String(decoding: (try? reader.read(upToCount: maximumComplaintBytes)) ?? Data(), as: UTF8.self)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+            }
             throw ArchiveError.commandFailed(detail.flatMap { $0.isEmpty ? nil : $0 } ?? "The archive could not be processed.")
         }
     }
 
+    /// How much of the tool's error output is kept for the user.
+    private static let maximumComplaintBytes = 64 * 1024
+
     /// Returns true when the reporter asked to stop. Reads only the new tail of
     /// the log each pass, so a long extraction does not re-scan its own output.
-    private static func followProgress(_ progress: ArchiveToolProgress, log: URL, process: Process) -> Bool {
+    /// `complaints` receives the lines that announce no entry.
+    private static func followProgress(_ progress: ArchiveToolProgress, log: URL, process: Process,
+                                       complaints: inout String) -> Bool {
         var tracker = ArchiveExtractionProgress(entries: progress.listing)
         var offset: UInt64 = 0
-        var partial = ""
+        var partial = Data()
         progress.onProgress(0, tracker.totalBytes, nil)
 
         func drain() {
@@ -498,11 +584,16 @@ extension FileOperations {
             try? reader.seek(toOffset: offset)
             guard let data = try? reader.readToEnd(), !data.isEmpty else { return }
             offset += UInt64(data.count)
-            partial += String(decoding: data, as: UTF8.self)
-            // Keep the last fragment: the tool may be mid-line.
-            var lines = partial.components(separatedBy: "\n")
-            partial = lines.removeLast()
-            for line in lines { tracker.consume(verboseLine: line) }
+            partial.append(data)
+            // Keep the last fragment, as bytes: the tool may be mid-line, and
+            // the read may end inside a character of a name.
+            guard let end = partial.lastIndex(of: 0x0a) else { return }
+            let lines = String(decoding: partial[..<end], as: UTF8.self).components(separatedBy: "\n")
+            partial.removeSubrange(...end)
+            for line in lines {
+                let entry = tracker.consume(verboseLine: line)
+                if entry == nil, complaints.utf8.count < maximumComplaintBytes { complaints += line + "\n" }
+            }
         }
 
         func report() {
@@ -527,24 +618,24 @@ extension FileOperations {
             Thread.sleep(forTimeInterval: max(0.01, progress.pollInterval))
         }
         drain()
+        complaints += String(decoding: partial, as: UTF8.self)
         report()
         return false
     }
 
-    /// RENAME_EXCL closes the check-then-rename race, including dangling symlinks.
+    /// An exclusive rename closes the check-then-rename race, including dangling symlinks.
     private static func publishArchiveItem(_ source: URL, named name: String, in directory: URL) throws -> URL {
         let original = directory.appendingPathComponent(name)
         var candidate = original
         var number = 2
+        let lockedMode = unlockStagedFolder(source.path)
+        // Once the folder has left staging, `candidate` is where it went.
+        defer { if let lockedMode, access(source.path, F_OK) != 0 { chmod(candidate.path, lockedMode) } }
         while true {
-            let outcome = source.withUnsafeFileSystemRepresentation { src in
-                candidate.withUnsafeFileSystemRepresentation { dst in
-                    renamex_np(src!, dst!, UInt32(RENAME_EXCL))
-                }
-            }
-            if outcome == 0 { return candidate }
-            let code = errno
-            guard code == EEXIST else { throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO) }
+            do {
+                try ExclusiveRename.perform(source, to: candidate)
+                return candidate
+            } catch let error as NSError where error.domain == NSPOSIXErrorDomain && error.code == Int(EEXIST) {}
             let ext = original.pathExtension
             let base = original.deletingPathExtension().lastPathComponent
             candidate = directory.appendingPathComponent(ext.isEmpty ? "\(base) \(number)" : "\(base) \(number).\(ext)")

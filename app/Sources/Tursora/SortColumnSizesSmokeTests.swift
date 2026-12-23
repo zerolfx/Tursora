@@ -22,10 +22,17 @@ enum SortColumnSizesSmokeTests: SmokeSuite {
                 let sizes = try makeSizeFixture(fixture)
                 try await folderMetrics(sizes)
                 try await cancellation(sizes)
+                try await longListing(fixture)
+                try await changeDuringWalk(fixture)
+                try await nestedFolderCounts(fixture)
+                try await expandedTree(fixture)
                 try await sorting(dates)
                 try await foldersInterleave(fixture)
                 try await listColumns(dates)
                 try await sizeColumn(sizes, other: dates)
+                try await movedNameColumn(fixture)
+                groupBuckets()
+                try await metricsKeepScroll(fixture)
                 completion()
             } catch let failure as SmokeFailure {
                 fail(failure.description)
@@ -354,6 +361,171 @@ enum SortColumnSizesSmokeTests: SmokeSuite {
         sizes.reset()
         check("a reset forgets every measured folder",
               sizes.metrics(for: wide) == nil && sizes.displaySize(for: wide) == "--")
+    }
+
+    /// The cache limit is about folders left behind. Dropping the ones on
+    /// screen left them at "--", and under a Size sort asked for them again
+    /// without end.
+    @MainActor private static func longListing(_ fixture: URL) async throws {
+        let manager = FileManager.default
+        let count = 45
+        let roots = ["long-a", "long-b"].map { fixture.appendingPathComponent($0, isDirectory: true) }
+        for root in roots {
+            for index in 0..<count {
+                try manager.createDirectory(at: root.appendingPathComponent("folder-\(index)"), withIntermediateDirectories: true)
+            }
+        }
+        for key: DirectoryModel.SortKey in [.name, .size] {
+            let model = DirectoryModel(provider: LocalFileProvider())
+            model.folderSizes.cacheLimit = 20
+            model.setSort(key: key, ascending: true)
+            var changes = 0
+            model.onChange = { changes += 1 }
+            func missing(_ items: [FileItem]) -> Int { items.filter { model.folderSizes.metrics(for: $0)?.itemCount == nil }.count }
+            model.load(roots[0])
+            await expectEventually("\(key.rawValue) sort: a listing longer than the cache limit is counted in full", timeout: 6, detail: {
+                "\(missing(model.items)) of \(model.items.count) missing after \(changes) changes"
+            }) { model.items.count == count && missing(model.items) == 0 }
+            await drainMainQueue()
+            await drainMainQueue()
+            let settled = changes
+            try await Task.sleep(nanoseconds: 300_000_000)
+            check("\(key.rawValue) sort: a counted listing stops refreshing",
+                  changes == settled && missing(model.items) == 0,
+                  "\(changes - settled) more changes, \(missing(model.items)) missing")
+
+            let left = model.items
+            model.load(roots[1])
+            await expectEventually("\(key.rawValue) sort: the next folder is counted in full too", timeout: 6) {
+                model.items.first?.url.deletingLastPathComponent().lastPathComponent == "long-b" && missing(model.items) == 0
+            }
+            check("\(key.rawValue) sort: folders no longer listed are what the limit drops", missing(left) > 0)
+            model.onChange = nil
+            model.folderSizes.cancel()
+        }
+    }
+
+    /// A change reported while a folder is being walked must not be lost: the
+    /// walk may already have passed the place that changed, and nothing else
+    /// alters the folder's cache key.
+    @MainActor private static func changeDuringWalk(_ fixture: URL) async throws {
+        let outer = fixture.appendingPathComponent("walked", isDirectory: true)
+        let nested = outer.appendingPathComponent("a/b", isDirectory: true)
+        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+        try Data(repeating: 0x66, count: 100).write(to: nested.appendingPathComponent("first.bin"))
+        guard let item = FileItem(url: outer) else { fail("the walked fixture lists") }
+        let sizes = FolderSizes()
+        sizes.calculatesAllSizes = true
+        var shown: [Int64] = []
+        sizes.onUpdate = { if let bytes = sizes.metrics(for: item)?.byteSize { shown.append(bytes) } }
+        sizes.request([item], allowsRecursiveSizes: true)
+        // The walk is over, and its result is queued behind this block.
+        sizes.queue.sync {}
+        try Data(repeating: 0x67, count: 900).write(to: nested.appendingPathComponent("second.bin"))
+        sizes.invalidate([nested])
+        await expectEventually("a change during the walk is measured again", timeout: 5, detail: {
+            "\(sizes.metrics(for: item)?.byteSize ?? -1) bytes"
+        }) { sizes.metrics(for: item)?.byteSize == 1_000 }
+        await drainMainQueue()
+        check("the total from before the change is never shown", shown == [1_000], "\(shown)")
+    }
+
+    /// Folders inside an expanded folder are listed after the root's folders
+    /// were counted, and need asking for by themselves. The list is driven
+    /// without a pane, whose watcher would refresh it a second time.
+    @MainActor private static func nestedFolderCounts(_ fixture: URL) async throws {
+        let manager = FileManager.default
+        let root = fixture.appendingPathComponent("nested-counts", isDirectory: true)
+        let outer = root.appendingPathComponent("outer", isDirectory: true)
+        let inner = outer.appendingPathComponent("inner", isDirectory: true)
+        try manager.createDirectory(at: inner, withIntermediateDirectories: true)
+        for name in ["one", "two"] { try Data().write(to: inner.appendingPathComponent(name)) }
+        let model = DirectoryModel(provider: LocalFileProvider())
+        let list = FileListViewController(model: model)
+        _ = list.view
+        model.onChange = { [weak list] in list?.reloadData() }
+        defer { model.onChange = nil; model.folderSizes.cancel() }
+        func text(_ url: URL) -> String { model.node(for: url).map { model.folderSizes.displaySize(for: $0.item) } ?? "not listed" }
+        model.load(root)
+        await waitUntil("nested count fixture listed") { model.items.count == 1 }
+        list.expand(model.nodes[0])
+        await expectEventually("a folder inside an expanded folder shows its item count", timeout: 5,
+                               detail: { text(inner) }) { text(inner) == "2 items" }
+
+        // Both changes give the folder a new row or a new date: a new key.
+        let later = outer.appendingPathComponent("later", isDirectory: true)
+        try manager.createDirectory(at: later, withIntermediateDirectories: false)
+        try Data().write(to: inner.appendingPathComponent("three"))
+        try manager.setAttributes([.modificationDate: Date(timeIntervalSinceNow: 60)], ofItemAtPath: inner.path)
+        model.reload()
+        await expectEventually("one refresh counts a nested folder that appeared and one that changed", timeout: 5,
+                               detail: { "later \(text(later)), inner \(text(inner))" }) {
+            text(later) == "0 items" && text(inner) == "3 items"
+        }
+    }
+
+    /// Option-click opens a whole tree inside one event, and opening its top
+    /// folder again reopens all of it. The work has to grow with the tree, not
+    /// with its square, so this counts requests and comparisons.
+    @MainActor private static func expandedTree(_ fixture: URL) async throws {
+        let manager = FileManager.default
+        let root = fixture.appendingPathComponent("tree", isDirectory: true)
+        let top = root.appendingPathComponent("top", isDirectory: true)
+        let groups = 20, leaves = 14, folders = 1 + groups * (1 + leaves)
+        for group in 0..<groups {
+            for leaf in 0..<leaves {
+                let url = top.appendingPathComponent("group-\(group)/leaf-\(leaf)", isDirectory: true)
+                try manager.createDirectory(at: url, withIntermediateDirectories: true)
+                try Data().write(to: url.appendingPathComponent("file"))
+            }
+        }
+        let model = DirectoryModel(provider: LocalFileProvider())
+        let list = FileListViewController(model: model)
+        _ = list.view
+        model.onChange = { [weak list] in list?.reloadData() }
+        defer { model.onChange = nil; model.folderSizes.cancel() }
+        /// Item counts of every folder listed, by its own and its parent's name.
+        func counts(_ nodes: [FileNode]) -> [String: Int?] {
+            nodes.filter(\.item.isNavigable).reduce(into: [:]) { out, node in
+                out[node.url.pathComponents.suffix(2).joined(separator: "/")] = model.folderSizes.metrics(for: node.item)?.itemCount
+                out.merge(counts(node.children)) { first, _ in first }
+            }
+        }
+        func uncounted() -> Int { counts(model.nodes).values.filter { $0 == nil }.count }
+        model.load(root)
+        await waitUntil("the tree fixture is listed and counted") { model.nodes.count == 1 && uncounted() == 0 }
+
+        var before = model.folderSizes.requestCount
+        list.tableView.expandItem(model.nodes[0], expandChildren: true)
+        await waitUntil("every folder of the opened tree is counted", detail: { "\(uncounted()) left" }) {
+            list.expandedFolderURLs.count == folders && counts(model.nodes).count == folders && uncounted() == 0
+        }
+        await drainMainQueue()
+        check("opening a tree asks for its item counts once",
+              model.folderSizes.requestCount == before + 1, "\(model.folderSizes.requestCount - before) requests, \(folders) folders")
+
+        let rows = list.tableView.numberOfRows
+        let steps = model.lookupSteps
+        list.reloadData()
+        check("a reload finds the open folders in one pass over the rows",
+              model.lookupSteps - steps <= rows, "\(model.lookupSteps - steps) comparisons, \(rows) rows")
+        check("and keeps them open", list.tableView.numberOfRows == rows && list.expandedFolderURLs.count == folders,
+              "\(list.tableView.numberOfRows) of \(rows) rows")
+
+        list.collapse(model.nodes[0])
+        check("closing the top folder closes the tree", list.tableView.numberOfRows == 1)
+        let late = top.appendingPathComponent("group-\(groups - 1)/late", isDirectory: true)
+        try manager.createDirectory(at: late, withIntermediateDirectories: false)
+        for name in ["one", "two"] { try Data().write(to: late.appendingPathComponent(name)) }
+        before = model.folderSizes.requestCount
+        list.expand(model.nodes[0])
+        check("opening it again opens what was open inside", list.isExpanded(model.nodes[0].children[0]))
+        await waitUntil("the folder that appeared in the last subfolder is counted", detail: { "\(uncounted()) left" }) {
+            counts(model.nodes)["group-\(groups - 1)/late"] == 2 && uncounted() == 0
+        }
+        await drainMainQueue()
+        check("opening it again asks once too",
+              model.folderSizes.requestCount == before + 1, "\(model.folderSizes.requestCount - before) requests")
     }
 
     // MARK: - Sorting in both views
@@ -753,6 +925,142 @@ enum SortColumnSizesSmokeTests: SmokeSuite {
         check("the split pane's final column set is saved before teardown",
               store.properties(forKey: DirectoryViewPropertiesStore.directoryKey(for: fixture.root) ?? "")
                   .listColumns == ["dateLastOpened", "size"])
+    }
+
+    // MARK: - Columns the user has reordered
+
+    /// Dragging a header moves Name away from the first place; renaming must
+    /// follow the column, not the place.
+    @MainActor private static func movedNameColumn(_ fixture: URL) async throws {
+        let manager = FileManager.default
+        let root = fixture.appendingPathComponent("moved-name", isDirectory: true)
+        try manager.createDirectory(at: root, withIntermediateDirectories: true)
+        let file = root.appendingPathComponent("a.txt"), renamed = root.appendingPathComponent("renamed.txt")
+        try Data("a".utf8).write(to: file)
+        let store = DirectoryViewPropertiesStore(fileURL: fixture.appendingPathComponent("moved-name-views.json"))
+        let wc = MainWindowController(provider: LocalFileProvider(), places: PlacesModel(),
+                                      initialURL: root, viewPropertiesStore: store)
+        defer { closeFixtureWindow(wc, store: store) }
+        wc.window?.setContentSize(NSSize(width: 1300, height: 640))
+        wc.window?.makeKeyAndOrderFront(nil)
+        await listed(wc.browser, at: root)
+        let list = wc.browser.fileList, table = list.tableView
+        table.moveColumn(0, toColumn: 2)
+        let name = table.column(withIdentifier: FileListViewController.Column.name.id)
+        check("the Name column has moved", name == 2, "\(name)")
+        guard let window = wc.window, table.numberOfRows == 1,
+              let cell = table.view(atColumn: name, row: 0, makeIfNecessary: true) as? NSTableCellView,
+              let first = table.view(atColumn: 0, row: 0, makeIfNecessary: true) as? NSTableCellView,
+              let field = cell.textField, let firstField = first.textField else { fail("the moved row has cells") }
+        await waitUntil("the cells follow their columns") {
+            table.rect(ofColumn: name).contains(table.convert(cell.bounds, from: cell))
+                && table.rect(ofColumn: 0).contains(table.convert(first.bounds, from: first))
+        }
+
+        table.selectRowIndexes([0], byExtendingSelection: false)
+        func startsRename(on field: NSTextField, in cell: NSView) -> Bool {
+            let point = table.convert(NSPoint(x: field.frame.minX + 8, y: field.frame.midY), from: cell)
+            guard let event = NSEvent.mouseEvent(with: .leftMouseDown, location: table.convert(point, to: nil), modifierFlags: [],
+                                                 timestamp: 0, windowNumber: window.windowNumber, context: nil,
+                                                 eventNumber: 0, clickCount: 1, pressure: 1) else { return false }
+            return table.renameCandidate(row: 0, point: point, event: event)
+        }
+        check("a click on the moved name can start a rename", startsRename(on: field, in: cell))
+        check("a click on the column now in front cannot", !startsRename(on: firstField, in: first))
+        check("Quick Look zooms from the moved name",
+              list.frameOnScreen(for: file) == window.convertToScreen(table.convert(table.frameOfCell(atColumn: name, row: 0), to: nil)),
+              "\(list.frameOnScreen(for: file))")
+
+        list.beginRename(row: 0)
+        check("the editor opens in the moved Name cell",
+              list.isRenaming && field.currentEditor() != nil && firstField.currentEditor() == nil,
+              "renaming \(list.isRenaming), first column edited \(firstField.currentEditor() != nil)")
+        (window.firstResponder as? NSTextView)?.string = renamed.lastPathComponent
+        list.endRename(commit: true)
+        check("the typed name reaches the disk",
+              manager.fileExists(atPath: renamed.path) && !manager.fileExists(atPath: file.path) && !list.isRenaming)
+        list.endRename(commit: false)
+    }
+
+    // MARK: - Group headings
+
+    /// The heading and place of extreme sizes, and of years in a calendar
+    /// whose numbering starts again with every era.
+    private static func groupBuckets() {
+        var calendar = Calendar(identifier: .japanese)
+        calendar.timeZone = TimeZone(identifier: "Asia/Tokyo") ?? .current
+        let parser = ISO8601DateFormatter()
+        func date(_ day: String) -> Date { parser.date(from: day + "T03:00:00Z") ?? .distantPast }
+        let now = date("2026-12-22")
+        func bucket(_ day: String) -> (title: String, order: Int) { Grouping.dateBucket(date(day), now: now, calendar: calendar) }
+        // Heisei 8 and Reiwa 8, then Heisei 7 and Reiwa 7, share a number.
+        let years = ["2025-05-01", "2019-08-01", "2018-05-01", "1996-05-01", "1995-05-01"].map(bucket)
+        check("a year of an earlier era is not this year",
+              bucket("2026-05-01").order < 1_000 && years.allSatisfy { $0.order >= 1_000 }, "\(years)")
+        check("years stay newest first across an era",
+              zip(years, years.dropFirst()).allSatisfy { $0.order < $1.order }, "\(years.map(\.order))")
+        check("years of two eras with one number keep separate groups", Set(years.map(\.title)).count == years.count,
+              "\(years.map(\.title))")
+        check("a year of the current era reads as its number", years[0].title == "7", years[0].title)
+        var gregorian = Calendar(identifier: .gregorian)
+        gregorian.timeZone = calendar.timeZone
+        let plain = Grouping.dateBucket(date("1996-05-01"), now: now, calendar: gregorian)
+        check("a Gregorian year keeps its number and place", plain.title == "1996" && plain.order == 1_030, "\(plain)")
+
+        let huge = [Int64.max, 2_000_000_000_000_000_000, 1_000_000_000_000_000_000].map(Grouping.sizeBucket(bytes:))
+        let below = Grouping.sizeBucket(bytes: 999_999_999_999_999_999)
+        check("the largest sizes share the last group", Set(huge.map(\.title)).count == 1 && huge.allSatisfy { !$0.title.isEmpty },
+              "\(huge.map(\.title))")
+        check("the last group still sorts ahead of the one below it", huge.allSatisfy { $0.order < below.order },
+              "\(huge.map(\.order)) before \(below)")
+    }
+
+    /// Folder counts and sizes keep arriving while the user reads: showing them
+    /// must not scroll back to the selection, or to the top.
+    @MainActor private static func metricsKeepScroll(_ fixture: URL) async throws {
+        let root = fixture.appendingPathComponent("metrics-scroll")
+        let folders = (0..<120).map { root.appendingPathComponent(String(format: "folder%03d", $0)) }
+        for folder in folders { try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true) }
+        let store = DirectoryViewPropertiesStore(fileURL: fixture.appendingPathComponent("metrics-scroll-views.json"))
+        let window = MainWindowController(provider: LocalFileProvider(), places: PlacesModel(), initialURL: root,
+                                          viewPropertiesStore: store)
+        defer { closeFixtureWindow(window, store: store) }
+        window.window?.setContentSize(NSSize(width: 700, height: 500))
+        window.window?.makeKeyAndOrderFront(nil)
+        let pane = window.browser
+        await listed(pane, at: root)
+        for key: DirectoryModel.SortKey in [.name, .size] {
+            pane.model.setSort(key: key, ascending: true)
+            for mode in ViewMode.allCases {
+                pane.setViewMode(mode)
+                window.window?.contentView?.layoutSubtreeIfNeeded()
+                let label = "\(mode) sorted by \(key.rawValue)"
+                await waitUntil("\(label): folder counts arrive") {
+                    pane.model.items.allSatisfy { pane.model.folderSizes.metrics(for: $0)?.itemCount != nil }
+                }
+                pane.fileView.select(urls: [folders[0]])
+                // A column scrolls vertically by itself; the view's own offset
+                // is the horizontal one there.
+                func offset() -> CGFloat {
+                    mode == .columns ? CGFloat(pane.columnView.workspaceColumnOffsets.values.max() ?? -1) : pane.fileView.scrollOffset
+                }
+                if mode == .columns { pane.columnView.restoreWorkspaceColumnOffsets([root.path: 400]) }
+                else { pane.fileView.scrollOffset = 400 }
+                let before = offset()
+                check("\(label): the listing scrolls", before > 300, "\(before)")
+                if mode == .details { pane.fileList.horizontalScrollOffset = 40 }
+                let horizontal = pane.fileList.horizontalScrollOffset
+                pane.model.folderSizes.onUpdate?()
+                check("\(label): new folder metrics leave the scroll position alone", abs(offset() - before) < 1,
+                      "\(offset()) instead of \(before)")
+                if mode == .details {
+                    check("\(label): and the horizontal position", abs(pane.fileList.horizontalScrollOffset - horizontal) < 1,
+                          "\(pane.fileList.horizontalScrollOffset) instead of \(horizontal)")
+                }
+                check("\(label): new folder metrics keep the selection",
+                      pane.fileView.selectedItems.map(\.name) == [folders[0].lastPathComponent])
+            }
+        }
     }
 
     // MARK: - Helpers

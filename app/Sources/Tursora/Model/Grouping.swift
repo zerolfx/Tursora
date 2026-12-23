@@ -124,9 +124,9 @@ enum Grouping {
 
     // MARK: Dates — Today / Yesterday / Previous 7 Days / Previous 30 Days / month / year, newest first
 
-    static func dateBucket(_ date: Date?, now: Date = Date()) -> (title: String, order: Int) {
+    static func dateBucket(_ date: Date?, now: Date = Date(),
+                           calendar cal: Calendar = .current) -> (title: String, order: Int) {
         guard let date else { return ("No Date", 100_000) }
-        let cal = Calendar.current
         let startOfToday = cal.startOfDay(for: now)
         // Finder's GROUP_FUTURE string is "No Date": a timestamp from the future is not trusted.
         if date >= cal.date(byAdding: .day, value: 1, to: startOfToday)! { return ("No Date", 100_000) }
@@ -134,6 +134,14 @@ enum Grouping {
         if date >= cal.date(byAdding: .day, value: -1, to: startOfToday)! { return ("Yesterday", 1) }
         if date >= cal.date(byAdding: .day, value: -7, to: startOfToday)! { return ("Previous 7 Days", 2) }
         if date >= cal.date(byAdding: .day, value: -30, to: startOfToday)! { return ("Previous 30 Days", 3) }
+        guard cal.component(.era, from: date) == cal.component(.era, from: now) else {
+            // Every Japanese era counts its years from 1 again: the title has
+            // to name the era, and the place comes from the Gregorian years.
+            var gregorian = Calendar(identifier: .gregorian)
+            gregorian.timeZone = cal.timeZone
+            return (eraYearTitle(date, cal),
+                    1000 + gregorian.component(.year, from: now) - gregorian.component(.year, from: date))
+        }
         let y = cal.component(.year, from: date), m = cal.component(.month, from: date)
         let thisYear = cal.component(.year, from: now)
         if y == thisYear {
@@ -142,6 +150,18 @@ enum Grouping {
         }
         // Earlier years, most recent first.
         return (String(y), 1000 + (thisYear - y))
+    }
+
+    /// Kept between items: making one costs more than the rest of a bucket.
+    private static let eraYearFormatter = DateFormatter()
+
+    private static func eraYearTitle(_ date: Date, _ cal: Calendar) -> String {
+        if eraYearFormatter.dateFormat.isEmpty || eraYearFormatter.calendar != cal {
+            eraYearFormatter.calendar = cal
+            eraYearFormatter.timeZone = cal.timeZone
+            eraYearFormatter.setLocalizedDateFormatFromTemplate("Gy")
+        }
+        return eraYearFormatter.string(from: date)
     }
 
     // MARK: Size — Folders first, then decades of bytes, largest first
@@ -156,12 +176,16 @@ enum Grouping {
     }()
 
     static func sizeBucket(_ item: FileItem) -> (title: String, order: Int) {
-        if item.isNavigable { return ("Folders", 0) }
+        item.isNavigable ? ("Folders", 0) : sizeBucket(bytes: item.size)
+    }
+
+    static func sizeBucket(bytes: Int64) -> (title: String, order: Int) {
         var lower: Int64 = 1_000                     // the first decade is "Under 1 KB"
-        if item.size < lower { return ("Under \(sizeFormatter.string(fromByteCount: lower))", 100) }
+        if bytes < lower { return ("Under \(sizeFormatter.string(fromByteCount: lower))", 100) }
         var decade = 1
-        while item.size >= lower * 10 { lower *= 10; decade += 1 }
-        let upper = lower * 10
+        // The last decade, from 1 EB, ends where the type does.
+        while lower <= .max / 10, bytes >= lower * 10 { lower *= 10; decade += 1 }
+        let upper = lower <= .max / 10 ? lower * 10 : .max
         return ("From \(sizeFormatter.string(fromByteCount: lower)) to \(sizeFormatter.string(fromByteCount: upper))", 100 - decade)
     }
 

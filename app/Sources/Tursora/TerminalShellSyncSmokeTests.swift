@@ -17,10 +17,26 @@ enum TerminalShellSyncSmokeTests: SmokeSuite {
                 try pureChecks()
                 try preferenceChecks()
                 try await panelChecks()
+                try await newerReportChecks()
+                try await panelRequestChecks()
+                try await panelPreferenceChecks()
                 try await windowChecks()
                 try await zshSession()
+                try await typedFolderSession(label: "zsh", shell: "/bin/zsh", startupFile: ".zshrc",
+                                             startup: "PROMPT='ZCD> '\nbindkey -e\n")
                 try await bashSession()
+                try await typedFolderSession(label: "bash", shell: "/bin/bash", startupFile: ".bash_profile",
+                                             startup: "PS1='BCD> '\n")
+                // A startup file may make an unset variable an error.
+                try await typedFolderSession(label: "zsh with no_unset", shell: "/bin/zsh", startupFile: ".zshrc",
+                                             startup: "PROMPT='ZCD> '\nbindkey -e\nsetopt no_unset\n")
+                try await typedFolderSession(label: "bash with set -u", shell: "/bin/bash", startupFile: ".bash_profile",
+                                             startup: "PS1='BCD> '\nset -u\n")
                 try await fishSession()
+                if TerminalPreferences.isExecutableFile(fishPath) {
+                    try await typedFolderSession(label: "fish", shell: fishPath, startupFile: ".config/fish/config.fish",
+                                                 startup: "set -g fish_greeting ''\nfunction fish_prompt\n    printf 'FCD> '\nend\n")
+                }
                 completion()
             } catch {
                 // `require` already embeds the prefix into a SmokeFailure.
@@ -85,6 +101,10 @@ enum TerminalShellSyncSmokeTests: SmokeSuite {
                     bashSync?.shellArguments.first == "--rcfile" && bashSync?.shellArguments.last == "-i"
                     && bashSync?.shellArguments.count == 3
                     && bashSync?.environment.keys.contains("ZDOTDIR") == false)
+        let fishSync = try TerminalDirectorySync.make(shell: fishPath, environment: [:])
+        defer { fishSync?.invalidate() }
+        try require("fish stays an interactive login shell",
+                    fishSync?.shellArguments.first == "--init-command" && fishSync?.shellArguments.last == "-il")
 
         let token = "abc123"
         let root = URL(fileURLWithPath: "/tmp/' quoted", isDirectory: true)
@@ -251,6 +271,172 @@ enum TerminalShellSyncSmokeTests: SmokeSuite {
         await drainMainQueue()
     }
 
+    /// A panel in a window of its own, with isolated preferences.
+    @MainActor
+    private static func withPanel(hosts: Set<String> = ["fixture-mac"], kernelHostName: @escaping () -> String? = { nil },
+                                  _ body: (TerminalPanelController, TerminalPreferences.Store, LocalProcessTerminalView) async throws -> Void) async throws {
+        let suite = "Tursora.TerminalShellSyncSmokeRequests." + UUID().uuidString
+        guard let defaults = UserDefaults(suiteName: suite) else { throw SmokeFailure("\(checkPrefix)isolated request defaults") }
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = TerminalPreferences.Store(defaults: defaults, notificationCenter: NotificationCenter())
+        let panel = TerminalPanelController(initialDirectory: folder("Start"), localHostNames: hosts, preferences: store,
+                                            kernelHostName: kernelHostName)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 560, height: 200), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentViewController = panel
+        defer { panel.shutdown(); window.close() }
+        try await body(panel, store, LocalProcessTerminalView(frame: NSRect(x: 0, y: 0, width: 560, height: 140)))
+    }
+
+    private static func folder(_ name: String) -> URL { URL(fileURLWithPath: "/tmp/" + name, isDirectory: true) }
+
+    private static func bashChannel() throws -> TerminalDirectorySync {
+        guard let sync = try TerminalDirectorySync.make(shell: "/bin/bash", environment: [:]) else {
+            throw SmokeFailure("\(checkPrefix)bash has a folder integration")
+        }
+        return sync
+    }
+
+    /// The outstanding request as the shell would read it. Its number counts
+    /// every request ever sent, so an unwanted earlier one cannot go unseen.
+    private static func pendingRequest(_ sync: TerminalDirectorySync) -> String? {
+        (try? Data(contentsOf: sync.directory.appendingPathComponent("request")))
+            .map { $0.split(separator: 0).map { String(decoding: $0, as: UTF8.self) }.joined(separator: " ") }
+    }
+
+    /// The browser can ask about a folder when the shell has already reported
+    /// the next one. Requests are numbered, so an unwanted first one shows.
+    private static func newerReportChecks() async throws {
+        let root = try SmokeFixtures.temporaryDirectory("terminal-shell-sync-report")
+        defer { try? FileManager.default.removeItem(at: root) }
+        // They must exist: folders are told apart by what is on disk.
+        let passed = root.appendingPathComponent("passed", isDirectory: true), next = root.appendingPathComponent("next", isDirectory: true)
+        for url in [passed, next] { try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true) }
+        let sync = try bashChannel()
+        defer { sync.invalidate() }
+        sync.shellReported(passed)
+        sync.shellReported(next)
+        sync.request(passed, unlessEnteredBy: getpid())
+        sync.request(folder("Browsed"))
+        try await requireEventually("a folder the shell has already left again is not asked for",
+                                    detail: { "request=\(pendingRequest(sync) ?? "none")" }) {
+            pendingRequest(sync) == "1 /tmp/Browsed"
+        }
+    }
+
+    /// Which reports and navigations leave a request behind. The channel is
+    /// real, but no shell reads it: every report is sent from here.
+    @MainActor
+    private static func panelRequestChecks() async throws {
+        try await withPanel { panel, store, terminal in
+            let sync = try bashChannel()
+            panel.installTerminal(terminal, in: folder("Start"))
+            panel.installDirectorySynchronization(sync, for: terminal)
+            // What the window does: it navigates, and hands the folder back.
+            var reports: [URL] = []
+            panel.onShellDirectoryChanged = { [weak panel] in reports.append($0); panel?.followDirectory($0) }
+            report(folder("Start"), to: panel, from: terminal)
+            report(folder("Typed"), to: panel, from: terminal)
+            try require("the browser following a typed cd leaves nothing outstanding",
+                        panel.pendingDirectory == folder("Typed") && panel.directorySyncUpdate?.state == .synchronized)
+            panel.followDirectory(folder("Browsed"))
+            try await requireEventually("the browser following a typed cd sends no request of its own",
+                                        detail: { "request=\(pendingRequest(sync) ?? "none")" }) {
+                pendingRequest(sync) == "2 /tmp/Browsed"
+            }
+            panel.followDirectory(folder("Typed"))
+            try await requireEventually("browsing back to the shell's folder withdraws the unread request",
+                                        detail: { "request=\(pendingRequest(sync) ?? "none")" }) {
+                pendingRequest(sync) == nil && panel.directorySyncUpdate?.state == .synchronized
+            }
+
+            // The shell read the first request just before the second replaced it.
+            reports = []
+            panel.followDirectory(folder("Passed"))
+            panel.followDirectory(folder("Browsed"))
+            report(folder("Passed"), to: panel, from: terminal)
+            try require("a late answer to a replaced request does not take the browser back",
+                        reports.isEmpty && panel.pendingDirectory == folder("Browsed")
+                        && panel.directorySyncUpdate?.state == .waiting, "\(reports.map(\.path))")
+            report(folder("Browsed"), to: panel, from: terminal)
+            report(folder("Passed"), to: panel, from: terminal)
+            try require("a cd to that folder afterwards still moves the browser", reports == [folder("Passed")], "\(reports.map(\.path))")
+
+            var value = store.configuration
+            value.browserFollowsShell = false
+            try store.set(value)
+            report(folder("Elsewhere"), to: panel, from: terminal)
+            try require("a shell that left an answered request behind is not waiting for it",
+                        panel.directorySyncUpdate?.state == .synchronized
+                        && panel.titleLabel.toolTip?.contains("pending") == false, panel.titleLabel.toolTip ?? "")
+            panel.followDirectory(folder("Requested"))
+            report(folder("Elsewhere"), to: panel, from: terminal)
+            try require("an unanswered request keeps waiting",
+                        panel.directorySyncUpdate?.state == .waiting && panel.titleLabel.toolTip?.contains("pending") == true)
+        }
+    }
+
+    @MainActor
+    private static func panelPreferenceChecks() async throws {
+        try await withPanel { panel, store, terminal in
+            var reports: [URL] = []
+            panel.onShellDirectoryChanged = { [weak panel] in reports.append($0); panel?.followDirectory($0) }
+            var value = store.configuration
+            value.terminalFollowsBrowser = false
+            try store.set(value)
+            let sync = try bashChannel()
+            panel.installTerminal(terminal, in: folder("Start"))
+            panel.installDirectorySynchronization(sync, for: terminal)
+            panel.followDirectory(folder("Browsed"))
+            report(folder("Start"), to: panel, from: terminal)
+            try require("the first prompt in the launch folder does not take the browser back there", reports.isEmpty, "\(reports.map(\.path))")
+            report(folder("Elsewhere"), to: panel, from: terminal)
+            report(folder("Start"), to: panel, from: terminal)
+            try require("with the forward direction off the shell can move the browser back to its launch folder",
+                        reports == [folder("Elsewhere"), folder("Start")], "\(reports.map(\.path))")
+            try require("the tooltip names the direction that is off",
+                        panel.titleLabel.toolTip?.contains("does not follow browsing folders") == true)
+
+            value.terminalFollowsBrowser = true
+            try store.set(value)
+            try require("turning the forward direction on updates the tooltip at once",
+                        panel.titleLabel.toolTip?.contains("Follows browsing folders") == true
+                        && panel.titleLabel.toolTip?.contains("moves the active pane") == true, panel.titleLabel.toolTip ?? "")
+            panel.followDirectory(folder("Browsed"))
+            try await requireEventually("no folder was handed to the shell while the direction was off",
+                                        detail: { "request=\(pendingRequest(sync) ?? "none")" }) {
+                pendingRequest(sync) == "1 /tmp/Browsed"
+            }
+
+            value.terminalFollowsBrowser = false
+            try store.set(value)
+            try require("turning the forward direction off updates the tooltip at once",
+                        panel.titleLabel.toolTip?.contains("does not follow browsing folders") == true, panel.titleLabel.toolTip ?? "")
+            try await requireEventually("turning the forward direction off withdraws an unread request") { pendingRequest(sync) == nil }
+            value.terminalFollowsBrowser = true
+            value.browserFollowsShell = false
+            try store.set(value)
+            try require("turning the reverse direction off updates the tooltip at once",
+                        panel.titleLabel.toolTip?.contains("Follows browsing folders") == true
+                        && panel.titleLabel.toolTip?.contains("moves the active pane") == false, panel.titleLabel.toolTip ?? "")
+        }
+
+        var kernelName = "old-mac"
+        try await withPanel(hosts: ["old-mac"], kernelHostName: { kernelName }) { panel, _, terminal in
+            var reports: [String] = []
+            panel.onShellDirectoryChanged = { reports.append($0.path) }
+            panel.installTerminal(terminal, in: folder("Start"))
+            kernelName = "new-mac"
+            let restarted = LocalProcessTerminalView(frame: terminal.frame)
+            panel.installTerminal(restarted, in: folder("Start"))
+            panel.hostCurrentDirectoryUpdate(source: restarted, directory: "file://new-mac/tmp/Renamed")
+            try require("a shell started after the machine was renamed is still local", reports == ["/tmp/Renamed"], "\(reports)")
+            panel.hostCurrentDirectoryUpdate(source: restarted, directory: "file://other-mac/tmp/Remote")
+            try require("another machine stays remote after a rename", !reports.contains("/tmp/Remote"))
+        }
+        await drainMainQueue()
+    }
+
     // MARK: - The window's active pane
 
     @MainActor
@@ -322,6 +508,45 @@ enum TerminalShellSyncSmokeTests: SmokeSuite {
         report(first, to: panel, from: terminal)
         try require("a new tab's pane follows the shell once it is current",
                     controller.browser === newTab && newTab.currentURL?.path == first.path)
+
+        // Only a change of folder is a request: a search and the folder already
+        // on screen announce the same location again, to refresh the chrome.
+        let sync = try bashChannel()
+        panel.installDirectorySynchronization(sync, for: terminal)
+        try await requireEventually("the window's launch request is written") { pendingRequest(sync) == "1 " + first.path }
+        // The shell answers and then leaves without the browser: a folder it is
+        // still in is not asked for anyway, whatever the window hands over.
+        var separate = TerminalPreferences.shared.configuration
+        separate.browserFollowsShell = false
+        try TerminalPreferences.shared.set(separate)
+        report(first, to: panel, from: terminal)
+        report(third, to: panel, from: terminal)
+        controller.browser.showSearch()
+        controller.browser.searchPanel.onClear?()
+        controller.browser.closeSearch()
+        controller.browser.navigate(to: first)
+        controller.browser.navigate(to: second)
+        try await requireEventually("a search or the same folder again never pulls the shell back",
+                                    detail: { "request=\(pendingRequest(sync) ?? "none")" }) {
+            pendingRequest(sync) == "2 " + second.path
+        }
+
+        // A new pane is announced before it has a folder to show.
+        report(second, to: panel, from: terminal)
+        report(third, to: panel, from: terminal)
+        let sameTab = controller.tabs.newTab(at: second)
+        try await requireEventually("the new tab shows its folder") { sameTab.currentURL?.path == second.path }
+        controller.tabs.toggleSplit()
+        let samePane = controller.browser
+        try await requireEventually("the new pane shows its folder") { samePane !== sameTab && samePane.currentURL?.path == second.path }
+        controller.tabs.newTab(at: first)
+        try await requireEventually("only a new tab in another folder is handed to the shell",
+                                    detail: { "request=\(pendingRequest(sync) ?? "none")" }) {
+            pendingRequest(sync) == "3 " + first.path
+        }
+        separate.browserFollowsShell = true
+        try TerminalPreferences.shared.set(separate)
+        controller.browser.navigate(to: first)
 
         controller.hideTerminal()
         report(second, to: panel, from: terminal)
@@ -459,6 +684,8 @@ enum TerminalShellSyncSmokeTests: SmokeSuite {
         try await fixture.requireEventually("the init command leaves the user's own config.fish in charge", timeout: 20) {
             fixture.read("startup") == "fish"
         }
+        fixture.send("status is-login; and printf yes > \"$HOME/login\"\n")
+        try await fixture.requireEventually("fish runs as a login shell", timeout: 20) { fixture.read("login") == "yes" }
 
         let browsed = try fixture.folder("browser chose this")
         fixture.panel.followDirectory(browsed)
@@ -485,6 +712,176 @@ enum TerminalShellSyncSmokeTests: SmokeSuite {
         await fixture.stop()
     }
 
+    /// Folders typed at a real prompt while the browser follows them, with no
+    /// empty line in between: a leftover request shows at the very next prompt.
+    @MainActor
+    private static func typedFolderSession(label: String, shell: String, startupFile: String, startup: String) async throws {
+        let fixture = try ShellFixture(label: label + "-typed", shell: shell)
+        defer { fixture.dispose() }
+        try fixture.writeStartupFile(startupFile, startup)
+        fixture.browserFollows = true
+        let one = try fixture.folder("one"), two = try fixture.folder("two"), browsed = try fixture.folder("browsed")
+        let unicode = try fixture.folder("雪 é unicode")
+        func settled(_ name: String, at url: URL) async throws {
+            try await fixture.requireEventually("\(label): \(name)", timeout: 20) {
+                fixture.panel.sessionDirectory?.path == url.path && fixture.panel.directorySyncUpdate?.state == .synchronized
+            }
+        }
+        /// zsh applies a request at once; bash and fish need a prompt.
+        func browse(to url: URL) async throws {
+            fixture.panel.followDirectory(url)
+            if !fixture.sync.kind.appliesRequestsWhileIdle {
+                try await fixture.requireEventually("\(label): the request for \(url.lastPathComponent) is written", timeout: 5) {
+                    pendingRequest(fixture.sync)?.hasSuffix(" " + url.path) == true
+                }
+                fixture.send("\n")
+            }
+            try await settled("the shell follows the browser to \(url.lastPathComponent)", at: url)
+        }
+        var step = 0
+        func requireShell(in url: URL, _ name: String) async throws {
+            step += 1
+            let file = "where-\(step)"
+            fixture.send("printf %s \"$PWD\" > \"$HOME/\(file)\"\n")
+            try await fixture.requireEventually("\(label): \(name)", timeout: 20) { fixture.read(file) == url.path }
+        }
+
+        try fixture.start()
+        try await settled("the session starts in the launch folder", at: fixture.root)
+        try await browse(to: one)
+        fixture.send("cd ..\n")
+        try await fixture.requireEventually("\(label): leaving a folder the browser chose moves the browser", timeout: 20) {
+            fixture.reports.map(\.path) == [fixture.root.path]
+        }
+        try await settled("the shell is back in the launch folder", at: fixture.root)
+        fixture.send("cd one\n")
+        try await settled("a typed cd leaves nothing outstanding", at: one)
+        fixture.send("cd ../two\n")
+        try await requireShell(in: two, "a second typed cd is not undone at its own prompt")
+        try await settled("the browser follows the second cd", at: two)
+        fixture.send("cd -\n")
+        try await requireShell(in: one, "cd - returns to the previous folder")
+        try await settled("the browser follows cd -", at: one)
+
+        fixture.panel.followDirectory(browsed)
+        fixture.panel.followDirectory(one)
+        try await settled("browsing away and back leaves the shell where it is", at: one)
+        if !fixture.sync.kind.appliesRequestsWhileIdle {
+            try await fixture.requireEventually("\(label): the superseded request is withdrawn", timeout: 5) { pendingRequest(fixture.sync) == nil }
+        }
+        fixture.send("cd ../two\n")
+        try await requireShell(in: two, "a cd typed after browsing away and back is not undone")
+        try await settled("the browser follows that cd", at: two)
+
+        // A request for the folder the shell is in must not become the folder
+        // cd - returns to. zsh gets one when it is busy; bash and fish when the
+        // user types the way to the browsed folder before their prompt does.
+        if fixture.sync.kind.appliesRequestsWhileIdle {
+            fixture.send("cat\n")
+            try await fixture.requireEventually("\(label): a command owns the terminal", timeout: 10) {
+                tcgetpgrp(fixture.terminal.process.childfd) != fixture.terminal.process.shellPid
+            }
+            fixture.panel.followDirectory(browsed)
+            fixture.panel.followDirectory(two)
+            // A shell that read the first request would really have been there.
+            try await fixture.requireEventually("\(label): only the last folder is still requested", timeout: 5) {
+                pendingRequest(fixture.sync)?.hasSuffix(" " + two.path) == true
+            }
+            fixture.send("\u{4}")
+            try await settled("browsing away and back during a command leaves the shell where it is", at: two)
+            fixture.send("cd -\n")
+            try await requireShell(in: one, "cd - still knows the previous folder")
+        } else {
+            fixture.panel.followDirectory(browsed)
+            try await fixture.requireEventually("\(label): the browsed folder is requested", timeout: 5) { pendingRequest(fixture.sync) != nil }
+            fixture.send("cd ../browsed\n")
+            try await settled("the typed cd answers the browser's request", at: browsed)
+            fixture.send("cd -\n")
+            try await requireShell(in: two, "cd - still knows the previous folder")
+        }
+
+        try await browse(to: unicode)
+        fixture.send("cd ../one\n")
+        try await settled("leaving a non-ASCII folder is reported", at: one)
+        fixture.send("cd ../*unicode\n")
+        try await fixture.requireEventually("\(label): a cd into a non-ASCII folder moves the browser", timeout: 20) {
+            fixture.reports.last?.path == unicode.path
+        }
+
+        // A folder can be replaced while the shell sits in it: built again,
+        // extracted again, or trashed and made anew. $PWD keeps naming it, but
+        // the shell is in the old one until it enters the new one.
+        let build = try fixture.folder("build")
+        func enterBuildFromOne() async throws {
+            fixture.send("cd ../one\n")
+            try await settled("the shell goes to the folder before", at: one)
+            fixture.send("cd ../build\n")
+            try await settled("the shell enters the folder", at: build)
+            // The channel looks at the reported folder on its own queue, in
+            // turn. That has happened once the answered request is gone.
+            fixture.sync.withdrawRequest()
+            try await fixture.requireEventually("\(label): the answered request is cleared away", timeout: 5) { pendingRequest(fixture.sync) == nil }
+        }
+        func requireShellFollowsToNewBuild(_ name: String, nextPrompt: String) async throws {
+            fixture.panel.followDirectory(build)
+            try await fixture.requireEventually("\(label): the folder in place of the \(name) one is requested", timeout: 5) {
+                pendingRequest(fixture.sync)?.hasSuffix(" " + build.path) == true
+            }
+            await drainMainQueue() // The panel is told before the request can be read.
+            if !fixture.sync.kind.appliesRequestsWhileIdle {
+                try require("\(label): the header does not claim that the shell is in the new folder yet",
+                            fixture.panel.directorySyncUpdate?.state == .waiting && fixture.panel.titleLabel.toolTip?.contains("pending") == true,
+                            fixture.panel.titleLabel.toolTip ?? "")
+            }
+            fixture.send(nextPrompt)
+            try await settled("the shell answers for the \(name) folder", at: build)
+            fixture.send("printf %s here > landed\n")
+            try await fixture.requireEventually("\(label): the shell enters the folder that took the place of the \(name) one", timeout: 10) {
+                FileManager.default.fileExists(atPath: build.appendingPathComponent("landed").path)
+            }
+            fixture.send("cd -\n")
+            try await requireShell(in: one, "cd - still knows the folder before the \(name) one")
+        }
+
+        try await enterBuildFromOne()
+        // An idle zsh would leave with the browser and come back by itself.
+        if fixture.sync.kind.appliesRequestsWhileIdle {
+            fixture.send("cat\n")
+            try await fixture.requireEventually("\(label): a command owns the terminal again", timeout: 10) {
+                tcgetpgrp(fixture.terminal.process.childfd) != fixture.terminal.process.shellPid
+            }
+        }
+        fixture.panel.followDirectory(fixture.root)
+        try FileManager.default.moveItem(at: build, to: fixture.root.appendingPathComponent("build before"))
+        _ = try fixture.folder("build")
+        try await requireShellFollowsToNewBuild("moved", nextPrompt: fixture.sync.kind.appliesRequestsWhileIdle ? "\u{4}" : "\n")
+
+        // The same without a request from before: the browser is elsewhere.
+        var separate = fixture.store.configuration
+        separate.browserFollowsShell = false
+        try fixture.store.set(separate)
+        try await enterBuildFromOne()
+        try FileManager.default.removeItem(at: build)
+        _ = try fixture.folder("build")
+        try await requireShellFollowsToNewBuild("deleted", nextPrompt: fixture.sync.kind.appliesRequestsWhileIdle ? "" : "\n")
+        separate.browserFollowsShell = true
+        try fixture.store.set(separate)
+
+        // The shell runs ahead of its own reports when several cds are pasted.
+        // One that is handled late must not send the shell back to it.
+        try await browse(to: two)
+        guard let number = pendingRequest(fixture.sync)?.split(separator: " ").first.flatMap({ Int($0) }) else { throw SmokeFailure("\(checkPrefix)\(label): the last request is still on disk") }
+        report(one, to: fixture.panel, from: fixture.terminal)
+        try require("\(label): the browser follows a report the shell has already left behind", fixture.panel.pendingDirectory.path == one.path)
+        fixture.panel.followDirectory(browsed)
+        try await fixture.requireEventually("\(label): the browser following a report asks for nothing", timeout: 5) {
+            pendingRequest(fixture.sync) == "\(number + 1) " + browsed.path
+        }
+        try require("\(label): the hook runs without an error of its own",
+                    !["unbound variable", "parameter not set", "_ts_"].contains { fixture.output.contains($0) }, fixture.output)
+        await fixture.stop()
+    }
+
     // MARK: - Fixture
 
     /// One real PTY with an owned HOME. The panel, channel and launch path are
@@ -501,6 +898,8 @@ enum TerminalShellSyncSmokeTests: SmokeSuite {
         private let suite: String
         private let defaults: UserDefaults
         var reports: [URL] = []
+        /// Hands every reported folder back, as the window does when it navigates.
+        var browserFollows = false
 
         init(label: String, shell: String) throws {
             self.shell = shell
@@ -522,7 +921,11 @@ enum TerminalShellSyncSmokeTests: SmokeSuite {
             window.setContentSize(NSSize(width: 900, height: 260))
             terminal = LocalProcessTerminalView(frame: NSRect(x: 0, y: 0, width: 900, height: 220))
             panel.installTerminal(terminal, in: root)
-            panel.onShellDirectoryChanged = { [weak self] url in self?.reports.append(url) }
+            panel.onShellDirectoryChanged = { [weak self] url in
+                guard let self else { return }
+                self.reports.append(url)
+                if self.browserFollows { self.panel.followDirectory(url) }
+            }
             window.contentView?.layoutSubtreeIfNeeded()
         }
 

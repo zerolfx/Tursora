@@ -320,6 +320,19 @@ enum WorkspaceSessionSmokeTests: SmokeSuite {
         failed.browser.navigate(to: corruptZIP)
         await waitUntil("corrupt ZIP preparation finishes") { !failed.browser.isPreparingArchive }
         check("failed ZIP navigation retains the currently displayed ordinary location", failed.browser.currentURL?.path == folders[0].path && !failed.browser.isBrowsingArchive && failed.workspaceSessionState.tabs[0].panes[0].url.path == folders[0].path)
+        // Restored into a damaged ZIP, a pane has no listing at all; copies of
+        // it still belong to the location it shows, not to Home.
+        let damaged = corruptZIP.appendingPathComponent("Inner")
+        let unlisted = makeWindow(at: folders[1], store: views)
+        windows.append(unlisted)
+        unlisted.restoreWorkspaceSession(WorkspaceWindowState(tabs: [WorkspaceTabState(panes: [WorkspacePaneState(url: damaged)])]))
+        await waitUntil("restored corrupt ZIP reports its failure") { unlisted.browser.failedArchiveURL != nil }
+        check("a pane restored into a corrupt ZIP has no listing", unlisted.browser.currentURL == nil)
+        check("a tab snapshot of that pane keeps its logical location", TabPaneSnapshot(unlisted.browser).url.path == damaged.path,
+              TabPaneSnapshot(unlisted.browser).url.path)
+        let copy = unlisted.tabs.currentPage.split()
+        check("splitting that pane opens the same location", copy.workspacePaneState.url.path == damaged.path,
+              copy.workspacePaneState.url.path)
         let afterFailureRequest = SearchRequest(rootURL: folders[0], name: "needle")
         failed.browser.startSearch(afterFailureRequest)
         await searched(failed.browser)
