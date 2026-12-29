@@ -49,6 +49,13 @@ User-visible changes are recorded here. Add changes under Unreleased, then move 
 - Commands that could not do anything are now disabled: Rename, Duplicate and Move to Trash in the Trash, Copy and Move to Other Pane when that pane cannot take files, and Get Info when nothing is selected in a ZIP or a search.
 - New Tab, Detach Tab and Split View keep the location of a tab whose ZIP could not be opened, instead of going to the home folder.
 - Get Info shows the available space of disk images and other volumes that reported none, and its window on a link whose original is missing no longer closes by itself.
+- Zooming, icon previews and **Show file extensions** keep the scroll position in every view, and a selected file you could see stays in sight.
+- List view: the Name column fills the window again after you go to another folder, instead of leaving an empty strip at the right.
+- ⌘-double-click on a file in list view opens it. A selection inside an expanded folder survives switching to column view.
+- Column view checks a new name as the other views do.
+- The context menu dims a command that does not apply instead of offering it, and Copy is unavailable while a ZIP is being opened.
+- When Undo fails for several items, you get one message instead of one for each.
+- A tab closed before **Show file extensions** was turned on or off shows its names by the new setting when it is reopened.
 
 **Address bar and search**
 
@@ -75,6 +82,7 @@ User-visible changes are recorded here. Add changes under Unreleased, then move 
 **Terminal and shortcuts**
 
 - Typing `cd` twice in a row no longer jumps back to the first folder, `cd -` returns to the previous folder, and `cd ..` in zsh moves the browser after you browsed into a folder.
+- In zsh, a `cd` typed just as the browser moves the terminal is followed; it used to be ignored now and then.
 - With "Terminal follows the browser folder" turned off, the browser follows the shell back to the folder the terminal started in. Searching, or showing the same folder again, also in a new tab or split, no longer moves the terminal.
 - Folders with accented or non-Latin names stay in sync with a bash terminal, bash also stays in sync when your startup file contains `set -u`, a fish terminal loads your login configuration again, and restarting the terminal after the Mac's network name changed keeps the browser following it.
 - Closing a window or quitting no longer warns about a running task when a custom shell that is a script or a symlink is only sitting at its prompt.

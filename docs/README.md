@@ -5,8 +5,8 @@ Start with the behavior, architecture or workflow document for your task, then u
 | Read this when… | Document |
 |---|---|
 | you need the intended behaviour of a feature | [SPEC.md](SPEC.md) — v1 spec, each section states whether it matches Dolphin or Finder |
-| you wonder why something is the way it is | [DECISIONS.md](DECISIONS.md) — decision log D0–D129 |
-| you are changing code | [ARCHITECTURE.md](ARCHITECTURE.md) — object graph, per-file map, data flows, notifications, persistence, threading |
+| you wonder why something is the way it is | [DECISIONS.md](DECISIONS.md) — decision log D0–D136 |
+| you are changing code | [ARCHITECTURE.md](ARCHITECTURE.md) — modules, objects at runtime, where things are, where to make a change, how things happen, the rules that hold everywhere, storage and threads |
 | you are building, testing or releasing | [DEVELOPMENT.md](DEVELOPMENT.md) — toolchain, smoke test, conventions, AppKit pitfalls, release checklist |
 | you are editing or previewing the bilingual product site | [site/README.md](../site/README.md) — English default, Chinese page, shared workflows/screenshots, Python static build and browser checks; [architecture](ARCHITECTURE.md#product-page) |
 | you need a key binding or menu item | [SHORTCUTS.md](SHORTCUTS.md) — every shortcut, menu, gesture and drag rule |
@@ -61,6 +61,7 @@ Start with the behavior, architecture or workflow document for your task, then u
 | you are changing startup, quit or workspace restoration | [research/workspace-sessions.md](research/workspace-sessions.md) — window/tab/pane snapshot scope, storage errors, settings and verification stages; [SPEC.md §22](SPEC.md#22-workspace-session-restore-work-continuity) |
 | you are checking native archive and server behavior | [research/finder-archives.md](research/finder-archives.md), [research/archive-browsing.md](research/archive-browsing.md) (in-pane ZIP behavior and verification boundaries), [research/archive-extraction-progress.md](research/archive-extraction-progress.md) (what bsdtar reports, and the two traps in reading it), [research/lazy-zip-browsing.md](research/lazy-zip-browsing.md) (listing without extracting: the timings, the encrypted-archive debris, and the path defences across invocations), [research/finder-server-connections.md](research/finder-server-connections.md) |
 | you want to know what the 0.6.0 bug sweep covered and left open | [research/bug-sweep-2026-12-22.md](research/bug-sweep-2026-12-22.md) — method, measured platform facts, automated evidence and what was not verified |
+| you want to know what the refactor of 2026-12-23 changed, or meet an old file name in a record | [research/refactor-2026-12-23.md](research/refactor-2026-12-23.md) — why, how, the differences in behaviour and the checks. Records written before it name files as they were then, under `app/Sources/Tursora/` |
 | you need historical packaged-app ZIP visual checks | [research/computer-use-2026-09-12-inline-zip.md](research/computer-use-2026-09-12-inline-zip.md) — dated observations and scope. [Earlier record](research/computer-use-2026-09-12.md) includes the previous standalone ZIP window; later feature stages have their own research records above |
 | you want to know why Dolphin was not ported | [audit/PHASE-0-REPORT.md](audit/PHASE-0-REPORT.md) and the rest of [audit/](audit/) (2026-08, historical) |
 

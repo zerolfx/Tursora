@@ -36,7 +36,8 @@ APP="$OUT/$APP_NAME.app"
 
 cd "$ROOT"
 "$ROOT/tools/make-icon.sh"
-swift build -c "$CONFIG"
+# The product alone: the smoke tests are never part of what ships.
+swift build -c "$CONFIG" --product "$EXEC_NAME"
 BIN_DIR="$(swift build -c "$CONFIG" --show-bin-path)"
 BIN="$BIN_DIR/$EXEC_NAME"
 [ -x "$BIN" ] || { echo "build failed: $BIN missing" >&2; exit 1; }

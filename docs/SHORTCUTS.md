@@ -2,7 +2,7 @@
 
 File Operations is available from the Window menu. Long transfers open its task window automatically; each row has Pause / Resume / Cancel and inline conflict choices. Closing this task window hides it. Closing the originating browser window cancels its active transfers and waits for cleanup; quitting does the same for all transfers. No new key binding is assigned.
 
-Everything the user can press or click, as implemented. Main menu items use `nil` targets so the responder chain picks the handler; Dock items explicitly target the application delegate (see [ARCHITECTURE.md §4](ARCHITECTURE.md)). Where a binding deliberately follows Dolphin or Finder, it says so; the planned changes are in [gaps/GAP-vs-FINDER.md](gaps/GAP-vs-FINDER.md).
+Everything the user can press or click, as implemented. Main menu items use `nil` targets so the responder chain picks the handler; Dock items explicitly target the application delegate (see [ARCHITECTURE.md §6](ARCHITECTURE.md#6-rules-that-hold-everywhere)). Where a binding deliberately follows Dolphin or Finder, it says so; the planned changes are in [gaps/GAP-vs-FINDER.md](gaps/GAP-vs-FINDER.md).
 
 ## Customizing application shortcuts
 
@@ -53,7 +53,7 @@ Right-click the running app's Dock icon for **New Window**, **Downloads** or **A
 | Close Tab | ⌘W | — | Title flips to "Close Window" with one tab | `MainWindowController.closeTab` |
 | Close Window | ⇧⌘W | — | | `NSWindow.performClose` |
 | Reopen Closed Tab | ⇧⌘T | — | Up to 10 closed tabs kept whole (history + split + custom name) — Finder uses ⇧⌘T for the tab bar | `TabsController.reopenClosedTab` |
-| Recently Closed Tabs ▸ | — | — | Pick a retained tab from this window's newest-first recovery pool; session-local | `RecentlyClosedTabsMenu` → `TabsController.reopenSelectedClosedTab` |
+| Recently Closed Tabs ▸ | — | — | Pick a retained tab from this window's newest-first recovery pool; session-local | `RecentlyClosedTabsMenu` → `TabsController.reopenClosedTab` |
 
 ### Edit
 | Item | Shortcut | Icon | Does |
@@ -108,7 +108,7 @@ Right-click the running app's Dock icon for **New Window**, **Downloads** or **A
 ### Window
 Minimize ⌘M · Zoom · Show Previous Tab ⇧⌘[ · Show Next Tab ⇧⌘] (disabled with one tab) · File Operations (reopens task controls) · Bring All to Front. Help is empty.
 
-## Context menus (`BrowserViewController.buildContextMenu`)
+## Context menus (`FileContextMenu`)
 
 Targets: the selection if the clicked row is in it, otherwise the clicked row alone (Finder). Sidebar commands retain the right-clicked place even after menu tracking ends; Open in New Tab / Other Pane does not first select or navigate the source pane. The table below describes ordinary directories. Read-only ZIP pages offer Open / Open With, folder navigation, Quick Look, Copy / Copy to Other Pane, Copy Path, Reload, hidden-file visibility and sorting; writable file actions, editable Info and Favorites changes are omitted.
 
@@ -157,7 +157,7 @@ Each pane has its own visible address bar above its search and file content. Cli
 | ⌘1 … ⌘8, ⌘9 | Jump by index; ⌘9 = last tab (Dolphin) |
 | ⌘T / ⌘W / ⇧⌘T / ⇧⌘[ / ⇧⌘] | New / close / reopen / previous / next |
 | Middle-click a tab | Close |
-| Middle-click or ⌘-double-click a folder | Open in a background tab |
+| Middle-click or ⌘-double-click a folder | Open in a background tab. ⌘-double-click on a file opens it |
 | Drag a tab | > 4 px reorders; dragged below the strip it becomes a split drop: left 35 % / right 65 % of the content area splits the current tab with that tab's pane, the middle band cancels |
 | Toolbar Split View / ⇧⌘D | Split (second pane at the same folder) or close the **active** pane; toolbar state follows the current tab and its tooltip identifies the pane that will close |
 | ⌥⇥ | Focus the other pane |
@@ -193,7 +193,7 @@ Detach starts fresh navigation histories, selections, filters and scroll positio
 | Right-click in the grid | Selects the clicked item if it wasn't selected |
 | ⌘-click the title-bar proxy icon | Path menu (free via `window.representedURL`) |
 
-## Drag and drop (`FileOperations.dropOperation`, shared by list, grid, sidebar, folder tree, tab strip, breadcrumb)
+## Drag and drop (`DragAndDrop.dropOperation`, shared by list, grid, columns, sidebar, folder tree, tab strip, breadcrumb)
 
 - ⌥ held (source mask `.copy`) → **copy**, always.
 - ⌘ held (source mask `.generic`) → **move**, even across volumes.

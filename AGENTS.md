@@ -6,8 +6,8 @@ Tursora is a native macOS file manager (Swift + AppKit, no Xcode project). Start
 
 ```bash
 cd app && swift build                                        # debug build
-cd app && TURSORA_SMOKE_TEST=1 .build/debug/Tursora          # the test suite (in-app, headless); run 3×
-cd app && TURSORA_SMOKE_ONLY="Terminal shell sync" TURSORA_SMOKE_TEST=1 .build/debug/Tursora   # named suites only, while iterating
+cd app && .build/debug/TursoraSmokeTests                     # the test suite (in-app, headless); run 3×
+cd app && TURSORA_SMOKE_ONLY="Terminal shell sync" .build/debug/TursoraSmokeTests   # named suites only, while iterating
 cd app && tools/make-app.sh && open "build/Tursora.app"      # release bundle
 find "$TMPDIR" -maxdepth 1 -name "tursora-*" -exec rm -rf {} +   # after an interrupted test run
 ```
@@ -16,9 +16,9 @@ Kill the running app before relaunching: `pkill -f "Tursora.app/Contents/MacOS/T
 
 ## Rules
 
-1. **Every change is verified by the smoke test**, not by looking. Add checks for what you build (`app/Sources/Tursora/SmokeTest.swift`); test model helpers as pure functions, then the UI path. Green three times in a row before committing. If you have screen access, also look at the packaged app and record the observed scope in the relevant research record under `docs/research/`.
-2. **No modal dialogs on a headless run.** Error paths check `SmokeTest.isRequested` and print instead. A modal hangs the test and hides the message.
-3. **Views never touch the filesystem.** Mutations go through `FileOperations`; `BrowserViewController` owns undo (`registerUndo`) and posts `DirectoryChanges.post` afterwards so other panes and Info windows refresh. Every file view (`FileListViewController`, `IconGridViewController`, `ColumnViewController`) must support a feature, and it must work with split panes, several tabs, filtering and grouping active.
+1. **Every change is verified by the smoke test**, not by looking. Add checks for what you build (`app/Sources/TursoraSmokeTests/`); test model helpers as pure functions, then the UI path. Green three times in a row before committing. If you have screen access, also look at the packaged app and record the observed scope in the relevant research record under `docs/research/`.
+2. **No modal dialogs on a headless run.** Every alert goes through `Alerts`, which prints instead when `RunMode.isHeadless`. A modal hangs the test and hides the message.
+3. **Views never touch the filesystem.** Mutations go through `FileOperations`, the Info window's own edits through `FileInfo`; `BrowserViewController.finish(_:actionName:)` registers the undo and posts `DirectoryChanges` so other panes and Info windows refresh. Every file view (`FileListViewController`, `IconGridViewController`, `ColumnViewController`) must support a feature, and it must work with split panes, several tabs, filtering and grouping active.
 4. **Finder evidence rule.** A label, icon, group name or dialog wording that claims to match Finder comes from Finder's own resources (`strings` on `/System/Library/CoreServices/Finder.app/Contents/Resources/Base.lproj/*.nib`, `plutil -convert json` on its `.strings`), recorded under `docs/research/`. Mark what is still inferred. Dolphin semantics come from `upstream/dolphin/src` (git-ignored checkout; re-clone if missing).
 5. **Read-after-write of file flags goes through `FileManager`**, not `URL.resourceValues` (cached for the run-loop pass). More pitfalls with fixes: [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) § AppKit pitfalls — check it before debugging AppKit behaviour.
 6. **Keep the docs true.** Behaviour change → `docs/SPEC.md`; a choice with trade-offs → a row in `docs/DECISIONS.md`; a feature done → tick it in `docs/gaps/*.md` and add a `CHANGELOG.md` line; new shortcut → `docs/SHORTCUTS.md`. Iterate docs in the same change as the implementation: update architecture and the relevant research records where affected, and keep README feature descriptions and actual app screenshots current. Distinguish implementation, automated verification and computer-use evidence; never present pending checks as completed.
@@ -30,10 +30,13 @@ Kill the running app before relaunching: `pkill -f "Tursora.app/Contents/MacOS/T
 ## Layout
 
 ```
-app/Package.swift              SPM, swift-tools-version 5.9, macOS 14+, one executable target
-app/Sources/Tursora/Model/     filesystem, model, pure helpers (headlessly testable)
-app/Sources/Tursora/UI/        AppKit controllers and views
-app/Sources/Tursora/SmokeTest.swift
-app/tools/make-app.sh          assembles Tursora.app (Info.plist, TCC strings, ad-hoc codesign)
-docs/                          see docs/README.md
+app/Package.swift                  SPM, swift-tools-version 5.9, macOS 14+
+app/Sources/TursoraKit/App/        launch, app delegate, session autosave
+app/Sources/TursoraKit/Commands/   main menu, shortcuts, command palette
+app/Sources/TursoraKit/Model/      filesystem, model, pure helpers (headlessly testable), by feature; names nothing from UI/ or Commands/
+app/Sources/TursoraKit/UI/         AppKit controllers and views, by feature
+app/Sources/Tursora/               the shipping executable: starts TursoraKit
+app/Sources/TursoraSmokeTests/     the test executable: starts TursoraKit headless and runs the suites
+app/tools/make-app.sh              assembles Tursora.app (Info.plist, TCC strings, ad-hoc codesign)
+docs/                              see docs/README.md
 ```

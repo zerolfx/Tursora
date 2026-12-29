@@ -62,7 +62,7 @@ All four priorities below shipped by 0.4.0. Their original order is retained for
 
 1. **Done: batch rename with the `#` placeholder (D80, 0.4.0).** KIO's Enumerate semantics — one run of `#` is replaced in place by the index and its length sets the zero padding, so `Photo ###.jpg` gives `Photo 001.jpg`. It subsumes Name and Index (`name #`) and Name and Counter (`name #####`) and adds free placement and padding, so Format collapses from three kinds to two: Number and Date. Date stays because `#` cannot express a timestamp and dropping it would regress a shipped 0.3.0 feature. The existing full-list live preview is kept — KIO shows only one read-only line, so this is a place Tursora is already ahead. Closes the deviation recorded in [GAP-vs-DOLPHIN](gaps/GAP-vs-DOLPHIN.md) line 36.
 2. ~~**A docked preview pane, with Markdown rendered.**~~ **Done, 2026-09-15** (D81–D83). Markdown rendering is a condition of the pane, not a follow-up: Quick Look shows Markdown as plain text. Syntax highlighting for code is explicitly excluded. The pane must dock beside the file view rather than float like the Inspector, survive navigation, and persist in `WorkspaceSession`; ⇧⌘P is taken by Show Previews and has to move first.
-3. ~~**Column view.**~~ **Done, 2026-09-15** (D84). A third `FileViewing` conformer, with the per-mode zoom ladder and a store migration it drags along. ⌘3 is taken by tab selection, so the binding is ⌥⌘3.
+3. ~~**Column view.**~~ **Done, 2026-09-15** (D84). A third file view, with the per-mode zoom ladder and a store migration it drags along. ⌘3 is taken by tab selection, so the binding is ⌥⌘3.
 4. **Done: content search without an index (D85, 0.4.0).** `Using: Scan Files` searches file bytes where Spotlight has no index; the documented size and traversal bounds still apply.
 
 ## Big items (L)
@@ -112,7 +112,7 @@ Smoke-suite consolidation is implemented: status geometry, common IME/model rule
 - ⌘W does not close the Settings window; a window-level close command and a matching regression check still need to be added; found during this round's CUA pass on 2026-09-12.
 
 
-- Preference changes are process-local. `.tursoraPreferencesChanged` is a plain `Notification.Name` posted only by `AppPreferences.Store`, and nothing observes `UserDefaults.didChangeNotification`, so a `defaults write` against a running app — or a write by a second Tursora process sharing the domain — never reaches the running window: its toolbar self-corrects on the next navigation, while the View menu item and its shortcut stay stale until the preference is toggled in Settings (found 2026-09-19).
+- Preference changes are process-local. `.tursoraPreferencesChanged` is a plain `Notification.Name` posted only by `AppPreferences`, and nothing observes `UserDefaults.didChangeNotification`, so a `defaults write` against a running app — or a write by a second Tursora process sharing the domain — never reaches the running window: its toolbar self-corrects on the next navigation, while the View menu item and its shortcut stay stale until the preference is toggled in Settings (found 2026-09-19).
 
 - With a very narrow split or the largest icon size, the smoke test emits a layout warning that the collection-view item width exceeds the available width; a dedicated visual check and a layout regression check still need to be added (2026-09-12).
 
@@ -127,17 +127,27 @@ Found by the bug sweep of 2026-12-22 and left alone ([record](research/bug-sweep
 - The result count in the search panel goes stale when hidden files are toggled or a name filter is typed after a search; the status bar's count is right.
 - Emptying the Trash in Finder leaves Tursora's own record of where those items came from until the next Empty Trash in Tursora.
 - Batch rename refuses a selection in which a name that would not change contains `:`.
-- ⌘-double-click on a file in the list view does nothing.
 - An empty row at the end of a Markdown table is not drawn in the preview.
 - `FolderMerge.lists` compares URLs including the trailing slash, and `ArchiveTree.packageBytes` adds member sizes without an overflow check. Both were seen by reading only; no failing input is known.
 - A bash or fish shell that reads a folder request in the instant before the request is withdrawn still moves the browser (D125).
-- `AppPreferences.Shortcut.conflictingMenuTitle` treats a Globe-key menu item as a plain one, as the recorder used to. Only tests call it with a menu.
 - After another application replaces the clipboard, panes already open keep showing a cut item dimmed until the next Cut or Copy in Tursora. Paste already moves nothing by then.
-- Turning **Show file extensions** on or off, zooming and changing previews still lose the vertical scroll position in the column view (by reading).
 - Return in the address bar checks the typed path on the main thread, so a path on a volume that no longer answers can block the window.
 - A ZIP that carries an access control list cannot be extracted onto exFAT or FAT, because the archive tool refuses, and nothing can be extracted into a folder that hands “deny delete” down to new items ([record](research/finder-archives.md)).
 - Thumbnails of ZIP entries that deny deletion keep their temporary bytes until the ZIP's session closes, not only until the thumbnail is made (D100) (by reading).
-- A smoke suite that runs last in a filtered run can leave its fixture in `$TMPDIR`.
+
+Found by the refactor of 2026-12-23 and left alone ([record](research/refactor-2026-12-23.md)):
+
+- Delete Immediately inside the Trash leaves Tursora's record of where the item came from until the record is next cleaned up.
+- A folder can appear twice among the favourites when it is added under two spellings of its path (by reading).
+- With an extracted folder or package inside a ZIP selected, the toolbar makes a new copy of it for Share each time it checks which buttons are enabled, whether or not Share is used. The copies stay until Tursora quits. Handing Share a provider that copies when it is read would avoid it.
+- A batch that reads files out of a ZIP reports them only after waiting for the files other batches were already fetching, so a reader can wait longer than needed. Three overlapping batches, one of them failing, could wait for each other until one is cancelled (by reading, `ArchiveMaterializer.claimAndRun`).
+- Rename stays enabled for the results of a search started in the Trash: one item does nothing, but several open the batch sheet, which can rename them.
+- Batch rename refuses `a.txt` beside `A.txt` on a case-sensitive volume too.
+- In a pane that is not the active one, the column view does not act on Return and Space, which the list and the icons do (by reading).
+- Reopening a closed tab inside a ZIP whose private copy was already let go briefly asks the terminal for a folder inside the ZIP; the shell does not move, and is asked for the right folder once the ZIP is open (by reading).
+- A `cd` typed in the same few milliseconds in which zsh takes up a request can leave the terminal and the browser in different folders. It needs another protocol, in which the shell says which request it answers.
+- The two columns of checkboxes under Show Columns in View Options are not always the same distance apart: nothing says which of them takes the spare width.
+- A run of the smoke tests leaves more than a dozen small files in `~/Library/Preferences`, one for each private preferences domain (`com.tursora.*smoke*`, `Tursora.*Smoke*`): `removePersistentDomain` empties a domain, and the preferences daemon writes the empty file back. Runs since September left some 6,800. Volatile preferences for the suites would avoid them.
 
 ## Search limits and follow-ups
 

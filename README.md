@@ -321,7 +321,7 @@ To build the drag-to-install disk image, run `tools/make-dmg.sh` after `make-app
 cd app
 swift build
 for run in 1 2 3; do
-  TURSORA_SMOKE_TEST=1 .build/debug/Tursora || exit 1
+  .build/debug/TursoraSmokeTests || exit 1
 done
 ```
 

@@ -32,6 +32,10 @@ jobs:
           swift --version
       - name: Test release and update metadata
         run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s app/tools -p 'test_*.py'
+      - name: Compile the application and its smoke tests
+        # The suites need a logged-in desktop session to run; here they only compile.
+        working-directory: app
+        run: swift build
       - name: Build and verify application bundle
         working-directory: app
         run: |
